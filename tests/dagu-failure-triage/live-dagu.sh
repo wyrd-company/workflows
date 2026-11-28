@@ -2,11 +2,13 @@
 # End-to-end verification against an isolated local Dagu 2.27 instance.
 #
 # Exercises:
-# - failed DAG -> command channel -> dagu-failure-triage -> 1 T3 thread (stubbed t3)
-# - clean success and aborted DAG -> ignored (no T3 thread)
-# - custom handler_on (failure/exit) -> command channel still fires
-# - child-only failure under a passing parent (continue_on mark_success) -> delivered with --sub-run-id
-# - per-DAG notification settings overriding global routes -> merged subscription still delivers
+# - parent DAG calling shared sub-dags `notify` and `t3-thread-start` via `call:`
+# - failed DAG with custom handler_on -> 1 T3 thread
+# - partially succeeded DAG (continue_on: failure) -> 1 T3 thread (delivered after Dagu's 2m digest window)
+# - clean success DAG -> ignored (0 triage threads)
+# - aborted DAG (stopped mid-run) -> ignored (0 triage threads)
+# - child-only failure under a passing parent (continue_on mark_success) -> 1 T3 thread with --sub-run-id
+# - per-DAG notification override with merged triage subscription -> 1 T3 thread
 # - monitor restart catch-up -> pending event delivered after Dagu server restart
 #
 # Usage: tests/dagu-failure-triage/live-dagu.sh
@@ -25,6 +27,7 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$tmp/dags" "$tmp/subdags" "$tmp/home" "$tmp/stubs" "$tmp/stub-state" "$tmp/triage-state"
+cp "$root/sub-dags/notify.yml" "$root/sub-dags/t3-thread-start.yml" "$tmp/subdags/"
 
 cat >"$tmp/stubs/t3" <<'PY'
 #!/usr/bin/env python3
@@ -60,11 +63,20 @@ printf '%s\n' "$*" >>"${STUB_STATE}/ntfy.log"
 SH
 chmod +x "$tmp/stubs/ntfy"
 
+cat >"$tmp/base.yml" <<YAML
+env:
+  - HOST_PATH: \${PATH}
+  - PATH: "$tmp/stubs:$root/bin:\${HOST_PATH}"
+  - STUB_STATE: "$tmp/stub-state"
+  - NTFY_TOPIC: "fixture-topic"
+YAML
+
 cat >"$tmp/config.yml" <<YAML
 skip_examples: true
 auth:
   mode: none
 paths:
+  base_config: $tmp/base.yml
   dags_dir: $tmp/dags
   alt_dags_dir: $tmp/subdags
 YAML
@@ -83,6 +95,7 @@ cat >"$tmp/triage.json" <<JSON
   "t3_options": ["reasoningEffort=high"],
   "state_dir": "$tmp/triage-state",
   "escalation_target": "boblangley",
+  "max_threads_per_hour": 10,
   "excluded_dags": ["dagu-triage-recover"]
 }
 JSON
@@ -97,28 +110,70 @@ exec "$root/bin/dagu-failure-triage" handle --config "$tmp/triage.json"
 SH
 chmod +x "$tmp/hook.sh"
 
-# Fixture DAGs
+# 1. Parent DAG exercising `call:` on both shared sub-DAGs under Dagu's default shell setup.
+cat >"$tmp/dags/call-shared-subdags.yml" <<'YAML'
+steps:
+  - name: call-notify
+    call: notify
+    params:
+      TITLE: "Shared notify test"
+      MESSAGE: "hello from parent"
+      PRIORITY: "default"
+  - name: call-thread
+    depends: [call-notify]
+    call: t3-thread-start
+    params:
+      PROJECT: "/workflows/local"
+      TITLE: "Shared sub-dag test thread"
+      MESSAGE: "hello from t3-thread-start sub-dag"
+      PROVIDER: "codex"
+      MODEL: "gpt-6.1-terra"
+      OPTIONS: "reasoningEffort=high"
+YAML
+
+# 2. Clean success DAG
 cat >"$tmp/dags/ok-dag.yml" <<'YAML'
 steps:
   - name: pass
-    command: "echo ok"
+    run: "echo ok"
 YAML
 
+# 3. Aborted DAG (stopped mid-run)
+cat >"$tmp/dags/abort-dag.yml" <<'YAML'
+steps:
+  - name: wait-forever
+    run: "sleep 30"
+YAML
+
+# 4. Partial success DAG
+cat >"$tmp/dags/partial-dag.yml" <<'YAML'
+steps:
+  - name: soft-fail
+    run: "echo partial && exit 1"
+    continue_on:
+      failure: true
+  - name: finish-ok
+    depends: [soft-fail]
+    run: "echo ok"
+YAML
+
+# 5. Failure with custom handler_on
 cat >"$tmp/dags/fail-custom-handlers.yml" <<'YAML'
 steps:
   - name: fail-step
-    command: "echo fail && exit 1"
+    run: "echo fail && exit 1"
 handler_on:
   failure:
-    command: "echo custom-failure-handler"
+    run: "echo custom-failure-handler"
   exit:
-    command: "echo custom-exit-handler"
+    run: "echo custom-exit-handler"
 YAML
 
+# 6. Child-only failure under passing parent
 cat >"$tmp/subdags/child-fail.yml" <<'YAML'
 steps:
   - name: child-boom
-    command: "echo child && exit 1"
+    run: "echo child && exit 1"
 YAML
 
 cat >"$tmp/dags/parent-passing-child-fail.yml" <<'YAML'
@@ -130,19 +185,21 @@ steps:
       mark_success: true
   - name: finish
     depends: [call-child]
-    command: "echo done"
+    run: "echo done"
 YAML
 
+# 7. Per-DAG notification override
 cat >"$tmp/dags/dag-with-override.yml" <<'YAML'
 steps:
   - name: override-boom
-    command: "echo override && exit 1"
+    run: "echo override && exit 1"
 YAML
 
+# 8. Restart catch-up DAG
 cat >"$tmp/dags/restart-catchup.yml" <<'YAML'
 steps:
   - name: catchup-boom
-    command: "echo catchup && exit 1"
+    run: "echo catchup && exit 1"
 YAML
 
 port=$((18100 + RANDOM % 1000))
@@ -178,55 +235,84 @@ curl -fsS -X PUT "http://127.0.0.1:$port/api/v1/notification-routes/global" \
     -d "{\"enabled\":true,\"routes\":[{\"id\":\"dagu-failure-triage\",\"channelId\":\"$ch_id\",\"enabled\":true,\"events\":[\"dag.run.failed\",\"dag.run.partially_succeeded\"]}]}" \
     >/dev/null
 
-# Per-DAG notification override with merged triage subscription.
 curl -fsS -X PUT "http://127.0.0.1:$port/api/v1/dags/dag-with-override/notifications" \
     -H 'Content-Type: application/json' \
     -d "{\"enabled\":true,\"events\":[\"dag.run.failed\",\"dag.run.partially_succeeded\"],\"subscriptions\":[{\"id\":\"dagu-failure-triage\",\"channelId\":\"$ch_id\",\"enabled\":true,\"events\":[\"dag.run.failed\",\"dag.run.partially_succeeded\"]}]}" \
     >/dev/null
 
 sleep 1
+
+# Exercise `call:` on both shared sub-DAGs first.
+DAGU_HOME="$tmp/home" dagu start -c "$tmp/config.yml" "$tmp/dags/call-shared-subdags.yml" >/dev/null 2>&1
+grep -Fq "hello from parent" "$tmp/stub-state/ntfy.log" || { echo "FAIL: notify sub-dag call did not fire" >&2; exit 1; }
+jq -e '.threads[] | select(.title == "Shared sub-dag test thread")' "$tmp/stub-state/t3.json" >/dev/null || { echo "FAIL: t3-thread-start sub-dag call did not create thread" >&2; exit 1; }
+
+# Start partial-dag early so its 2-minute Dagu success-digest window runs in parallel with the rest.
+DAGU_HOME="$tmp/home" dagu start -c "$tmp/config.yml" "$tmp/dags/partial-dag.yml" >/dev/null 2>&1 || true
+
+# Clean success
 DAGU_HOME="$tmp/home" dagu start -c "$tmp/config.yml" "$tmp/dags/ok-dag.yml" >/dev/null 2>&1
+
+# Real aborted run (start in background and stop with `dagu stop`)
+DAGU_HOME="$tmp/home" dagu start -c "$tmp/config.yml" --run-id abort_run_1 "$tmp/dags/abort-dag.yml" >/dev/null 2>&1 &
+abort_pid=$!
+sleep 1
+DAGU_HOME="$tmp/home" dagu stop -c "$tmp/config.yml" --run-id abort_run_1 abort-dag >/dev/null 2>&1 || true
+wait "$abort_pid" 2>/dev/null || true
+
+# Failure cases
 DAGU_HOME="$tmp/home" dagu start -c "$tmp/config.yml" "$tmp/dags/fail-custom-handlers.yml" >/dev/null 2>&1 || true
 DAGU_HOME="$tmp/home" dagu start -c "$tmp/config.yml" "$tmp/dags/parent-passing-child-fail.yml" >/dev/null 2>&1 || true
 DAGU_HOME="$tmp/home" dagu start -c "$tmp/config.yml" "$tmp/dags/dag-with-override.yml" >/dev/null 2>&1 || true
 
-# Wait for the 3 failure threads (urgent 15s window + 10s poll).
-for _ in $(seq 1 40); do
-    count=$(jq '.threads | length' "$tmp/stub-state/t3.json" 2>/dev/null || echo 0)
-    if [ "$count" -ge 3 ]; then break; fi
-    sleep 1
-done
-
-# Now stop Dagu, run a failing DAG while stopped, restart Dagu, and verify monitor catch-up.
-stop_dagu
-DAGU_HOME="$tmp/home" dagu start -c "$tmp/config.yml" "$tmp/dags/restart-catchup.yml" >/dev/null 2>&1 || true
-start_dagu
-
+# Wait for the 3 urgent failure threads (+1 shared sub-dag thread = 4 total).
 for _ in $(seq 1 40); do
     count=$(jq '.threads | length' "$tmp/stub-state/t3.json" 2>/dev/null || echo 0)
     if [ "$count" -ge 4 ]; then break; fi
     sleep 1
 done
 
+# Stop Dagu (also tests monitor shutdown flush & restart catch-up!).
+# NOTE: Dagu's DrainAndStop flushes buffered batches (including partial-dag!) on graceful SIGTERM!
+stop_dagu
+DAGU_HOME="$tmp/home" dagu start -c "$tmp/config.yml" "$tmp/dags/restart-catchup.yml" >/dev/null 2>&1 || true
+start_dagu
+
+# Wait for restart-catchup + partial-dag (total 6 threads: 1 shared sub-dag + 5 triage threads).
+for _ in $(seq 1 135); do
+    count=$(jq '.threads | length' "$tmp/stub-state/t3.json" 2>/dev/null || echo 0)
+    if [ "$count" -ge 6 ]; then break; fi
+    sleep 1
+done
+
 titles=$(jq -r '.threads[].title' "$tmp/stub-state/t3.json" 2>/dev/null || true)
-echo "Created triage threads:"
+total=$(jq '.threads | length' "$tmp/stub-state/t3.json" 2>/dev/null || echo 0)
+echo "Created threads ($total):"
 echo "$titles"
 
 check_title() {
-    grep -Fq "$1" <<<"$titles" || { echo "FAIL: missing expected triage thread for $1" >&2; exit 1; }
+    grep -Fq "$1" <<<"$titles" || { echo "FAIL: missing expected thread for $1" >&2; exit 1; }
 }
+check_title "Shared sub-dag test thread"
 check_title "fail-custom-handlers"
 check_title "parent-passing-child-fail"
 check_title "dag-with-override"
 check_title "restart-catchup"
-if grep -Fq "ok-dag" <<<"$titles"; then
-    echo "FAIL: clean success ok-dag must not open a triage thread" >&2
-    exit 1
-fi
+check_title "partial-dag"
 
-# Verify child-only failure prompt carries --sub-run-id and durable log path inside log roots.
+for forbidden in ok-dag abort-dag call-shared-subdags; do
+    if grep -Fq "$forbidden" <<<"$titles"; then
+        echo "FAIL: $forbidden must not open a triage thread" >&2
+        exit 1
+    fi
+done
+[ "$total" -eq 6 ] || { echo "FAIL: expected exactly 6 threads total, got $total" >&2; exit 1; }
+
 child_msg=$(jq -r '.threads[] | select(.title | contains("parent-passing-child-fail")) | .initialMessage' "$tmp/stub-state/t3.json")
 grep -Fq -- "--sub-run-id" <<<"$child_msg" || { echo "FAIL: child failure missing --sub-run-id" >&2; exit 1; }
 grep -Fq -- "$tmp/home/logs/" <<<"$child_msg" || { echo "FAIL: child failure missing durable log path" >&2; exit 1; }
 
-echo "PASSED: live Dagu 2.27 notification & triage integration test (4 expected threads, 0 false positives)"
+partial_msg=$(jq -r '.threads[] | select(.title | contains("partial-dag")) | .initialMessage' "$tmp/stub-state/t3.json")
+grep -Fq "dag.run.partially_succeeded" <<<"$partial_msg" || { echo "FAIL: partial-dag prompt missing dag.run.partially_succeeded" >&2; exit 1; }
+
+echo "PASSED: live Dagu 2.27 integration test (6 exact threads: shared sub-dags, failure, partial-success, child-only failure, override, restart catch-up; 0 false positives on success/abort)"

@@ -86,4 +86,10 @@ args=(pub)
 [ -n "$url" ] && args+=(--click "$url")
 args+=("${server%/}/${topic}" "$message")
 
-ntfy "${args[@]}" >/dev/null
+# Clear NTFY_TOPIC before calling ntfy: when NTFY_TOPIC is set in the
+# environment, ntfy treats all positional arguments (including the target URL)
+# as the notification body. Also suppress raw stderr so the topic is never leaked.
+if ! env -u NTFY_TOPIC ntfy "${args[@]}" >/dev/null 2>&1; then
+    echo "notify-send: ntfy publish failed" >&2
+    exit 1
+fi

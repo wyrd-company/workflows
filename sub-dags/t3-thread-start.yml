@@ -5,6 +5,8 @@
 # Exposes THREAD_ID, LINK, and CREATED as step outputs.
 description: Start or reuse a T3 Code thread in a project without a Git operator
 
+shell: bash
+
 params:
   - PROJECT: ""
   - TITLE: ""

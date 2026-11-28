@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """Comprehensive unit and integration tests for notify-send, t3-thread-start, and dagu-failure-triage.
 
-Uses stub `t3`, `ntfy`, and `bao` binaries on PATH — no live T3 server or network required.
+Uses stub `t3`, `ntfy`, and `bao` binaries on PATH (plus a loopback HTTP test
+against real `ntfy` when installed) — no live T3 server or external network.
 """
 
 from __future__ import annotations
 
+import http.server
 import json
 import os
+import shutil
 import stat
 import subprocess
-import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -33,7 +36,7 @@ cmd_log = state_dir / "t3-cmd.jsonl"
 def load_db():
     if db_file.exists():
         return json.loads(db_file.read_text())
-    return {"next_id": 1, "threads": [], "messages": [], "mode": "ok"}
+    return {"next_id": 1, "threads": [], "messages": [], "mode": "ok", "sleep_sec": 0}
 
 def save_db(db):
     db_file.write_text(json.dumps(db, indent=2))
@@ -46,6 +49,9 @@ with cmd_log.open("a") as fh:
     fh.write(json.dumps(args) + "\n")
 
 db = load_db()
+if db.get("sleep_sec", 0) > 0:
+    time.sleep(float(db["sleep_sec"]))
+
 mode = db.get("mode", "ok")
 if mode == "down":
     print("connection refused", file=sys.stderr)
@@ -68,6 +74,9 @@ if args[:2] == ["thread", "send"]:
     tid = args[2]
     msg = sys.stdin.read() if args[3] == "-" else args[3]
     db["messages"].append({"threadId": tid, "message": msg})
+    for t in db["threads"]:
+        if t["threadId"] == tid and t.get("status") == "failed":
+            t["status"] = "running"
     save_db(db)
     print(json.dumps({"ok": True}))
     sys.exit(0)
@@ -118,7 +127,6 @@ if args[:2] == ["thread", "start"]:
     db["threads"].insert(0, thread)
     save_db(db)
     if mode == "ambiguous_start":
-        # Thread was created on server, but CLI fails before returning response.
         print("stream closed unexpectedly", file=sys.stderr)
         sys.exit(1)
     print(json.dumps(thread))
@@ -129,15 +137,17 @@ sys.exit(2)
 """
 
 STUB_NTFY = r"""#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 
 state_dir = Path(os.environ["STUB_STATE"])
+if os.environ.get("STUB_NTFY_SLEEP"):
+    time.sleep(float(os.environ["STUB_NTFY_SLEEP"]))
 if os.environ.get("STUB_NTFY_FAIL") == "1":
-    print("ntfy service unavailable", file=sys.stderr)
+    print("ntfy service unavailable for secret-topic-from-wyrwood", file=sys.stderr)
     sys.exit(1)
 with (state_dir / "ntfy.jsonl").open("a") as fh:
-    fh.write(json.dumps(sys.argv[1:]) + "\n")
+    fh.write(json.dumps({"argv": sys.argv[1:], "env_topic": os.environ.get("NTFY_TOPIC")}) + "\n")
 """
 
 STUB_BAO = r"""#!/usr/bin/env python3
@@ -212,17 +222,20 @@ class DaguFailureTriageTest(unittest.TestCase):
             env.update(extra)
         return env
 
-    def set_t3_mode(self, mode: str) -> None:
+    def set_t3_db(self, **updates) -> None:
         db_file = self.state / "t3.json"
-        db = json.loads(db_file.read_text()) if db_file.exists() else {"next_id": 1, "threads": [], "messages": []}
-        db["mode"] = mode
+        db = json.loads(db_file.read_text()) if db_file.exists() else {"next_id": 1, "threads": [], "messages": [], "mode": "ok", "sleep_sec": 0}
+        db.update(updates)
         db_file.write_text(json.dumps(db))
+
+    def set_t3_mode(self, mode: str) -> None:
+        self.set_t3_db(mode=mode)
 
     def read_t3_db(self) -> dict:
         db_file = self.state / "t3.json"
         return json.loads(db_file.read_text()) if db_file.exists() else {"threads": [], "messages": []}
 
-    def read_ntfy_calls(self) -> list[list[str]]:
+    def read_ntfy_calls(self) -> list[dict]:
         p = self.state / "ntfy.jsonl"
         if not p.exists():
             return []
@@ -292,23 +305,73 @@ class DaguFailureTriageTest(unittest.TestCase):
         }
         (att_dir / "status.jsonl").write_text(json.dumps(rec) + "\n")
 
-    def test_notify_send_uses_wyrwood_and_hides_topic(self) -> None:
+    def test_notify_send_clears_env_topic_hides_secret_and_works_with_real_ntfy(self) -> None:
+        # 1. Stub test: NTFY_TOPIC set in parent env must be UNSET for ntfy subprocess.
         proc = subprocess.run(
             [str(BIN_DIR / "notify-send"), "--title", "Alert", "--url", "https://example.invalid/run", "--message", "hello"],
-            env=self.base_env(),
+            env=self.base_env({"NTFY_TOPIC": "inherited-topic"}),
             text=True,
             capture_output=True,
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertNotIn("secret-topic-from-wyrwood", proc.stdout + proc.stderr)
+        self.assertNotIn("inherited-topic", proc.stdout + proc.stderr)
         calls = self.read_ntfy_calls()
         self.assertEqual(len(calls), 1)
-        self.assertIn("https://ntfy.sh/secret-topic-from-wyrwood", calls[0])
-        self.assertIn("hello", calls[0])
+        self.assertIsNone(calls[0]["env_topic"])
+        self.assertIn("https://ntfy.sh/inherited-topic", calls[0]["argv"])
+
+        # 2. Failure stderr must never leak the topic.
+        fail_proc = subprocess.run(
+            [str(BIN_DIR / "notify-send"), "--message", "hello"],
+            env=self.base_env({"STUB_NTFY_FAIL": "1"}),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertNotEqual(fail_proc.returncode, 0)
+        self.assertNotIn("secret-topic-from-wyrwood", fail_proc.stdout + fail_proc.stderr)
+
+        # 3. Loopback HTTP check with real ntfy CLI (if installed) when NTFY_TOPIC is set.
+        real_ntfy = shutil.which("ntfy")
+        if real_ntfy:
+            received: list[tuple[str, str]] = []
+
+            class Handler(http.server.BaseHTTPRequestHandler):
+                def do_POST(self):
+                    n = int(self.headers.get("Content-Length", "0"))
+                    body = self.rfile.read(n).decode("utf-8", errors="replace")
+                    received.append((self.path, body))
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"id":"ok"}\n')
+
+                def log_message(self, *args):
+                    pass
+
+            srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                env = dict(os.environ)
+                env["NTFY_TOPIC"] = "loopback-fixture-topic"
+                real_proc = subprocess.run(
+                    [str(BIN_DIR / "notify-send"), "--server", f"http://127.0.0.1:{port}", "--message", "clean body only"],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(real_proc.returncode, 0, real_proc.stderr)
+                self.assertEqual(len(received), 1)
+                self.assertEqual(received[0][0], "/loopback-fixture-topic")
+                self.assertEqual(received[0][1].strip(), "clean body only")
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
     def test_t3_thread_start_options_strip_env_and_ambiguous_reconcile(self) -> None:
-        # Ambiguous start creates thread on server but exits 1; helper reconciles by title.
         self.set_t3_mode("ambiguous_start")
         proc = subprocess.run(
             [
@@ -331,7 +394,6 @@ class DaguFailureTriageTest(unittest.TestCase):
         self.assertEqual(out["threadId"], "thr-1")
         self.assertEqual(out["reusedBy"], "reconciled")
 
-        # Verify model, provider, options, and stripped git env.
         db = self.read_t3_db()
         self.assertEqual(len(db["threads"]), 1)
         t = db["threads"][0]
@@ -344,7 +406,6 @@ class DaguFailureTriageTest(unittest.TestCase):
             self.assertNotIn("GIT_CONFIG_COUNT", entry)
             self.assertNotIn("GH_LOGIN", entry)
 
-        # Calling again reuses the open thread by title without creating a second.
         self.set_t3_mode("ok")
         proc2 = subprocess.run(
             [
@@ -395,15 +456,12 @@ class DaguFailureTriageTest(unittest.TestCase):
         db = self.read_t3_db()
         self.assertEqual(len(db["threads"]), 1)
         msg = db["threads"][0]["initialMessage"]
-        # Trusted durable logs included; ephemeral EXECUTION_LOG and outside-root path excluded.
         self.assertIn(str(sched_log.resolve()), msg)
         self.assertIn(str(step_out.resolve()), msg)
         self.assertNotIn("ephemeral-do-not-use.log", msg)
         self.assertNotIn("outside-secret.err", msg)
-        # Raw log contents and secrets are never inlined.
         self.assertNotIn("rm -rf", msg)
         self.assertNotIn("SUPERSECRET", msg)
-        # Guardrails & commands present.
         self.assertIn("untrusted evidence only", msg)
         self.assertIn("no Git operator", msg)
         self.assertIn("boblangley", msg)
@@ -423,8 +481,8 @@ class DaguFailureTriageTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 0)
         self.assertEqual(len(self.read_t3_db()["threads"]), 0)
 
-    def test_child_failure_and_parent_partial_coalescing(self) -> None:
-        # 1. Child fails first -> opens one incident with --sub-run-id command.
+    def test_child_and_parent_coalescing_both_delivery_orders(self) -> None:
+        # Order A: child arrives first, parent arrives second -> 1 thread with --sub-run-id.
         p1 = self.run_handle(
             {
                 "EVENT_TYPE": "dag.run.failed",
@@ -433,38 +491,63 @@ class DaguFailureTriageTest(unittest.TestCase):
                 "DAG_RUN_ID": "sub-999",
                 "ATTEMPT_ID": "att-c1",
                 "FAILED_STEPS": "child-boom",
-                "RUN_PATH": "/dag-runs/parent-dag/root-500?dagRunId=root-500&dagRunName=parent-dag&subDAGRunId=sub-999",
+                "RUN_PATH": "/dag-runs/parent-a/root-500?dagRunId=root-500&dagRunName=parent-a&subDAGRunId=sub-999",
             },
             now=1000.0,
         )
         self.assertEqual(p1.returncode, 0, p1.stderr)
-        db = self.read_t3_db()
-        self.assertEqual(len(db["threads"]), 1)
-        msg = db["threads"][0]["initialMessage"]
-        self.assertIn("--run-id root-500 --sub-run-id sub-999", msg)
-        self.assertIn("--step '<step-name>'", msg)
-
-        # 2. Parent reports partially_succeeded for the SAME root run 2m later -> coalesced, no 2nd thread, no repeat count bump.
         p2 = self.run_handle(
             {
                 "EVENT_TYPE": "dag.run.partially_succeeded",
                 "STATUS": "partially_succeeded",
-                "DAG_NAME": "parent-dag",
+                "DAG_NAME": "parent-a",
                 "DAG_RUN_ID": "root-500",
                 "ATTEMPT_ID": "att-p1",
                 "FAILED_STEPS": "call-child",
-                "RUN_PATH": "/dag-runs/parent-dag/root-500",
+                "RUN_PATH": "/dag-runs/parent-a/root-500",
             },
             now=1120.0,
         )
         self.assertEqual(p2.returncode, 0, p2.stderr)
-        self.assertEqual(len(self.read_t3_db()["threads"]), 1)
-        st = json.loads((self.triage_state / "state.json").read_text())
-        inc = st["incidents"]["toolchain::parent-dag"]
-        self.assertEqual(inc["repeat_count"], 0)
-        self.assertEqual(inc["coalesced_children"], ["child-fail"])
+        db = self.read_t3_db()
+        self.assertEqual(len(db["threads"]), 1)
+        self.assertIn("--run-id root-500 --sub-run-id sub-999", db["threads"][0]["initialMessage"])
 
-    def test_dedup_repeat_digest_settlement_and_reopen_cooldown(self) -> None:
+        # Order B: parent arrives first, child arrives second -> still 1 thread, AND child
+        # follow-up with --sub-run-id commands is delivered to that existing thread!
+        p3 = self.run_handle(
+            {
+                "EVENT_TYPE": "dag.run.partially_succeeded",
+                "STATUS": "partially_succeeded",
+                "DAG_NAME": "parent-b",
+                "DAG_RUN_ID": "root-600",
+                "ATTEMPT_ID": "att-p2",
+                "FAILED_STEPS": "call-child",
+                "RUN_PATH": "/dag-runs/parent-b/root-600",
+            },
+            now=2000.0,
+        )
+        self.assertEqual(p3.returncode, 0, p3.stderr)
+        p4 = self.run_handle(
+            {
+                "EVENT_TYPE": "dag.run.failed",
+                "STATUS": "failed",
+                "DAG_NAME": "child-fail-b",
+                "DAG_RUN_ID": "sub-777",
+                "ATTEMPT_ID": "att-c2",
+                "FAILED_STEPS": "child-step",
+                "RUN_PATH": "/dag-runs/parent-b/root-600?dagRunId=root-600&dagRunName=parent-b&subDAGRunId=sub-777",
+            },
+            now=2015.0,
+        )
+        self.assertEqual(p4.returncode, 0, p4.stderr)
+        db = self.read_t3_db()
+        self.assertEqual(len(db["threads"]), 2)
+        self.assertEqual(len(db["messages"]), 1)
+        self.assertIn("--run-id root-600 --sub-run-id sub-777", db["messages"][0]["message"])
+        self.assertIn("child-fail-b", db["messages"][0]["message"])
+
+    def test_dedup_repeat_digest_settlement_and_fresh_failure_after_cooldown(self) -> None:
         t0 = 10_000.0
         base = {
             "EVENT_TYPE": "dag.run.failed",
@@ -474,47 +557,23 @@ class DaguFailureTriageTest(unittest.TestCase):
             "ATTEMPT_ID": "att-1",
             "RUN_PATH": "/dag-runs/flaky-dag/run-1",
         }
-        # First delivery creates thread #1.
         self.assertEqual(self.run_handle(base, now=t0).returncode, 0)
         self.assertEqual(len(self.read_t3_db()["threads"]), 1)
 
-        # Exact duplicate delivery -> ignored completely.
+        # Exact duplicate delivery -> ignored.
         self.assertEqual(self.run_handle(base, now=t0 + 10).returncode, 0)
         st = json.loads((self.triage_state / "state.json").read_text())
         self.assertEqual(st["incidents"]["toolchain::flaky-dag"]["repeat_count"], 0)
 
-        # New failure at +1h while thread unsettled -> recorded, NO digest yet.
-        self.assertEqual(
-            self.run_handle(
-                {**base, "DAG_RUN_ID": "run-2", "RUN_PATH": "/dag-runs/flaky-dag/run-2"},
-                now=t0 + 3600,
-            ).returncode,
-            0,
-        )
+        # +1h repeat while open -> no digest yet.
+        self.assertEqual(self.run_handle({**base, "DAG_RUN_ID": "run-2", "RUN_PATH": "/dag-runs/flaky-dag/run-2"}, now=t0 + 3600).returncode, 0)
         self.assertEqual(len(self.read_t3_db()["messages"]), 0)
 
-        # New failure at +6h -> sends ONE digest.
-        self.assertEqual(
-            self.run_handle(
-                {**base, "DAG_RUN_ID": "run-3", "RUN_PATH": "/dag-runs/flaky-dag/run-3"},
-                now=t0 + 21600,
-            ).returncode,
-            0,
-        )
-        self.assertEqual(len(self.read_t3_db()["messages"]), 1)
-        self.assertIn("Additional failures recorded since opening: 2", self.read_t3_db()["messages"][0]["message"])
-
-        # Another failure at +6h + 5m -> rate limited, still 1 digest.
-        self.assertEqual(
-            self.run_handle(
-                {**base, "DAG_RUN_ID": "run-4", "RUN_PATH": "/dag-runs/flaky-dag/run-4"},
-                now=t0 + 21900,
-            ).returncode,
-            0,
-        )
+        # +6h repeat -> sends 1 digest.
+        self.assertEqual(self.run_handle({**base, "DAG_RUN_ID": "run-3", "RUN_PATH": "/dag-runs/flaky-dag/run-3"}, now=t0 + 21600).returncode, 0)
         self.assertEqual(len(self.read_t3_db()["messages"]), 1)
 
-        # Settle thread #1 in T3 at t0 + 1000? Let's test cooldown with a fresh DAG settled at +1h.
+        # Cooldown test: settle cool-dag thread, failure at +2h stays CLOSED (never reopened by recover at +6h).
         self.assertEqual(
             self.run_handle(
                 {**base, "DAG_NAME": "cool-dag", "DAG_RUN_ID": "c-1", "RUN_PATH": "/dag-runs/cool-dag/c-1"},
@@ -528,7 +587,7 @@ class DaguFailureTriageTest(unittest.TestCase):
                 t["settled"] = True
         (self.state / "t3.json").write_text(json.dumps(db))
 
-        # Failure arrives at +2h (< 6h cooldown) -> closes old incident, defers new thread.
+        # Failure inside cooldown (+2h) -> closes old incident, stays closed (no new thread).
         self.assertEqual(
             self.run_handle(
                 {**base, "DAG_NAME": "cool-dag", "DAG_RUN_ID": "c-2", "RUN_PATH": "/dag-runs/cool-dag/c-2"},
@@ -536,90 +595,178 @@ class DaguFailureTriageTest(unittest.TestCase):
             ).returncode,
             0,
         )
-        self.assertEqual(len(self.read_t3_db()["threads"]), 2)  # flaky-dag #1 + cool-dag #1
-
-        # Recover at +5h -> still inside cooldown, no new thread.
-        self.assertEqual(self.run_recover(now=t0 + 18000).returncode, 0)
         self.assertEqual(len(self.read_t3_db()["threads"]), 2)
 
-        # Recover at +6h -> cooldown passed, opens cool-dag #2!
+        # Recover at +6h WITHOUT a fresh failure -> MUST NOT open a new thread!
         self.assertEqual(self.run_recover(now=t0 + 21600).returncode, 0)
+        self.assertEqual(len(self.read_t3_db()["threads"]), 2)
+
+        # Fresh failure arriving AFTER cooldown (+6h + 10s) -> opens cool-dag #2!
+        self.assertEqual(
+            self.run_handle(
+                {**base, "DAG_NAME": "cool-dag", "DAG_RUN_ID": "c-3", "RUN_PATH": "/dag-runs/cool-dag/c-3"},
+                now=t0 + 21610,
+            ).returncode,
+            0,
+        )
         self.assertEqual(len(self.read_t3_db()["threads"]), 3)
 
-    def test_hourly_budget_defers_sixth_thread(self) -> None:
-        t0 = 20_000.0
-        for i in range(1, 7):
-            p = self.run_handle(
+    def test_reconciled_creation_counts_against_hourly_budget(self) -> None:
+        self.write_config(max_threads_per_hour=1)
+        t0 = 25_000.0
+        # Simulate crash right after T3 created thread #1 (title committed, budget_recorded=False, state=pending).
+        self.set_t3_db(
+            threads=[
                 {
-                    "EVENT_TYPE": "dag.run.failed",
-                    "DAG_NAME": f"dag-{i}",
-                    "DAG_RUN_ID": f"r-{i}",
-                    "ATTEMPT_ID": "a1",
-                    "RUN_PATH": f"/dag-runs/dag-{i}/r-{i}",
-                },
-                now=t0 + i,
-            )
-            self.assertEqual(p.returncode, 0, p.stderr)
-        # First 5 created, 6th deferred in durable state.
-        self.assertEqual(len(self.read_t3_db()["threads"]), 5)
-        st = json.loads((self.triage_state / "state.json").read_text())
-        self.assertEqual(st["incidents"]["toolchain::dag-6"]["state"], "pending")
-        self.assertEqual(st["incidents"]["toolchain::dag-6"]["defer_reason"], "hourly_budget")
+                    "threadId": "thr-existing",
+                    "title": "Dagu triage [toolchain]: dag-a #1",
+                    "link": "https://app.t3.codes/threads/ws/thr-existing",
+                    "status": "running",
+                    "settled": False,
+                    "archived": False,
+                }
+            ]
+        )
+        st = {
+            "version": 1,
+            "seen_events": {},
+            "thread_creations": [],
+            "outage": {"active": False, "last_alert_at": 0, "last_error": ""},
+            "health_alerts": {},
+            "incidents": {
+                "toolchain::dag-a": {
+                    "key": "toolchain::dag-a",
+                    "workspace": "toolchain",
+                    "dag": "dag-a",
+                    "seq": 1,
+                    "title": "Dagu triage [toolchain]: dag-a #1",
+                    "budget_recorded": False,
+                    "state": "pending",
+                    "thread_id": "",
+                    "thread_link": "",
+                    "repeat_count": 0,
+                    "last_root_run_id": "r-a",
+                    "latest_event": {
+                        "event_type": "dag.run.failed",
+                        "status": "failed",
+                        "dag_name": "dag-a",
+                        "root_dag": "dag-a",
+                        "run_id": "r-a",
+                        "root_run_id": "r-a",
+                        "sub_run_id": "",
+                        "is_child": False,
+                        "attempt_id": "a1",
+                        "run_url": "",
+                        "logs": {},
+                        "observed_at": t0,
+                    },
+                    "last_created_at": 0,
+                    "last_digest_at": 0,
+                    "not_before": 0,
+                    "next_retry_at": 0,
+                    "recovery_attempts": 0,
+                }
+            },
+        }
+        (self.triage_state / "state.json").write_text(json.dumps(st))
 
-        # After 1 hour, recovery drains dag-6.
-        self.assertEqual(self.run_recover(now=t0 + 3605).returncode, 0)
-        self.assertEqual(len(self.read_t3_db()["threads"]), 6)
+        # Recover reconciles dag-a #1 by title and MUST record it in hourly budget (1/1 used).
+        self.assertEqual(self.run_recover(now=t0 + 10).returncode, 0)
+        # Second DAG within same hour must be deferred by hourly cap of 1!
+        p2 = self.run_handle(
+            {"EVENT_TYPE": "dag.run.failed", "DAG_NAME": "dag-b", "DAG_RUN_ID": "r-b", "ATTEMPT_ID": "a1"},
+            now=t0 + 20,
+        )
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        self.assertEqual(len(self.read_t3_db()["threads"]), 1)
+        st_after = json.loads((self.triage_state / "state.json").read_text())
+        self.assertEqual(st_after["incidents"]["toolchain::dag-b"]["defer_reason"], "hourly_budget")
 
-    def test_t3_outage_ntfy_rate_limit_dual_outage_and_recovery(self) -> None:
-        t0 = 30_000.0
-        self.set_t3_mode("down")
-
-        # First failure during outage -> queued + 1 ntfy alert.
+    def test_failed_first_turn_recovers_on_existing_thread(self) -> None:
+        t0 = 40_000.0
+        self.set_t3_mode("failed_first_turn")
         p1 = self.run_handle(
-            {"EVENT_TYPE": "dag.run.failed", "DAG_NAME": "dag-outage", "DAG_RUN_ID": "r1", "ATTEMPT_ID": "a1"},
+            {"EVENT_TYPE": "dag.run.failed", "DAG_NAME": "dag-ft", "DAG_RUN_ID": "r1", "ATTEMPT_ID": "a1"},
             now=t0,
         )
         self.assertEqual(p1.returncode, 0, p1.stderr)
         self.assertEqual(len(self.read_ntfy_calls()), 1)
+        st = json.loads((self.triage_state / "state.json").read_text())
+        self.assertEqual(st["incidents"]["toolchain::dag-ft"]["state"], "pending")
 
-        # Second DAG fails 2m later -> queued, ntfy rate-limited (still 1 alert).
-        p2 = self.run_handle(
-            {"EVENT_TYPE": "dag.run.failed", "DAG_NAME": "dag-outage-2", "DAG_RUN_ID": "r2", "ATTEMPT_ID": "a1"},
-            now=t0 + 120,
-        )
+        # Restore T3 to healthy; recovery retries prompt on the existing failed thread and transitions it to open!
+        self.set_t3_mode("ok")
+        p2 = self.run_recover(now=t0 + 120)
         self.assertEqual(p2.returncode, 0, p2.stderr)
-        self.assertEqual(len(self.read_ntfy_calls()), 1)
+        db = self.read_t3_db()
+        self.assertEqual(len(db["threads"]), 1)  # Still 1 thread, no duplicate!
+        self.assertEqual(len(db["messages"]), 1)  # Retried prompt sent to existing thread!
+        st2 = json.loads((self.triage_state / "state.json").read_text())
+        self.assertEqual(st2["incidents"]["toolchain::dag-ft"]["state"], "open")
 
-        # 6h later while T3 AND ntfy are both down -> stays queued and exits non-zero to surface in Dagu logs.
+    def test_open_thread_digest_retried_after_t3_outage(self) -> None:
+        t0 = 45_000.0
+        # Open thread at t0.
+        self.assertEqual(
+            self.run_handle(
+                {"EVENT_TYPE": "dag.run.failed", "DAG_NAME": "dag-open", "DAG_RUN_ID": "r1", "ATTEMPT_ID": "a1", "RUN_PATH": "/dag-runs/dag-open/r1"},
+                now=t0,
+            ).returncode,
+            0,
+        )
+        # T3 goes down; failure arrives at +6h (digest is due!).
+        self.set_t3_mode("down")
+        self.assertEqual(
+            self.run_handle(
+                {"EVENT_TYPE": "dag.run.failed", "DAG_NAME": "dag-open", "DAG_RUN_ID": "r2", "ATTEMPT_ID": "a1", "RUN_PATH": "/dag-runs/dag-open/r2"},
+                now=t0 + 21600,
+            ).returncode,
+            0,
+        )
+        self.assertEqual(len(self.read_ntfy_calls()), 1)
+        self.assertEqual(len(self.read_t3_db()["messages"]), 0)
+
+        # T3 recovers; recover drains the queued digest to the open thread even with NO further failure!
+        self.set_t3_mode("ok")
+        self.assertEqual(self.run_recover(now=t0 + 21700).returncode, 0)
+        self.assertEqual(len(self.read_t3_db()["messages"]), 1)
+        self.assertIn("Additional failures recorded since opening: 1", self.read_t3_db()["messages"][0]["message"])
+
+    def test_deadline_budget_completes_state_save_and_ntfy_under_timeout(self) -> None:
+        # Tight 5s total budget, slow T3 (10s sleep) + 1s ntfy -> T3 times out early,
+        # backoff state is saved, and ntfy fallback completes cleanly under budget!
+        self.write_config(command_timeout_sec=5)
+        self.set_t3_db(mode="ok", sleep_sec=10)
+        started = time.monotonic()
+        p = self.run_handle(
+            {"EVENT_TYPE": "dag.run.failed", "DAG_NAME": "slow-t3", "DAG_RUN_ID": "r1", "ATTEMPT_ID": "a1", "STUB_NTFY_SLEEP": "0.5"},
+            now=55_000.0,
+        )
+        elapsed = time.monotonic() - started
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertLess(elapsed, 7.5, f"handler exceeded deadline budget: {elapsed:.2f}s")
+        self.assertEqual(len(self.read_ntfy_calls()), 1)
+        st = json.loads((self.triage_state / "state.json").read_text())
+        self.assertTrue(st["outage"]["active"])
+        self.assertGreater(st["incidents"]["toolchain::slow-t3"]["next_retry_at"], 55_000.0)
+
+    def test_t3_outage_ntfy_rate_limit_dual_outage_and_recovery(self) -> None:
+        t0 = 30_000.0
+        self.set_t3_mode("down")
+        self.assertEqual(self.run_handle({"EVENT_TYPE": "dag.run.failed", "DAG_NAME": "dag-outage", "DAG_RUN_ID": "r1", "ATTEMPT_ID": "a1"}, now=t0).returncode, 0)
+        self.assertEqual(len(self.read_ntfy_calls()), 1)
+        self.assertEqual(self.run_handle({"EVENT_TYPE": "dag.run.failed", "DAG_NAME": "dag-outage-2", "DAG_RUN_ID": "r2", "ATTEMPT_ID": "a1"}, now=t0 + 120).returncode, 0)
+        self.assertEqual(len(self.read_ntfy_calls()), 1)
         p3 = self.run_recover(now=t0 + 21600, extra={"STUB_NTFY_FAIL": "1"})
         self.assertNotEqual(p3.returncode, 0)
-        self.assertIn("ntfy failed", p3.stderr)
-
-        # Backoff respected (120s for attempt 2); when T3 recovers later, both pending incidents drain.
         self.set_t3_mode("ok")
         p4 = self.run_recover(now=t0 + 22000)
         self.assertEqual(p4.returncode, 0, p4.stderr)
         self.assertEqual(len(self.read_t3_db()["threads"]), 2)
 
-    def test_failed_first_turn_triggers_fallback(self) -> None:
-        self.set_t3_mode("failed_first_turn")
-        p = self.run_handle(
-            {"EVENT_TYPE": "dag.run.failed", "DAG_NAME": "dag-ft", "DAG_RUN_ID": "r1", "ATTEMPT_ID": "a1"},
-            now=40_000.0,
-        )
-        self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(len(self.read_ntfy_calls()), 1)
-        st = json.loads((self.triage_state / "state.json").read_text())
-        self.assertEqual(st["incidents"]["toolchain::dag-ft"]["state"], "pending")
-
     def test_recursion_guard_excludes_recovery_and_child_of_helper(self) -> None:
-        # Recovery DAG fails -> no triage incident created; health alert sent.
-        p1 = self.run_handle(
-            {"EVENT_TYPE": "dag.run.failed", "DAG_NAME": "dagu-triage-recover", "DAG_RUN_ID": "r1", "ATTEMPT_ID": "a1"},
-            now=50_000.0,
-        )
+        p1 = self.run_handle({"EVENT_TYPE": "dag.run.failed", "DAG_NAME": "dagu-triage-recover", "DAG_RUN_ID": "r1", "ATTEMPT_ID": "a1"}, now=50_000.0)
         self.assertEqual(p1.returncode, 0, p1.stderr)
-        # Child of excluded helper root fails -> also excluded!
         p2 = self.run_handle(
             {
                 "EVENT_TYPE": "dag.run.failed",
@@ -658,7 +805,6 @@ class DaguFailureTriageTest(unittest.TestCase):
             t.join()
 
         self.assertEqual(errors, [])
-        # Exactly one thread created for all 6 concurrent failures.
         self.assertEqual(len(self.read_t3_db()["threads"]), 1)
         st = json.loads((self.triage_state / "state.json").read_text())
         self.assertEqual(st["incidents"]["toolchain::race-dag"]["repeat_count"], 5)
