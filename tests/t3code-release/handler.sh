@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs dags/t3code-release.yml in a scratch Dagu for each workflow conclusion, with
-# the shared sub-DAGs and scripts of workflows main and its test stubs for gh, t3 and
-# ntfy. Checks that anything but success starts the investigation thread and
+# the shared sub-DAGs and scripts of workflows main, its test stubs for gh and t3,
+# and a notify-send stub of its own (stubs/). Checks that anything but success starts the investigation thread and
 # notifies, success does neither, and a failed dispatch notifies through the handler.
 # Usage: tests/t3code-release/handler.sh   (WORKFLOWS_MAIN=<main checkout> [/workflows/main])
 set -euo pipefail
@@ -32,7 +32,7 @@ env:
   - GH_WORKFLOW_RUN_INTERVAL: "0"
   - NTFY_TOPIC: sample-topic
   - XDG_STATE_HOME: $dir/xdg
-  - PATH: $main/tests/reactions/stubs:$main/bin:${PATH}
+  - PATH: $root/tests/t3code-release/stubs:$main/tests/reactions/stubs:$main/bin:${PATH}
 EOF
     cat >"$dir/config.yml" <<EOF
 skip_examples: true
@@ -52,7 +52,7 @@ step() { grep -Eq "$1 .*\\[$2\\]|$1 \\[$2\\]" <<<"$status"; }
 run success
 check "dispatches the version" grep -q 'stdin {"version": "0.1.14"}' "$stub/gh.log"
 check "does not investigate" step investigate skipped
-check "does not notify" test ! -e "$stub/ntfy.log"
+check "does not notify" test ! -e "$stub/notify.log"
 
 for conclusion in failure cancelled timed_out neutral skipped; do
     run "$conclusion"
@@ -60,12 +60,12 @@ for conclusion in failure cancelled timed_out neutral skipped; do
     check "in the devcontainers project, on gpt-6.1-terra at high effort" \
         grep -q -- '--provider codex --model gpt-6.1-terra --option reasoningEffort=high /workspace/workspaces/devcontainers -' "$stub/start.argv"
     check "naming the release and the run" grep -q 'actions/runs/42 (conclusion: '"$conclusion"')' "$stub/start.message"
-    check "and notifies with the thread" grep -q -- '--click https://t3/thread-0' "$stub/ntfy.log"
+    check "and notifies with the thread" grep -q -- '--url https://t3/thread-0' "$stub/notify.log"
 done
 
 run failure 1
 check "a failed dispatch fails the run" grep -q 'Result: Failed' <<<"$status"
-check "and the handler notifies" grep -q 't3code-release failed for v0.1.14' "$stub/ntfy.log"
+check "and the handler notifies" grep -q 't3code-release failed for v0.1.14' "$stub/notify.log"
 
 echo "$checks checks, $failures failed"
 [ "$failures" -eq 0 ]

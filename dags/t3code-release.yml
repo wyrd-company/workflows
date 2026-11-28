@@ -51,8 +51,11 @@ steps:
         PROVIDER: codex
         MODEL: gpt-6.1-terra
         OPTIONS: reasoningEffort=high
-        ORIGIN: "${DAG_NAME}/${DAG_RUN_ID}"
         MESSAGE: |
+          Started by Dagu run ${DAG_NAME}/${DAG_RUN_ID}. No git operator is registered
+          for this thread: prepare the change, then ask in Discord for an operator to
+          adopt it before any commit.
+
           T3 Code ${TAG} was released upstream (release page: ${URL}) and the
           devcontainers "T3 Code upstream" workflow did not pass with it:
           ${E2E.outputs.RUN_URL} (conclusion: ${E2E.outputs.CONCLUSION}).
@@ -79,4 +82,4 @@ steps:
 
 handler_on:
   failure:
-    run: notify --title "t3code-release failed for ${TAG}" --priority high -- "Dagu run ${DAG_RUN_ID} failed, so T3 Code ${TAG} was not tested against the t3code-server feature."
+    run: notify-send --title "t3code-release failed for ${TAG}" --priority high --message "Dagu run ${DAG_RUN_ID} failed, so T3 Code ${TAG} was not tested against the t3code-server feature."
