@@ -39,7 +39,9 @@ steps:
     depends: [e2e]
     preconditions:
       - condition: "${E2E.outputs.CONCLUSION}"
-        expected: "re:^(?:failure|cancelled|timed_out|action_required|startup_failure|stale|unknown)$"
+        # Anything but success: failure, cancelled, timed_out, neutral, skipped, ...
+        expected: success
+        negate: true
     action: dag.run
     with:
       dag: t3-thread-start
