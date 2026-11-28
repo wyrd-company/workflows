@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import hashlib
+import time
 import json
 import os
 import subprocess
@@ -273,6 +274,7 @@ def title_lock(title: str):
 
 
 def main(argv: list[str]) -> int:
+    started = time.monotonic()
     args = build_parser().parse_args(argv)
 
     if args.option and (not args.provider or not args.model):
@@ -363,10 +365,15 @@ def main(argv: list[str]) -> int:
                 thread_obj = parsed.get("thread") if isinstance(parsed.get("thread"), dict) else parsed
                 norm = normalize_thread(thread_obj)
                 if norm["threadId"]:
-                    if not norm["link"]:
-                        # `t3 thread start --json` prints only the id; `thread show` has the link
+                    # `t3 thread start --json` prints only the id; `thread show` has the link.
+                    # The lookup is optional, so it only uses what is left of --timeout,
+                    # counted from the start: a caller such as triage allows the helper
+                    # little more than that, and must still get the thread id.
+                    left = args.timeout - (time.monotonic() - started)
+                    shown = None
+                    if not norm["link"] and left >= 0.2:
                         try:
-                            shown = show_thread(norm["threadId"], env=env, timeout=args.timeout)
+                            shown = show_thread(norm["threadId"], env=env, timeout=left)
                         except subprocess.TimeoutExpired:
                             shown = None
                         if shown and shown["link"]:
