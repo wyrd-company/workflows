@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# t3 stand-in that always fails, for the handler's failure case
+echo "t3 stub: unavailable" >&2
+exit 1
