@@ -682,7 +682,8 @@ class DaguFailureTriageTest(unittest.TestCase):
         st_after = json.loads((self.triage_state / "state.json").read_text())
         self.assertEqual(st_after["incidents"]["toolchain::dag-b"]["defer_reason"], "hourly_budget")
 
-    def test_failed_first_turn_recovers_on_existing_thread(self) -> None:
+    def test_failed_first_turn_reserves_hourly_cap_and_recovers_at_capacity(self) -> None:
+        self.write_config(max_threads_per_hour=1)
         t0 = 40_000.0
         self.set_t3_mode("failed_first_turn")
         p1 = self.run_handle(
@@ -694,19 +695,29 @@ class DaguFailureTriageTest(unittest.TestCase):
         st = json.loads((self.triage_state / "state.json").read_text())
         self.assertEqual(st["incidents"]["toolchain::dag-ft"]["state"], "pending")
 
-        # Restore T3 to healthy; recovery retries prompt on the existing failed thread and transitions it to open!
+        # 10s later, another DAG fails while cap is 1: MUST be deferred (not create a 2nd thread!).
         self.set_t3_mode("ok")
+        p_other = self.run_handle(
+            {"EVENT_TYPE": "dag.run.failed", "DAG_NAME": "dag-other", "DAG_RUN_ID": "r2", "ATTEMPT_ID": "a1"},
+            now=t0 + 10,
+        )
+        self.assertEqual(p_other.returncode, 0, p_other.stderr)
+        self.assertEqual(len(self.read_t3_db()["threads"]), 1)
+        st_other = json.loads((self.triage_state / "state.json").read_text())
+        self.assertEqual(st_other["incidents"]["toolchain::dag-other"]["defer_reason"], "hourly_budget")
+
+        # Recovery retries prompt on dag-ft's existing thread EVEN AT CAPACITY (1/1 reserved) and opens it!
         p2 = self.run_recover(now=t0 + 120)
         self.assertEqual(p2.returncode, 0, p2.stderr)
         db = self.read_t3_db()
-        self.assertEqual(len(db["threads"]), 1)  # Still 1 thread, no duplicate!
-        self.assertEqual(len(db["messages"]), 1)  # Retried prompt sent to existing thread!
+        self.assertEqual(len(db["threads"]), 1)
+        self.assertEqual(len(db["messages"]), 1)
         st2 = json.loads((self.triage_state / "state.json").read_text())
         self.assertEqual(st2["incidents"]["toolchain::dag-ft"]["state"], "open")
+        self.assertEqual(st2["incidents"]["toolchain::dag-other"]["state"], "pending")
 
-    def test_open_thread_digest_retried_after_t3_outage(self) -> None:
+    def test_open_thread_digest_retried_and_incoming_failures_honor_backoff(self) -> None:
         t0 = 45_000.0
-        # Open thread at t0.
         self.assertEqual(
             self.run_handle(
                 {"EVENT_TYPE": "dag.run.failed", "DAG_NAME": "dag-open", "DAG_RUN_ID": "r1", "ATTEMPT_ID": "a1", "RUN_PATH": "/dag-runs/dag-open/r1"},
@@ -714,7 +725,7 @@ class DaguFailureTriageTest(unittest.TestCase):
             ).returncode,
             0,
         )
-        # T3 goes down; failure arrives at +6h (digest is due!).
+        # T3 goes down; failure arrives at +6h -> sets update_next_retry_at = t0 + 21660, update_attempts = 1.
         self.set_t3_mode("down")
         self.assertEqual(
             self.run_handle(
@@ -724,27 +735,41 @@ class DaguFailureTriageTest(unittest.TestCase):
             0,
         )
         self.assertEqual(len(self.read_ntfy_calls()), 1)
-        self.assertEqual(len(self.read_t3_db()["messages"]), 0)
+        cmds_before = len((self.state / "t3-cmd.jsonl").read_text().splitlines())
 
-        # T3 recovers; recover drains the queued digest to the open thread even with NO further failure!
+        # Another failure 1s later during backoff -> MUST NOT call T3 or push out update_next_retry_at!
+        self.assertEqual(
+            self.run_handle(
+                {"EVENT_TYPE": "dag.run.failed", "DAG_NAME": "dag-open", "DAG_RUN_ID": "r3", "ATTEMPT_ID": "a1", "RUN_PATH": "/dag-runs/dag-open/r3"},
+                now=t0 + 21601,
+            ).returncode,
+            0,
+        )
+        cmds_after = len((self.state / "t3-cmd.jsonl").read_text().splitlines())
+        self.assertEqual(cmds_after, cmds_before)
+        st_mid = json.loads((self.triage_state / "state.json").read_text())
+        self.assertEqual(st_mid["incidents"]["toolchain::dag-open"]["update_attempts"], 1)
+        self.assertEqual(st_mid["incidents"]["toolchain::dag-open"]["update_next_retry_at"], t0 + 21660)
+
+        # T3 recovers; recover drains the queued digest to the open thread with both repeats recorded!
         self.set_t3_mode("ok")
         self.assertEqual(self.run_recover(now=t0 + 21700).returncode, 0)
         self.assertEqual(len(self.read_t3_db()["messages"]), 1)
-        self.assertIn("Additional failures recorded since opening: 1", self.read_t3_db()["messages"][0]["message"])
+        self.assertIn("Additional failures recorded since opening: 2", self.read_t3_db()["messages"][0]["message"])
 
-    def test_deadline_budget_completes_state_save_and_ntfy_under_timeout(self) -> None:
-        # Tight 5s total budget, slow T3 (10s sleep) + 1s ntfy -> T3 times out early,
-        # backoff state is saved, and ntfy fallback completes cleanly under budget!
-        self.write_config(command_timeout_sec=5)
-        self.set_t3_db(mode="ok", sleep_sec=10)
+    def test_deadline_budget_completes_8s_ntfy_fallback_under_dagu_30s_limit(self) -> None:
+        # Even at 20s budget (inside Dagu's 30s limit): slow T3 (30s) + realistic 8s ntfy publisher
+        # MUST save backoff state AND deliver the ntfy alert cleanly before the budget expires!
+        self.write_config(command_timeout_sec=20)
+        self.set_t3_db(mode="ok", sleep_sec=30)
         started = time.monotonic()
         p = self.run_handle(
-            {"EVENT_TYPE": "dag.run.failed", "DAG_NAME": "slow-t3", "DAG_RUN_ID": "r1", "ATTEMPT_ID": "a1", "STUB_NTFY_SLEEP": "0.5"},
+            {"EVENT_TYPE": "dag.run.failed", "DAG_NAME": "slow-t3", "DAG_RUN_ID": "r1", "ATTEMPT_ID": "a1", "STUB_NTFY_SLEEP": "8"},
             now=55_000.0,
         )
         elapsed = time.monotonic() - started
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertLess(elapsed, 7.5, f"handler exceeded deadline budget: {elapsed:.2f}s")
+        self.assertLess(elapsed, 21.0, f"handler exceeded budget: {elapsed:.2f}s")
         self.assertEqual(len(self.read_ntfy_calls()), 1)
         st = json.loads((self.triage_state / "state.json").read_text())
         self.assertTrue(st["outage"]["active"])

@@ -253,12 +253,19 @@ DAGU_HOME="$tmp/home" dagu start -c "$tmp/config.yml" "$tmp/dags/partial-dag.yml
 # Clean success
 DAGU_HOME="$tmp/home" dagu start -c "$tmp/config.yml" "$tmp/dags/ok-dag.yml" >/dev/null 2>&1
 
-# Real aborted run (start in background and stop with `dagu stop`)
+# Real aborted run (wait until running, stop cleanly, and assert terminal Aborted status)
 DAGU_HOME="$tmp/home" dagu start -c "$tmp/config.yml" --run-id abort_run_1 "$tmp/dags/abort-dag.yml" >/dev/null 2>&1 &
 abort_pid=$!
-sleep 1
-DAGU_HOME="$tmp/home" dagu stop -c "$tmp/config.yml" --run-id abort_run_1 abort-dag >/dev/null 2>&1 || true
+for _ in $(seq 1 20); do
+    if DAGU_HOME="$tmp/home" dagu status -c "$tmp/config.yml" --run-id abort_run_1 abort-dag 2>/dev/null | grep -qi 'running'; then
+        break
+    fi
+    sleep 0.25
+done
+DAGU_HOME="$tmp/home" dagu stop -c "$tmp/config.yml" --run-id abort_run_1 abort-dag >/dev/null
 wait "$abort_pid" 2>/dev/null || true
+abort_status=$(DAGU_HOME="$tmp/home" dagu status -c "$tmp/config.yml" --run-id abort_run_1 abort-dag 2>&1)
+grep -qi 'aborted' <<<"$abort_status" || { echo "FAIL: abort-dag did not reach Aborted state: $abort_status" >&2; exit 1; }
 
 # Failure cases
 DAGU_HOME="$tmp/home" dagu start -c "$tmp/config.yml" "$tmp/dags/fail-custom-handlers.yml" >/dev/null 2>&1 || true
