@@ -716,6 +716,34 @@ class DaguFailureTriageTest(unittest.TestCase):
         self.assertEqual(st2["incidents"]["toolchain::dag-ft"]["state"], "open")
         self.assertEqual(st2["incidents"]["toolchain::dag-other"]["state"], "pending")
 
+    def test_hourly_cap_enforced_after_multi_hour_outage_recovery(self) -> None:
+        self.write_config(max_threads_per_hour=1)
+        t0 = 42_000.0
+        self.set_t3_mode("down")
+        # Both DAGs fail during outage; dag-a reserves a slot at t0, dag-b defers.
+        self.assertEqual(
+            self.run_handle(
+                {"EVENT_TYPE": "dag.run.failed", "DAG_NAME": "outage-a", "DAG_RUN_ID": "r1", "ATTEMPT_ID": "a1"},
+                now=t0,
+            ).returncode,
+            0,
+        )
+        self.assertEqual(
+            self.run_handle(
+                {"EVENT_TYPE": "dag.run.failed", "DAG_NAME": "outage-b", "DAG_RUN_ID": "r2", "ATTEMPT_ID": "a1"},
+                now=t0 + 10,
+            ).returncode,
+            0,
+        )
+        # 2 hours later (>1h reservation window), T3 returns: recovery MUST create ONLY 1 thread (cap=1)!
+        self.set_t3_mode("ok")
+        self.assertEqual(self.run_recover(now=t0 + 7200).returncode, 0)
+        self.assertEqual(len(self.read_t3_db()["threads"]), 1)
+        st = json.loads((self.triage_state / "state.json").read_text())
+        self.assertEqual(st["incidents"]["toolchain::outage-a"]["state"], "open")
+        self.assertEqual(st["incidents"]["toolchain::outage-b"]["state"], "pending")
+        self.assertEqual(st["incidents"]["toolchain::outage-b"]["defer_reason"], "hourly_budget")
+
     def test_open_thread_digest_retried_and_incoming_failures_honor_backoff(self) -> None:
         t0 = 45_000.0
         self.assertEqual(

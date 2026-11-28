@@ -781,6 +781,7 @@ def mark_incident_closed(incident: dict[str, Any]) -> None:
     incident["thread_link"] = ""
     incident["title"] = ""
     incident["budget_recorded"] = False
+    incident["budget_reserved_at"] = 0
     incident["repeat_count"] = 0
     incident["recovery_attempts"] = 0
     incident["next_retry_at"] = 0
@@ -814,15 +815,20 @@ def attempt_launch_for_incident(
 
     creations = prune_hourly_creations(state, now)
     max_per_hour = int(cfg.get("max_threads_per_hour", 5))
-    if not incident.get("budget_recorded") and len(creations) >= max_per_hour:
+    reserved_at = float(incident.get("budget_reserved_at") or 0)
+    has_active_reservation = reserved_at > (now - 3600.0)
+    if not has_active_reservation and len(creations) >= max_per_hour:
         incident["state"] = "pending"
         incident["not_before"] = min(creations) + 3600.0
         incident["defer_reason"] = "hourly_budget"
         return ("deferred", "hourly_budget")
 
-    # Commit incident, stable title, AND hourly launch-slot reservation BEFORE
-    # calling T3 so a failed initial turn or crash still counts once against the
-    # workspace cap and retrying/reconciling that incident is allowed at capacity.
+    # Commit incident, stable title, AND active hourly launch-slot reservation
+    # BEFORE calling T3 so:
+    # - a failed initial turn or crash counts once against the current hour's cap,
+    # - retrying/reconciling within that hour is permitted at capacity, and
+    # - if a T3 outage outlasts the reservation window (>1h), a fresh slot is
+    #   reserved when launching in the new hour so recovery cannot exceed the cap.
     if not incident.get("title"):
         seq = int(incident.get("seq") or 0) + 1
         incident["seq"] = seq
@@ -830,9 +836,10 @@ def attempt_launch_for_incident(
             f"Dagu triage [{clean_inline(incident['workspace'], 40)}]: "
             f"{clean_inline(incident['dag'], 80)} #{seq}"
         )
-        incident["budget_recorded"] = False
-    if not incident.get("budget_recorded"):
+        has_active_reservation = False
+    if not has_active_reservation:
         state["thread_creations"].append(now)
+        incident["budget_reserved_at"] = now
         incident["budget_recorded"] = True
     incident["state"] = "pending"
     incident["defer_reason"] = ""
@@ -867,11 +874,6 @@ def attempt_launch_for_incident(
         delivered = incident.setdefault("delivered_sub_runs", [])
         if ev["sub_run_id"] not in delivered:
             delivered.append(ev["sub_run_id"])
-    # Account for every newly opened incident's thread exactly once in the
-    # workspace hourly cap, including reconciled creations after a crash.
-    if not incident.get("budget_recorded"):
-        state["thread_creations"].append(now)
-        incident["budget_recorded"] = True
     return ("launched", incident["thread_id"])
 
 
