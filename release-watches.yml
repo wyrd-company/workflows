@@ -16,7 +16,6 @@
 #     run: t3code-release            # handler DAG in dags/
 #     params:
 #       PROJECT: /workspace/...
-#     backfill: 0                    # first poll: start the N newest matches
 watches:
   # A stable T3 Code release can break the t3code-server devcontainer feature at startup.
   # Its feed is mostly nightlies and mobile builds, so a stable release falls off it in a
