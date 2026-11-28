@@ -1,0 +1,80 @@
+# Release-watch handler for watch t3code-stable (../release-watches.yml): each stable
+# T3 Code release runs the devcontainers repository's "T3 Code upstream" workflow,
+# which starts that version under the t3code-server feature. When it does not pass, a
+# thread in the devcontainers project investigates, fixes the feature and releases it.
+# See wiki/t3code-release.md.
+description: Test the t3code-server feature against a new stable T3 Code; investigate on failure
+
+params:
+  - WATCH: ""
+  - REPO: ""
+  - KIND: ""
+  - TAG: ""
+  - VERSION: ""
+  - TITLE: ""
+  - URL: ""
+  - PUBLISHED_AT: ""
+  - PRERELEASE: ""
+  - COMMIT: ""
+  - SOURCE: ""
+  - PROJECT: /workspace/workspaces/devcontainers
+
+# The test builds images and waits for them; never two at once
+queue: t3code-release
+overlap_policy: all
+
+steps:
+  - id: e2e
+    action: dag.run
+    with:
+      dag: gh-workflow-run
+      params:
+        REPO: wyrd-company/devcontainers
+        WORKFLOW: t3code-upstream.yml
+        INPUTS: '{"version": "${VERSION}"}'
+        TIMEOUT_SEC: "2700"
+    output: E2E
+
+  - id: investigate
+    depends: [e2e]
+    preconditions:
+      - condition: "${E2E.outputs.CONCLUSION}"
+        expected: "re:^(?:failure|cancelled|timed_out|action_required|startup_failure|stale|unknown)$"
+    action: dag.run
+    with:
+      dag: t3-thread-start
+      params:
+        PROJECT: ${PROJECT}
+        TITLE: "T3 Code ${TAG} fails the t3code-server feature startup test"
+        PROVIDER: codex
+        MODEL: gpt-6.1-terra
+        OPTIONS: reasoningEffort=high
+        ORIGIN: "${DAG_NAME}/${DAG_RUN_ID}"
+        MESSAGE: |
+          T3 Code ${TAG} was released upstream (release page: ${URL}) and the
+          devcontainers "T3 Code upstream" workflow did not pass with it:
+          ${E2E.outputs.RUN_URL} (conclusion: ${E2E.outputs.CONCLUSION}).
+
+          Workspaces that rebuild or update will pick this version up, so the
+          t3code-server feature may be broken for them. Find the cause from the
+          run's logs, fix the feature in this repository so it starts with
+          ${TAG}, and prepare a release of it with intentional. Rerun
+          `scripts/test-t3code-upstream.sh ${VERSION}` (or dispatch the workflow
+          with version ${VERSION}) to prove the fix. If the failure is in the
+          test or in GitHub rather than the feature, say so and stop.
+    output: THREAD
+
+  - id: tell
+    depends: [investigate]
+    action: dag.run
+    with:
+      dag: notify
+      params:
+        TITLE: "T3 Code ${TAG} fails the t3code-server startup test"
+        MESSAGE: "A devcontainers thread is investigating (${E2E.outputs.RUN_URL})."
+        URL: "${THREAD.outputs.LINK}"
+        PRIORITY: high
+
+handler_on:
+  failure:
+    run: notify --title "t3code-release failed for ${TAG}" --priority high -- "Dagu run ${DAG_RUN_ID} failed, so T3 Code ${TAG} was not tested against the t3code-server feature."
