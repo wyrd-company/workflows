@@ -2,6 +2,7 @@
 # gh stand-in for tests/agent-release-digest/handler.sh. Logs each call to $STUB_STATE/gh.log.
 #   issue list: prints $STUB_GH_ISSUES (JSON) [[]] the first time and $STUB_GH_ISSUES_AFTER
 #               [the same] after that, or fails when STUB_GH_FAIL is set
+#   api repos/wyrd-company/kaizen/issues/comments/ID: prints $STUB_GH_COMMENT
 set -euo pipefail
 printf 'gh %s\n' "$*" >>"$STUB_STATE/gh.log"
 case "$1 $2" in
@@ -13,6 +14,9 @@ case "$1 $2" in
             touch "$STUB_STATE/listed"
             printf '%s\n' "${STUB_GH_ISSUES:-[]}"
         fi
+        ;;
+    "api repos/wyrd-company/kaizen/issues/comments/"*)
+        printf '%s\n' "${STUB_GH_COMMENT:?gh stub: no STUB_GH_COMMENT}"
         ;;
     *) echo "gh stub: unexpected $*" >&2; exit 2 ;;
 esac

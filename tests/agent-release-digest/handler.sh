@@ -7,8 +7,9 @@
 # model and instructions, that an existing issue is passed on by its marker, and that two issues with it,
 # a failed or stalled notes fetch, issue lookup or start notifies through the handler.
 # Then that the run waits for the thread, and fails and notifies unless the thread ends
-# with a DIGEST line the issues confirm.
-# Usage: tests/agent-release-digest/handler.sh   (WORKFLOWS_MAIN=<main checkout> [/workflows/main])
+# with a DIGEST line that matches what Kaizen holds.
+# Usage: tests/agent-release-digest/handler.sh   (WORKFLOWS_MAIN=<main checkout> [/workflows/main];
+#        KEEP_SCRATCH=1 keeps the scratch Dagu's state and logs)
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -17,6 +18,7 @@ here="$root/tests/agent-release-digest"
 scratch="$(mktemp -d)"
 stall=""
 trap '[ -z "$stall" ] || { kill "$stall" 2>/dev/null || true; wait "$stall" 2>/dev/null || true; }; rm -rf "$scratch"' EXIT
+[ -z "${KEEP_SCRATCH:-}" ] || trap - EXIT
 
 failures=0 checks=0
 check() { # check DESCRIPTION COMMAND...
@@ -80,7 +82,7 @@ check "looks the issue up in kaizen by label" grep -q 'gh issue list -R wyrd-com
 check "finds none" grep -q 'existing issue for this release, looked up by its marker: none' "$stub/start.message"
 check "gives the marker to file with" grep -q '<!-- release-digest: openai/codex@rust-v0.172.0 -->' "$stub/start.message"
 check "does not notify" test ! -e "$stub/notify.log"
-check "and confirms it filed nothing" grep -rq 'nothing to file' "$scratch/release/logs"
+check "and confirms it filed nothing" bash -c 'cat "$1"/agent-release-digest/*/*/outcome.*.out | grep -qx "DIGEST: nothing"' _ "$scratch/release/logs"
 
 REUSE=release run replay
 check "a replay succeeds" grep -q 'Result: Succeeded' <<<"$status"
@@ -141,6 +143,42 @@ check "without notifying" test ! -e "$stub/notify.log"
 run filed-unconfirmed "" "  - STUB_T3_REPLY: 'DIGEST: filed https://github.com/wyrd-company/kaizen/issues/40'"
 check "a filed issue with no marker in Kaizen fails the run" grep -q 'Result: Failed' <<<"$status"
 check "and notifies" grep -q 'agent-release-digest failed for Codex rust-v0.172.0' "$stub/notify.log"
+
+run filed-elsewhere "" "  - STUB_T3_REPLY: 'DIGEST: filed https://github.com/someone/else/issues/40'
+  - STUB_GH_ISSUES_AFTER: '$filed'"
+check "a filed issue outside Kaizen fails the run" grep -q 'Result: Failed' <<<"$status"
+check "and notifies" grep -q 'agent-release-digest failed for Codex rust-v0.172.0' "$stub/notify.log"
+
+run filed-wrong-issue "" "  - STUB_T3_REPLY: 'DIGEST: filed https://github.com/wyrd-company/kaizen/issues/41'
+  - STUB_GH_ISSUES_AFTER: '$filed'"
+check "a filed URL that is not the marked issue fails the run" grep -q 'Result: Failed' <<<"$status"
+
+run nothing-but-filed "" "  - STUB_GH_ISSUES_AFTER: '$filed'"
+check "'nothing' while a new marked issue appeared fails the run" grep -q 'Result: Failed' <<<"$status"
+check "and notifies" grep -q 'agent-release-digest failed for Codex rust-v0.172.0' "$stub/notify.log"
+
+open31='[{"number": 31, "body": "<!-- release-digest: openai/codex@rust-v0.172.0 -->\nbody"}]'
+comment() { printf '{"issue_url": "https://api.github.com/repos/wyrd-company/kaizen/issues/%s", "created_at": "%s"}' "$1" "$2"; }
+run commented-confirmed "" "  - STUB_GH_ISSUES: '$open31'
+  - STUB_T3_REPLY: 'DIGEST: commented https://github.com/wyrd-company/kaizen/issues/31#issuecomment-99'
+  - STUB_GH_COMMENT: '$(comment 31 2026-11-29T01:05:00Z)'"
+check "a new comment on the found issue succeeds" grep -q 'Result: Succeeded' <<<"$status"
+check "after reading that comment" grep -q 'gh api repos/wyrd-company/kaizen/issues/comments/99' "$stub/gh.log"
+
+run commented-old "" "  - STUB_GH_ISSUES: '$open31'
+  - STUB_T3_REPLY: 'DIGEST: commented https://github.com/wyrd-company/kaizen/issues/31#issuecomment-99'
+  - STUB_GH_COMMENT: '$(comment 31 2026-11-28T09:00:00Z)'"
+check "a comment from before the thread fails the run" grep -q 'Result: Failed' <<<"$status"
+check "and notifies" grep -q 'agent-release-digest failed for Codex rust-v0.172.0' "$stub/notify.log"
+
+run commented-elsewhere "" "  - STUB_GH_ISSUES: '$open31'
+  - STUB_T3_REPLY: 'DIGEST: commented https://github.com/wyrd-company/kaizen/issues/31#issuecomment-99'
+  - STUB_GH_COMMENT: '$(comment 7 2026-11-29T01:05:00Z)'"
+check "a comment on another issue fails the run" grep -q 'Result: Failed' <<<"$status"
+
+run commented-none "" "  - STUB_T3_REPLY: 'DIGEST: commented https://github.com/wyrd-company/kaizen/issues/31#issuecomment-99'
+  - STUB_GH_COMMENT: '$(comment 31 2026-11-29T01:05:00Z)'"
+check "a comment when no issue was found fails the run" grep -q 'Result: Failed' <<<"$status"
 
 run thread-failed "" "  - STUB_T3_STATUS: failed"
 check "a failed thread fails the run" grep -q 'Result: Failed' <<<"$status"
