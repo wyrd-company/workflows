@@ -2,7 +2,7 @@
 # Runs workspace-update-workflows' pull-main script in a temporary clone, to check it
 # fast-forwards a clean main and never overwrites local work: an ignored file that the
 # incoming commit starts to track, or an untracked file hidden by
-# status.showUntrackedFiles. Usage: tests/workspace-update/pull-main.sh
+# status.showUntrackedFiles, or a change merge.autostash would stash. Usage: tests/workspace-update/pull-main.sh
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -45,7 +45,36 @@ echo draft >"$tmp/clone/draft.txt"
 if pull; then check "fails for an untracked file that status.showUntrackedFiles hides" false; else check "fails for an untracked file that status.showUntrackedFiles hides" true; fi
 check "leaves HEAD for the untracked file" [ "$(g -C "$tmp/clone" rev-parse HEAD)" = "$before" ]
 
-if [ "$failures" -ne 0 ] || [ "$checks" -ne 7 ]; then
+g -C "$tmp/clone" config --unset status.showUntrackedFiles
+rm "$tmp/clone/draft.txt"
+# With merge.autostash set, a change made while fetching must not be stashed,
+# leaving main moved and the change in conflict
+echo one >"$tmp/seed/f.txt"
+g -C "$tmp/seed" add f.txt
+g -C "$tmp/seed" commit -q -m f
+g -C "$tmp/seed" push -q origin HEAD:main
+g -C "$tmp/clone" fetch -q origin
+g -C "$tmp/clone" reset -q --hard origin/main
+g -C "$tmp/clone" config merge.autostash true
+echo remote >"$tmp/seed/f.txt"
+g -C "$tmp/seed" commit -q -am "change f"
+g -C "$tmp/seed" push -q origin HEAD:main
+before="$(g -C "$tmp/clone" rev-parse HEAD)"
+mkdir -p "$tmp/editwrap"
+# The git binary itself: a shim on PATH may run the first git on PATH, this wrapper
+cat >"$tmp/editwrap/git" <<EOF
+#!/bin/sh
+"$(git --exec-path)/git" "\$@"
+rc=\$?
+case " \$* " in *" fetch "*) echo local >"$tmp/clone/f.txt" ;; esac
+exit \$rc
+EOF
+chmod +x "$tmp/editwrap/git"
+if PATH="$tmp/editwrap:$PATH" pull; then check "fails rather than autostash a change made while fetching" false; else check "fails rather than autostash a change made while fetching" true; fi
+check "leaves HEAD rather than autostash" [ "$(g -C "$tmp/clone" rev-parse HEAD)" = "$before" ]
+check "keeps the change made while fetching" [ "$(cat "$tmp/clone/f.txt")" = local ]
+
+if [ "$failures" -ne 0 ] || [ "$checks" -ne 10 ]; then
     echo "FAILED: $failures of $checks checks" >&2
     exit 1
 fi

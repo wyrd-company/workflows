@@ -16,7 +16,7 @@ each push GitHub reports for them and enqueues a DAG in `sub-dags/`:
 | --- | --- | --- |
 | `workspace-ansible` | `workspace-update-ansible` | `sudo ansible-sync`: pulls the playbook and reapplies it |
 | `workspace-dotfiles`, `skills` | `workspace-update-dotfiles` | `chezmoi update --init`: pulls the dotfiles and applies them; every apply fast-forwards the skills clone |
-| `workflows` | `workspace-update-workflows` | fast-forwards `/workflows/main` (`git merge --ff-only --no-overwrite-ignore`) |
+| `workflows` | `workspace-update-workflows` | fast-forwards `/workflows/main` (`git merge --ff-only --no-overwrite-ignore --no-autostash`) |
 
 Trowel passes the push's `REF` and `SHA` as params. Pushes carry no branch in
 their NATS subject, so each DAG's step skips any `REF` but `refs/heads/main`:
@@ -36,7 +36,8 @@ dagu enqueue --config /etc/dagu/config.yml /workflows/main/sub-dags/workspace-up
 Test: `tests/workspace-update/preconditions.sh` dry-runs the DAGs and checks
 which refs run the step. `tests/workspace-update/pull-main.sh` runs
 `workspace-update-workflows`' script in a temporary clone and checks that it
-never overwrites an ignored file or passes over a hidden untracked one.
+never overwrites an ignored file, passes over a hidden untracked one, or
+autostashes a change made while it fetches.
 
 ## Checkout updates
 
@@ -59,8 +60,10 @@ checkout itself, so the registry cannot disagree with Git.
   file overwritten by the update. Work that appears while the update runs is
   protected by Git itself: a fast-forward refuses to overwrite a local change
   or untracked file. It fetches and runs
-  `git merge --ff-only --no-overwrite-ignore`, not `git pull`, because a plain
-  merge overwrites ignored files even on a fast-forward.
+  `git merge --ff-only --no-overwrite-ignore --no-autostash`, not `git pull`,
+  because a plain merge overwrites ignored files even on a fast-forward, and
+  with `merge.autostash` set it would stash a local change, move the branch,
+  and leave the change in conflict.
 - `trowel` writes `/etc/trowel/conf.d/50-workspace-checkouts.yml`: one subject,
   `github.<owner>.<repo>.push.none`, per repository a checkout tracks, so a
   push to an unregistered repository starts no run. It validates the whole

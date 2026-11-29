@@ -42,7 +42,9 @@ steps:
         exit 1
       fi
       # Not git pull: a merge overwrites ignored files that the incoming commits
-      # start to track, even on a fast-forward, unless told not to
+      # start to track, even on a fast-forward, unless told not to. And with
+      # merge.autostash set it stashes a local change made since the check above,
+      # moves the branch and leaves the change in conflict
       git fetch --quiet origin
-      git merge --ff-only --no-overwrite-ignore --quiet refs/remotes/origin/main
+      git merge --ff-only --no-overwrite-ignore --no-autostash --quiet refs/remotes/origin/main
       git log -1 --oneline

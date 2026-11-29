@@ -207,6 +207,34 @@ if PATH="$tmp/gitwrap:$PATH" alone route acme/race refs/heads/main; then fail "r
 check "route: says it changed branch since it was matched" grep -q "q/race changed branch since it was matched" "$tmp/route.err"
 check "route: leaves the later checkout's branch" [ "$(g -C "$tmp/q/race" rev-parse topic)" = "$race_topic" ]
 
+# With merge.autostash set, a local change made while fetching must not be stashed,
+# leaving the branch moved and the change in conflict
+origin acme/stash
+echo one >"$tmp/seed/acme/stash/f.txt"
+g -C "$tmp/seed/acme/stash" add f.txt
+g -C "$tmp/seed/acme/stash" commit -q -m f
+g -C "$tmp/seed/acme/stash" push -q origin HEAD:main
+clone acme/stash "$tmp/q/stash" main
+g -C "$tmp/q/stash" config merge.autostash true
+echo remote >"$tmp/seed/acme/stash/f.txt"
+g -C "$tmp/seed/acme/stash" commit -q -am "change f"
+g -C "$tmp/seed/acme/stash" push -q origin HEAD:main
+stash_before="$(head_of "$tmp/q/stash")"
+mkdir -p "$tmp/editwrap"
+cat >"$tmp/editwrap/git" <<EOF
+#!/bin/sh
+"$realgit" "\$@"
+rc=\$?
+case " \$* " in *" fetch "*) echo local >"$tmp/q/stash/f.txt" ;; esac
+exit \$rc
+EOF
+chmod +x "$tmp/editwrap/git"
+register "$tmp/q/stash"
+if PATH="$tmp/editwrap:$PATH" alone route acme/stash refs/heads/main; then fail "route: exits 1 rather than autostash a change made while fetching"; else pass "route: exits 1 rather than autostash a change made while fetching"; fi
+check "route: leaves HEAD rather than autostash" [ "$(head_of "$tmp/q/stash")" = "$stash_before" ]
+check "route: keeps the change made while fetching" [ "$(cat "$tmp/q/stash/f.txt")" = local ]
+check "route: leaves no stash" [ -z "$(g -C "$tmp/q/stash" stash list)" ]
+
 # A registered path with a space in it
 origin acme/spaced
 clone acme/spaced "$tmp/sp ace/main" main

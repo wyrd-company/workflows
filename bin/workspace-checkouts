@@ -160,8 +160,10 @@ cmd_route() {
             continue
         fi
         # Not git pull: a merge overwrites ignored files that the incoming commits
-        # start to track, even on a fast-forward, unless told not to
-        if ! git -C "$path" merge --ff-only --no-overwrite-ignore --quiet "$tracking"; then
+        # start to track, even on a fast-forward, unless told not to. And with
+        # merge.autostash set it stashes a local change made since the check above,
+        # moves the branch and leaves the change in conflict
+        if ! git -C "$path" merge --ff-only --no-overwrite-ignore --no-autostash --quiet "$tracking"; then
             log "$path cannot fast-forward to $repo ${ref#refs/heads/}; not updating"
             failed=1
             continue
