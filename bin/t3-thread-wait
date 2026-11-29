@@ -6,7 +6,8 @@
 #
 # Environment: T3_THREAD_WAIT_TIMEOUT seconds [3600], T3_THREAD_WAIT_INTERVAL seconds [30]
 #
-# Once the thread is completed within the timeout, saves its latest message to a file and
+# Once the thread is completed within the timeout, saves its latest message to a file of
+# its own under ${XDG_STATE_HOME:-~/.local/state}/t3-thread-wait/ and
 # prints STATUS, CREATED_AT (the thread's creation time, ISO 8601) and REPLY_FILE, one
 # KEY=value per line. The reply is a file, not a value, so Dagu never trims or expands
 # it: read it in the shell, e.g. the last non-blank line:
@@ -50,12 +51,10 @@ done
 
 dir="${XDG_STATE_HOME:-$HOME/.local/state}/t3-thread-wait"
 mkdir -p "$dir"
-reply="$dir/$id.md"
-# The message exactly, with no newline added; a temp file of its own, so overlapping
-# waits for one thread each publish a whole copy
-tmp=$(mktemp "$reply.XXXXXX")
-jq -j '.messages[-1].text // ""' <<<"$shown" >"$tmp"
-mv "$tmp" "$reply"
+# A file per wait: two waits for one reused thread may see different replies. The
+# message exactly, with no newline added.
+reply=$(mktemp --suffix=.md "$dir/$id.XXXXXX")
+jq -j '.messages[-1].text // ""' <<<"$shown" >"$reply"
 echo "STATUS=$status"
 echo "CREATED_AT=$(jq -r '.thread.createdAt // ""' <<<"$shown")"
 echo "REPLY_FILE=$reply"

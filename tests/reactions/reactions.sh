@@ -103,9 +103,10 @@ check "a completed thread passes" is "$rc" 0
 check "after waiting while it ran" is "$(cat "$STUB_STATE/shows.$id")" 3
 check "reports the status" has "$out" "STATUS=completed"
 check "when the thread was created" has "$out" "CREATED_AT=2026-11-29T01:00:00.000Z"
-check "and saves the reply to a file" has "$out" "REPLY_FILE=$STUB_STATE/xdg/t3-thread-wait/$id.md"
+reply=$(sed -n 's/^REPLY_FILE=//p' <<<"$out")
+check "and saves the reply to a file" test -f "$reply"
 check "byte for byte, trailing newlines included" \
-    cmp "$STUB_STATE/xdg/t3-thread-wait/$id.md" <(printf '%s' $'Assessed.\n   Example: ${TIMEOUT_SEC} $(id)\n\n')
+    cmp "$reply" <(printf '%s' $'Assessed.\n   Example: ${TIMEOUT_SEC} $(id)\n\n')
 
 new_case t3-wait-dagu
 # A parent DAG reads the reply through REPLY_FILE, as callers are told to
@@ -159,13 +160,16 @@ check "and a wait ends at a 1 s timeout, not the next whole second" awk -v a="$s
 new_case t3-wait-overlap
 started
 for i in $(seq 16); do
-    (XDG_STATE_HOME="$STUB_STATE/xdg" STUB_T3_REPLY="$(printf 'line %s\n' $(seq 2000))" \
-        t3-thread-wait "$id" >/dev/null 2>&1 || echo "$i" >>"$STUB_STATE/failed") &
+    (XDG_STATE_HOME="$STUB_STATE/xdg" STUB_T3_REPLY="$(printf 'waiter %s\n' "$i"; printf 'line %s\n' $(seq 2000))" \
+        t3-thread-wait "$id" >"$STUB_STATE/out.$i" 2>&1 || echo "$i" >>"$STUB_STATE/failed") &
 done
 wait
 check "overlapping waits for one thread all pass" test ! -e "$STUB_STATE/failed"
-check "and leave one whole reply" is "$(wc -l <"$STUB_STATE/xdg/t3-thread-wait/$id.md")" 1999
-check "and no temp files" is "$(ls "$STUB_STATE/xdg/t3-thread-wait" | wc -l)" 1
+check "each with a reply file of its own, whole" bash -c '
+    for i in $(seq 16); do
+        f=$(sed -n "s/^REPLY_FILE=//p" "$1/out.$i")
+        [ "$(head -n 1 "$f")" = "waiter $i" ] && [ "$(wc -l <"$f")" -eq 2000 ] || exit 1
+    done' _ "$STUB_STATE"
 
 new_case t3-wait-slow-show
 started
