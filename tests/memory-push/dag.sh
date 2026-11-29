@@ -59,11 +59,11 @@ check "has a wiki page" test -s "$root/wiki/memory-push.md"
 run 0
 check "the run succeeds" grep -q '^Succeeded' <<<"$status"
 check "calls the script once" test "$(wc -l <"$stub/memory-push.log")" -eq 1
-check "not as a dry run" grep -Fq 'dry=' "$stub/memory-push.log"
+check "not as a dry run: no argument, and an empty dry-run value" grep -Fxq 'memory-push  dry=' "$stub/memory-push.log"
 check "no notification" test ! -e "$stub/notify.log"
 
 run 0 DRY_RUN=1
-check "a dry run reaches the script" grep -Fq 'dry=1' "$stub/memory-push.log"
+check "a dry run reaches the script as the dry-run value" grep -Fxq 'memory-push  dry=1' "$stub/memory-push.log"
 
 run 1
 check "a failing script fails the run" grep -q '^Failed' <<<"$status"

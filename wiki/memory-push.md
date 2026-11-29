@@ -22,9 +22,13 @@ It prints one line per store and a total, and fails when any store failed. A fai
 ## Run it by hand
 
 ```sh
-dagu start memory-push -- DRY_RUN=1   # fetch and report; push and rebase nothing
+dagu start memory-push -- DRY_RUN=1   # fetch and report; rebase and push nothing
 dagu start memory-push                # push now
 ```
+
+## When it fails
+
+A failed night is retried the next night and every night after, so a store that stays failed (a rebase conflict, an uncommitted file that collides with an incoming change, a merge commit, no push permission) keeps the run red until someone fixes it. The failure notifies ntfy and Dagu's failure triage. The run's log has one line per store saying why; "Reading a run" in `/workflows/main/skills/memory-push/SKILL.md` has the fix for each.
 
 ## What it needs
 
