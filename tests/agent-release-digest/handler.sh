@@ -60,7 +60,8 @@ EOT
     (cd "$dir" && dagu start --config "$dir/config.yml" "$root/dags/agent-release-digest.yml" -- \
         TOOL=Codex REPO=openai/codex TAG=rust-v0.172.0 VERSION=0.172.0 \
         URL=https://github.com/openai/codex/releases/tag/rust-v0.172.0 >/dev/null 2>&1) || true
-    status=$(dagu status --config "$dir/config.yml" "$root/dags/agent-release-digest.yml" 2>/dev/null)
+    status=$(dagu status --config "$dir/config.yml" "$root/dags/agent-release-digest.yml" 2>/dev/null) || status=""
+    [ -n "$status" ] || echo "FAIL $case_name: no Dagu status (does the DAG load? dagu dry $root/dags/agent-release-digest.yml)" >&2
 }
 
 run release

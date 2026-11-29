@@ -155,4 +155,6 @@ steps:
 handler_on:
   failure:
     # Params as shell variables, so the shell does not re-evaluate their text
-    run: notify-send --title "agent-release-digest failed for $TOOL $TAG" --priority high --message "Dagu run $DAG_RUN_ID failed: $TOOL $TAG may not have been assessed, or its issue not filed. The run log says which step."
+    run: |
+      notify-send --title "agent-release-digest failed for $TOOL $TAG" --priority high \
+        --message "Dagu run $DAG_RUN_ID failed: $TOOL $TAG may not have been assessed, or its issue not filed. The run log says which step."
