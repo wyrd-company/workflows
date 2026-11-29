@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# memory-push stand-in for tests/memory-push/dag.sh: logs the call and exits with $STUB_MEMORY_PUSH_RC
+printf 'memory-push %s dry=%s\n' "$*" "${MEMORY_PUSH_DRY_RUN:-}" >>"${STUB_STATE:?}/memory-push.log"
+exit "${STUB_MEMORY_PUSH_RC:-0}"

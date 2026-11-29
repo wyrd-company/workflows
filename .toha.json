@@ -68,6 +68,30 @@
       "source": "/workflows/main/skills/release-watch",
       "target": ".",
       "template": "/workflows/main/skills/release-watch"
+    },
+    {
+      "answers": {
+        "schedule": "30 0 * * *"
+      },
+      "commit": null,
+      "context": {},
+      "generated": "2026-11-28T19:16:11.498486694-08:00[America/Los_Angeles]",
+      "parts": [],
+      "paths": {
+        "dags/memory-push.yml": {
+          "blob": "ff49f8b2e50bf42639bd6d6f2260a96e0fbee74d",
+          "mode": "100644",
+          "origin": "toha"
+        },
+        "wiki/memory-push.md": {
+          "blob": "57bce00504a484f99c1de943e3c31bbd35a23603",
+          "mode": "100644",
+          "origin": "toha"
+        }
+      },
+      "source": "/workflows/main/skills/memory-push",
+      "target": ".",
+      "template": "/workflows/main/skills/memory-push"
     }
   ]
 }
