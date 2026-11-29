@@ -77,6 +77,7 @@ steps:
              client's T3 Code update procedure (contract and tool coverage, fixtures,
              live checks, release intents, and its review, merge and publication rules).
           5. Dispatch the epic yourself with `delegate_task`, to Codex `gpt-6.2-sol`
+             at `reasoningEffort` high
              as its orchestrator, which follows the `epic-orchestration` skill. Tell it
              to register its git operator with `git operator set --from <your thread id>`.
           6. Report here the epic's board, its issue or GitHub project, and the

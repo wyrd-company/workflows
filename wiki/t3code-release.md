@@ -10,7 +10,7 @@ it once, for the newest.
    when the release is not newer (`release-watch newer`).
 2. Otherwise it starts a thread in the t3code-client project (Claude Opus 5.5, high
    effort). The thread plans the client's update to that version as an epic and
-   dispatches the epic to an orchestrator on Codex `gpt-6.2-sol`, which updates and
+   dispatches the epic to an orchestrator on Codex `gpt-6.2-sol` at high effort, which updates and
    releases the client, covering every stable release after the pin. It notifies
    ntfy with the thread's link.
 3. A failure of the handler itself, such as a missing pin, notifies ntfy.
