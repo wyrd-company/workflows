@@ -16,4 +16,21 @@
 #     run: t3code-release            # handler DAG in dags/
 #     params:
 #       PROJECT: /workspace/...
-watches: []
+watches:
+  # Each stable T3 Code release starts a t3code-client thread that plans the client's
+  # update and dispatches the epic that releases it. The feed is mostly nightlies and
+  # mobile builds, so a stable release falls off it in a day or two: `latest` follows
+  # /releases/latest as well.
+  - name: t3code-stable
+    repo: pingdotgg/t3code
+    source: [feed]
+    latest: true
+    match:
+      tag: '^v\d+\.\d+\.\d+$'
+      prerelease: false
+    coalesce: newest
+    run: t3code-release
+    params:
+      PROJECT: /workspace/t3code/t3code-client
+      # Registered to boblangley; the planning thread copies it with git operator set --from
+      OPERATOR_SOURCE: mcp:launch:877a19b14dec383d4cd296c4ea0dcfc3ede2b009e5a1722eb06487028d83e7f0

@@ -15,3 +15,4 @@ rewrites.
 
 | Watch | Repository | Handler | Why |
 | --- | --- | --- | --- |
+| `t3code-stable` | `pingdotgg/t3code` (feed and latest, stable tags) | [t3code-release](t3code-release.md) | Each stable T3 Code release needs a t3code-client update and release |
