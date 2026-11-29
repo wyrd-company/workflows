@@ -52,13 +52,12 @@ steps:
     timeout_sec: 300
     run: |
       set -euo pipefail
-      marker="release-digest: $REPO@$TAG"
-      gh issue list -R wyrd-company/kaizen --label release-digest --state all --limit 1000 \
-          --json number,body \
-        | jq -er --arg m "<!-- $marker -->" \
-          '[.[] | select(((.body // "") | sub("^\\s+"; "") | split("\n")[0] | rtrimstr("\r")) == $m) | .number]
-           | if length > 1 then error("issues \(map(tostring) | join(", ")) all carry this marker")
-             else first // "none" end'
+      found=$(agent-release-digest-issues "$REPO" "$TAG")
+      case $(grep -c . <<<"$found" || true) in
+        0) echo none ;;
+        1) echo "$found" ;;
+        *) echo "issues $(paste -sd, - <<<"$found") all carry this release's marker" >&2; exit 1 ;;
+      esac
     output: EXISTING
 
   - id: digest
@@ -100,7 +99,7 @@ steps:
           observations in memory. Drop anything we do not use or that changes nothing
           for us. Name the file or skill each kept item touches.
 
-          If nothing is left, file nothing and end with a short reply saying so.
+          If nothing is left, file nothing.
 
           The existing issue for this release, looked up by its marker: ${EXISTING}.
           If that is a number, comment on that issue only with what it lacks, and file
@@ -112,10 +111,48 @@ steps:
             then a line with the release page, then one section per item: what
             changed (quote the notes briefly), what it means for us, where (file or
             skill), and what we might do. Lead with the item worth most.
-          End with a reply that links the issue or comment.
+
+          The workflow that started you checks your final reply. Its last line must
+          be exactly one of:
+          - `DIGEST: filed <issue URL>`
+          - `DIGEST: commented <comment URL>`
+          - `DIGEST: nothing`
     output: THREAD
+
+  # The thread start returns once T3 accepts it. Wait for the assessment to end, and
+  # fail (so the handler notifies) unless it ended with a decision the issues confirm.
+  - id: outcome
+    depends: [digest]
+    timeout_sec: 4000
+    env:
+      - THREAD_ID: ${THREAD.outputs.THREAD_ID}
+    run: |
+      set -euo pipefail
+      deadline=$((SECONDS + ${DIGEST_WAIT_SEC:-3600}))
+      while :; do
+        shown=$(t3 thread show "$THREAD_ID" --messages 1 --json)
+        status=$(jq -r '.thread.status // ""' <<<"$shown")
+        case $status in
+          completed) break ;;
+          failed|error|interrupted|cancelled|stopped)
+            echo "thread $THREAD_ID ended $status: $(jq -r '.error // ""' <<<"$shown")" >&2; exit 1 ;;
+        esac
+        # Running, or waiting on someone: give it until the deadline
+        [ "$SECONDS" -lt "$deadline" ] || { echo "thread $THREAD_ID still ${status:-unknown} at the deadline" >&2; exit 1; }
+        sleep "${DIGEST_POLL_SEC:-30}"
+      done
+      last=$(jq -r '.messages[-1].text // ""' <<<"$shown" | sed -e 's/[[:space:]]*$//' -e '/^$/d' | tail -n 1)
+      case $last in
+        "DIGEST: nothing") echo "nothing to file" ;;
+        "DIGEST: filed "*|"DIGEST: commented "*)
+          found=$(agent-release-digest-issues "$REPO" "$TAG")
+          n=$(grep -c . <<<"$found" || true)
+          [ "$n" -eq 1 ] || { echo "thread says '$last', but $n issues carry the marker" >&2; exit 1; }
+          echo "$last" ;;
+        *) echo "thread $THREAD_ID ended without a DIGEST line: $last" >&2; exit 1 ;;
+      esac
 
 handler_on:
   failure:
     # Params as shell variables, so the shell does not re-evaluate their text
-    run: notify-send --title "agent-release-digest failed for $TOOL $TAG" --priority high --message "Dagu run $DAG_RUN_ID failed, so no thread assessed $TOOL $TAG."
+    run: notify-send --title "agent-release-digest failed for $TOOL $TAG" --priority high --message "Dagu run $DAG_RUN_ID failed: $TOOL $TAG may not have been assessed, or its issue not filed. The run log says which step."

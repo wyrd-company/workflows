@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
 # gh stand-in for tests/agent-release-digest/handler.sh. Logs each call to $STUB_STATE/gh.log.
-#   issue list: prints $STUB_GH_ISSUES (JSON) [[]], or fails when STUB_GH_FAIL is set
+#   issue list: prints $STUB_GH_ISSUES (JSON) [[]] the first time and $STUB_GH_ISSUES_AFTER
+#               [the same] after that, or fails when STUB_GH_FAIL is set
 set -euo pipefail
 printf 'gh %s\n' "$*" >>"$STUB_STATE/gh.log"
 case "$1 $2" in
     "issue list")
         [ -n "${STUB_GH_FAIL:-}" ] && { echo "HTTP 502" >&2; exit 1; }
-        printf '%s\n' "${STUB_GH_ISSUES:-[]}"
+        if [ -e "$STUB_STATE/listed" ]; then
+            printf '%s\n' "${STUB_GH_ISSUES_AFTER:-${STUB_GH_ISSUES:-[]}}"
+        else
+            touch "$STUB_STATE/listed"
+            printf '%s\n' "${STUB_GH_ISSUES:-[]}"
+        fi
         ;;
     *) echo "gh stub: unexpected $*" >&2; exit 2 ;;
 esac

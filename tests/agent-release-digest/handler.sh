@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Runs dags/agent-release-digest.yml in a scratch Dagu with the shared sub-DAGs and
-# scripts of workflows main, its t3 stub (only), gh and notify-send stubs of its own (stubs/),
+# scripts of workflows main and its t3 stub, stubs of its own (stubs/) for gh, notify-send
+# and t3's thread show,
 # and a file:// stand-in for GitHub's API. Checks that a release's notes are saved for
 # the thread, that it starts one digest thread in the kaizen project with the right
 # model and instructions, that an existing issue is passed on by its marker, and that two issues with it,
 # a failed or stalled notes fetch, issue lookup or start notifies through the handler.
+# Then that the run waits for the thread, and fails and notifies unless the thread ends
+# with a DIGEST line the issues confirm.
 # Usage: tests/agent-release-digest/handler.sh   (WORKFLOWS_MAIN=<main checkout> [/workflows/main])
 set -euo pipefail
 
@@ -13,7 +16,7 @@ main="${WORKFLOWS_MAIN:-/workflows/main}"
 here="$root/tests/agent-release-digest"
 scratch="$(mktemp -d)"
 stall=""
-trap '[ -z "$stall" ] || { kill "$stall" 2>/dev/null; wait "$stall" 2>/dev/null; }; rm -rf "$scratch"' EXIT
+trap '[ -z "$stall" ] || { kill "$stall" 2>/dev/null || true; wait "$stall" 2>/dev/null || true; }; rm -rf "$scratch"' EXIT
 
 failures=0 checks=0
 check() { # check DESCRIPTION COMMAND...
@@ -21,11 +24,6 @@ check() { # check DESCRIPTION COMMAND...
     checks=$((checks + 1))
     if "$@" >/dev/null 2>&1; then echo "ok   $case_name: $what"; else echo "FAIL $case_name: $what" >&2; failures=$((failures + 1)); fi
 }
-
-# Only the shared t3 stub: the shared stubs also replace curl, which the notes fetch needs
-shared="$scratch/shared-stubs"
-mkdir -p "$shared"
-ln -s "$main/tests/reactions/stubs/t3" "$shared/t3"
 
 api="$scratch/api"
 mkdir -p "$api/repos/openai/codex/releases/tags"
@@ -45,7 +43,9 @@ env:
   - NTFY_TOPIC: sample-topic
   - XDG_STATE_HOME: $dir/xdg
   - DIGEST_API: file://$api
-  - PATH: ${2:+$2:}$here/stubs:$shared:$main/bin:${PATH}
+  - STUB_SHARED_T3: $main/tests/reactions/stubs/t3
+  - DIGEST_POLL_SEC: "0.2"
+  - PATH: ${2:+$2:}$here/stubs:$root/bin:$main/bin:${PATH}
 ${3:-}
 EOT
     cat >"$dir/config.yml" <<EOT
@@ -79,6 +79,7 @@ check "looks the issue up in kaizen by label" grep -q 'gh issue list -R wyrd-com
 check "finds none" grep -q 'existing issue for this release, looked up by its marker: none' "$stub/start.message"
 check "gives the marker to file with" grep -q '<!-- release-digest: openai/codex@rust-v0.172.0 -->' "$stub/start.message"
 check "does not notify" test ! -e "$stub/notify.log"
+check "and confirms it filed nothing" grep -rq 'nothing to file' "$scratch/release/logs"
 
 REUSE=release run replay
 check "a replay succeeds" grep -q 'Result: Succeeded' <<<"$status"
@@ -127,6 +128,31 @@ check "before any thread starts" test ! -e "$stub/starts.log"
 run t3-down "$here/stubs/failing"
 check "a failed start fails the run" grep -q 'Result: Failed' <<<"$status"
 check "and the handler notifies" grep -q 'agent-release-digest failed for Codex rust-v0.172.0' "$stub/notify.log"
+
+filed='[{"number": 40, "body": "<!-- release-digest: openai/codex@rust-v0.172.0 -->\nbody"}]'
+run filed-confirmed "" "  - STUB_T3_REPLY: 'DIGEST: filed https://github.com/wyrd-company/kaizen/issues/40'
+  - STUB_GH_ISSUES_AFTER: '$filed'
+  - STUB_T3_RUNNING_SHOWS: '2'"
+check "a filed issue the lookup confirms succeeds" grep -q 'Result: Succeeded' <<<"$status"
+check "after waiting while the thread ran" test "$(cat "$stub/shows")" -ge 3
+check "without notifying" test ! -e "$stub/notify.log"
+
+run filed-unconfirmed "" "  - STUB_T3_REPLY: 'DIGEST: filed https://github.com/wyrd-company/kaizen/issues/40'"
+check "a filed issue with no marker in Kaizen fails the run" grep -q 'Result: Failed' <<<"$status"
+check "and notifies" grep -q 'agent-release-digest failed for Codex rust-v0.172.0' "$stub/notify.log"
+
+run thread-failed "" "  - STUB_T3_STATUS: failed"
+check "a failed thread fails the run" grep -q 'Result: Failed' <<<"$status"
+check "and notifies" grep -q 'agent-release-digest failed for Codex rust-v0.172.0' "$stub/notify.log"
+
+run no-digest-line "" "  - STUB_T3_REPLY: 'All done.'"
+check "a reply without a DIGEST line fails the run" grep -q 'Result: Failed' <<<"$status"
+check "and notifies" grep -q 'agent-release-digest failed for Codex rust-v0.172.0' "$stub/notify.log"
+
+run thread-stuck "" "  - STUB_T3_RUNNING_SHOWS: '1000000'
+  - DIGEST_WAIT_SEC: '1'"
+check "a thread still running at the deadline fails the run" grep -q 'Result: Failed' <<<"$status"
+check "and notifies" grep -q 'agent-release-digest failed for Codex rust-v0.172.0' "$stub/notify.log"
 
 echo "$checks checks, $failures failed"
 [ "$failures" -eq 0 ]

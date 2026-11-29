@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# t3 stand-in for tests/agent-release-digest/handler.sh. `thread show` reports the
+# thread as $STUB_T3_STATUS [completed] with $STUB_T3_REPLY as its last message, after
+# $STUB_T3_RUNNING_SHOWS shows as running [0]; everything else goes to the shared stub.
+set -euo pipefail
+if [ "$1 $2" = "thread show" ]; then
+    count="$STUB_STATE/shows"
+    n=$(( $(cat "$count" 2>/dev/null || echo 0) + 1 ))
+    echo "$n" >"$count"
+    status=${STUB_T3_STATUS:-completed}
+    [ "$n" -gt "${STUB_T3_RUNNING_SHOWS:-0}" ] || status=running
+    jq -n --arg id "$3" --arg s "$status" --arg r "${STUB_T3_REPLY-DIGEST: nothing}" \
+        '{thread: {threadId: $id, status: $s, link: ("https://t3/" + $id)}, error: null,
+          messages: [{role: "assistant", text: ("Assessed.\n" + $r + "\n")}]}'
+    exit 0
+fi
+exec "${STUB_SHARED_T3:?}" "$@"

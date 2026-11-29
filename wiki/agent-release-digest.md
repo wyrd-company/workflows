@@ -18,18 +18,23 @@ Each stable release starts it once. The handler:
    starts with the release's marker line, `<!-- release-digest: <repo>@<tag> -->`;
 3. starts one thread in the kaizen project (`/workspace/kaizen/kaizen`, Claude Sonnet
    5.5 at medium effort) titled `Release digest: <tool> <tag>`, given the notes file,
-   the marker and the issue it found.
+   the marker and the issue it found;
+4. waits up to an hour for the thread to finish, and checks its last line:
+   `DIGEST: nothing`, or `DIGEST: filed <url>` / `DIGEST: commented <url>` with exactly
+   one issue in Kaizen carrying the marker.
 
 The thread reads the notes as untrusted text and keeps what matters to how our agents
 work: a capability we could use, or a change to something we already rely on, checked
 against the skills, agent instructions, Dagu workflows, the devcontainers Features and
 memory. It files one issue with the label and marker, one section per item, or
-comments on the issue the handler found. Two issues with one release's marker fail the
-run: close or edit one, then replay. When nothing is worth acting on, it files
+comments on the issue the handler found. When nothing is worth acting on, it files
 nothing. It has no git operator and needs none.
 
-A failed notes fetch, issue lookup or thread start fails the run before any thread
-starts, and the handler notifies ntfy.
+The run fails, and the handler notifies ntfy, when the notes fetch or issue lookup
+fails, two issues carry one release's marker (remove the marker line from the wrong
+one, then replay), the thread does not start, ends failed, is still going after an
+hour, ends without a `DIGEST` line, or says it filed but Kaizen holds no single issue
+with the marker. Only the first three happen before a thread starts.
 
 ## Trust
 
@@ -43,43 +48,19 @@ repository we do not already run.
 
 A poll every 15 minutes sees every stable release. When the feed has moved past
 everything the watch saw, the poll reads one page of the API: the 100 newest releases
-of any kind. So the limit is a count, not a time: more than 100 releases since the
-last poll and the older ones are not checked. For Codex, which publishes a few alphas
-a day, 100 releases is about a month; for the other three it is longer. When the page
-does not reach back to a release the watch saw, the poll notifies
-`release-watch gap: <watch>`.
+of any kind. So the limit is a count, not a time: with more than 100 releases since
+the last poll, the older ones are not checked. For Codex, which publishes a few alphas
+a day, that is about a month; for the other three it is longer. The poll then
+notifies `release-watch gap: <watch>`.
 
-To find the stable releases a watch skipped, page back through the upstream releases,
-newest first, until one the watch's state has seen or delivered: that is where the gap
-starts. This is Codex; use the watch's repository and tag pattern:
-
-```bash
-bash -euo pipefail <<'EOF'
-watch=codex-digest repo=openai/codex pattern='^rust-v[0-9]+\.[0-9]+\.[0-9]+$'
-state=~/.local/state/release-watch/$watch.json
-page=1
-while :; do
-  tags=$(curl -fsS --retry 3 "https://api.github.com/repos/$repo/releases?per_page=30&page=$page" |
-    jq -r '.[] | "\(.tag_name) \(.prerelease)"')
-  [ -n "$tags" ] || break
-  while read -r tag pre; do
-    jq -e --arg t "$tag" '(.seen + (.delivered | keys)) | index($t)' "$state" >/dev/null && break 2
-    if [ "$pre" = false ] && grep -Eq "$pattern" <<<"$tag"; then echo "$tag"; fi
-  done <<<"$tags"
-  page=$((page + 1))
-done
-EOF
-```
-
-A failed request stops it with an error rather than an empty list. Pages are 30
-releases, because 100 Codex releases with their notes can time out.
-
-Then `release-watch replay <watch> <tag>` for each one to assess.
+After that alert, open the repository's releases page and replay each stable release
+published since the last `Release digest: <tool> <tag>` thread in the kaizen project.
+Every assessed release has one, whether or not it filed an issue.
 
 ## Running it again
 
 The thread is reused by title, so a replay while `Release digest: <tool> <tag>` is
-open does nothing new and still succeeds. To assess a release again, message that
+open sends it nothing new: it checks that thread's outcome again. To assess a release again, message that
 thread, or archive it and replay:
 
 ```sh
