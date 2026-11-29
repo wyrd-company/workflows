@@ -133,7 +133,8 @@ implementation:
   thread's run to end. Fails when it ended failed, interrupted, cancelled or
   rolled back, when it is still idle, pending, running or waiting at the
   timeout, or when `t3 thread show` fails three times in a row. Prints
-  `STATUS`, `CREATED_AT` and `LAST_LINE` (the last line of its reply).
+  `STATUS`, `CREATED_AT` and `REPLY_FILE`, a file holding its latest message,
+  so Dagu never trims or expands the reply.
 
 ## Dagu failure triage
 

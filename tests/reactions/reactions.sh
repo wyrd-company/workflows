@@ -9,7 +9,7 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 scratch="$(mktemp -d)"
-trap 'rm -rf "$scratch"' EXIT
+trap '[ -n "${KEEP_SCRATCH:-}" ] || rm -rf "$scratch"' EXIT
 export PATH="$root/tests/reactions/stubs:$root/bin:$PATH"
 export GH_WORKFLOW_RUN_INTERVAL=0
 
@@ -97,12 +97,60 @@ started() { id=$(printf 'Go.\n' | XDG_STATE_HOME="$STUB_STATE/xdg" t3-thread-sta
 
 new_case t3-wait-completed
 started
-STUB_T3_RUNNING_SHOWS=2 STUB_T3_REPLY=$'Assessed.\n\nDIGEST: nothing  \n\n' run t3-thread-wait "$id"
+XDG_STATE_HOME="$STUB_STATE/xdg" STUB_T3_RUNNING_SHOWS=2 STUB_T3_REPLY=$'Assessed.\n   Example: ${TIMEOUT_SEC} $(id)\n' \
+    run t3-thread-wait "$id"
 check "a completed thread passes" is "$rc" 0
 check "after waiting while it ran" is "$(cat "$STUB_STATE/shows.$id")" 3
 check "reports the status" has "$out" "STATUS=completed"
 check "when the thread was created" has "$out" "CREATED_AT=2026-11-29T01:00:00.000Z"
-check "and the reply's last non-blank line" has "$out" "LAST_LINE=DIGEST: nothing"
+check "and saves the reply to a file" has "$out" "REPLY_FILE=$STUB_STATE/xdg/t3-thread-wait/$id.md"
+check "verbatim" is "$(cat "$STUB_STATE/xdg/t3-thread-wait/$id.md")" $'Assessed.\n   Example: ${TIMEOUT_SEC} $(id)'
+
+new_case t3-wait-dagu
+# A parent DAG reads the reply through REPLY_FILE, as callers are told to
+started
+mkdir -p "$STUB_STATE/dags"
+cat >"$STUB_STATE/dags/parent.yml" <<'EOT'
+shell: bash
+steps:
+  - id: w
+    action: dag.run
+    with:
+      dag: t3-thread-wait
+      params: {THREAD_ID: thread-0, INTERVAL_SEC: "0"}
+    output: W
+  - id: read
+    depends: [w]
+    env:
+      - REPLY_FILE: ${W.outputs.REPLY_FILE}
+    run: cp "$REPLY_FILE" "$STUB_STATE/received"
+EOT
+# Through a file, as Dagu would expand it in an env value
+printf '%s' '   Example: ${TIMEOUT_SEC}' >"$STUB_STATE/reply"
+cat >"$STUB_STATE/base.yml" <<EOT
+env:
+  - STUB_STATE: $STUB_STATE
+  - XDG_STATE_HOME: $STUB_STATE/xdg
+  - STUB_T3_REPLY_FILE: $STUB_STATE/reply
+  - PATH: $PATH
+EOT
+printf 'skip_examples: true\npaths:\n  base_config: %s\n  dags_dir: %s\n  alt_dags_dir: %s\n  data_dir: %s\n  log_dir: %s\n' \
+    "$STUB_STATE/base.yml" "$STUB_STATE/dags" "$root/sub-dags" "$STUB_STATE/data" "$STUB_STATE/logs" >"$STUB_STATE/config.yml"
+(cd "$STUB_STATE" && dagu start --config "$STUB_STATE/config.yml" "$STUB_STATE/dags/parent.yml" >/dev/null 2>&1) || true
+check "a parent DAG gets the reply verbatim, indented and unexpanded" \
+    is "$(cat "$STUB_STATE/received" 2>/dev/null)" '   Example: ${TIMEOUT_SEC}'
+
+new_case t3-wait-late
+started
+# Running at the first show, and completed only once the deadline has passed
+T3_THREAD_WAIT_TIMEOUT=2 T3_THREAD_WAIT_INTERVAL=5 STUB_T3_RUNNING_SHOWS=1 run t3-thread-wait "$id"
+check "a thread that completes after the deadline fails" is "$rc" 1
+check "without sleeping past the deadline" is "$(cat "$STUB_STATE/shows.$id")" 1
+
+new_case t3-wait-slow-show
+started
+T3_THREAD_WAIT_TIMEOUT=1 STUB_T3_SHOW_DELAY=4 run t3-thread-wait "$id"
+check "a show that outlasts the deadline fails" is "$rc" 1
 
 for s in failed interrupted cancelled rolled_back; do
     new_case "t3-wait-$s"
@@ -114,9 +162,9 @@ done
 
 new_case t3-wait-waiting
 started
-T3_THREAD_WAIT_TIMEOUT=0 STUB_T3_STATUS=waiting run t3-thread-wait "$id"
+T3_THREAD_WAIT_TIMEOUT=1 STUB_T3_STATUS=waiting run t3-thread-wait "$id"
 check "a thread still waiting at the deadline fails" is "$rc" 1
-check "and says how it was left" logged stderr "still waiting after 0s"
+check "and says how it was left" logged stderr "still waiting after 1s"
 
 new_case t3-wait-down
 started

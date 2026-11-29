@@ -3,9 +3,10 @@
 # thread ends failed, interrupted, cancelled or rolled back, or is still going when
 # TIMEOUT_SEC runs out.
 #
-# Exposes STATUS, CREATED_AT and LAST_LINE (the last non-blank line of the thread's
-# latest message) as step outputs, so the caller can check the thread's reply.
-description: Wait for a T3 Code thread to complete and return its last reply line
+# Exposes STATUS, CREATED_AT and REPLY_FILE as step outputs. REPLY_FILE holds the
+# thread's latest message; read it in the caller's shell (see bin/t3-thread-wait), as
+# Dagu trims and expands text passed as a value.
+description: Wait for a T3 Code thread to complete and save its reply
 
 params:
   - THREAD_ID: ""
@@ -33,8 +34,8 @@ steps:
     output: CREATED_AT
     run: |
       printf '%s\n' "${RESULT}" | awk -F= '$1 == "CREATED_AT" { sub(/^[^=]*=/, ""); print; exit }'
-  - name: last_line
+  - name: reply_file
     depends: [wait]
-    output: LAST_LINE
+    output: REPLY_FILE
     run: |
-      printf '%s\n' "${RESULT}" | awk -F= '$1 == "LAST_LINE" { sub(/^[^=]*=/, ""); print; exit }'
+      printf '%s\n' "${RESULT}" | awk -F= '$1 == "REPLY_FILE" { sub(/^[^=]*=/, ""); print; exit }'

@@ -83,7 +83,8 @@ steps:
   # Wait for the thread's run to end, so a thread that fails, is interrupted or is
   # still going after TIMEOUT_SEC fails this run and the handler below alerts. It
   # passes once the thread completes, even if that was to ask for an operator.
-  # LAST_LINE is the last line of its reply, for a step that checks what it says.
+  # REPLY_FILE holds its reply, for a step that checks what it says: read the file in
+  # the shell, since Dagu trims and expands text passed as a value.
   - id: done
     depends: [thread]
     action: dag.run

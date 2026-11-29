@@ -5,8 +5,10 @@
 #                                    as t3-thread-wait polls it: running for the first
 #                                    $STUB_T3_RUNNING_SHOWS [0] shows, then
 #                                    $STUB_T3_STATUS [completed], with createdAt and one
-#                                    message, $STUB_T3_REPLY [Done.]. Fails for an unknown
-#                                    ID, or every time when STUB_T3_SHOW_FAIL is set
+#                                    message, $STUB_T3_REPLY [Done.] or the
+#                                    contents of $STUB_T3_REPLY_FILE. Fails for an unknown
+#                                    ID, or every time when STUB_T3_SHOW_FAIL is set;
+#                                    STUB_T3_SHOW_DELAY slows it
 #   thread start ... P -             adds one with --title, saves stdin and argv;
 #                                    prints only its id, as t3 does
 set -euo pipefail
@@ -25,13 +27,14 @@ case "$1 $2" in
             exit
         fi
         [ -z "${STUB_T3_SHOW_FAIL:-}" ] || { echo "t3: server unavailable" >&2; exit 1; }
+        sleep "${STUB_T3_SHOW_DELAY:-0}"
         jq -e --arg id "$id" 'any(.[]; .threadId == $id)' "$threads" >/dev/null \
             || { echo "t3: no thread $id" >&2; exit 1; }
         n=$(( $(cat "$STUB_STATE/shows.$id" 2>/dev/null || echo 0) + 1 ))
         echo "$n" >"$STUB_STATE/shows.$id"
         status=${STUB_T3_STATUS:-completed}
         [ "$n" -gt "${STUB_T3_RUNNING_SHOWS:-0}" ] || status=running
-        jq --arg id "$id" --arg s "$status" --arg reply "${STUB_T3_REPLY:-Done.}" \
+        jq --arg id "$id" --arg s "$status" --arg reply "$(if [ -n "${STUB_T3_REPLY_FILE:-}" ]; then cat "$STUB_T3_REPLY_FILE"; else printf %s "${STUB_T3_REPLY:-Done.}"; fi)" \
             '{thread: ((.[] | select(.threadId == $id)) + {status: $s, createdAt: "2026-11-29T01:00:00.000Z"}),
               error: null, messages: [{role: "assistant", text: $reply}]}' "$threads"
         ;;
