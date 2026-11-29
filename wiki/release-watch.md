@@ -16,3 +16,7 @@ rewrites.
 | Watch | Repository | Handler | Why |
 | --- | --- | --- | --- |
 | `t3code-stable` | `pingdotgg/t3code` (feed, stable tags) | [t3code-release](t3code-release.md) | A T3 Code release can break the t3code-server feature at startup |
+| `claude-code-digest` | `anthropics/claude-code` (feed, stable tags) | [agent-release-digest](agent-release-digest.md) | Find what a Claude Code release changes for how our agents work |
+| `codex-digest` | `openai/codex` (feed, stable tags) | [agent-release-digest](agent-release-digest.md) | Find what a Codex release changes for how our agents work |
+| `dagu-digest` | `dagucloud/dagu` (feed, stable tags) | [agent-release-digest](agent-release-digest.md) | Find what a Dagu release changes for how our agents work |
+| `t3code-digest` | `pingdotgg/t3code` (feed, stable tags) | [agent-release-digest](agent-release-digest.md) | Find what a T3 Code release changes for how our agents work |

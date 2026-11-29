@@ -31,3 +31,51 @@ watches:
     run: t3code-release
     params:
       PROJECT: /workspace/workspaces/devcontainers
+
+  # Agent-tool release digest: each stable release of a tool our agents run starts a
+  # kaizen thread that files an issue when the release changes how we could work.
+  # See wiki/agent-release-digest.md.
+  - name: claude-code-digest
+    repo: anthropics/claude-code
+    source: [feed]
+    match:
+      tag: '^v\d+\.\d+\.\d+$'
+      prerelease: false
+    run: agent-release-digest
+    params:
+      TOOL: Claude Code
+
+  # Mostly alphas, so stable releases fall off the feed: follow /releases/latest too
+  - name: codex-digest
+    repo: openai/codex
+    source: [feed]
+    latest: true
+    match:
+      tag: '^rust-v\d+\.\d+\.\d+$'
+      prerelease: false
+    run: agent-release-digest
+    params:
+      TOOL: Codex
+
+  # Dagu's Helm chart releases share the feed; only the vX.Y.Z tags are Dagu itself
+  - name: dagu-digest
+    repo: dagucloud/dagu
+    source: [feed]
+    latest: true
+    match:
+      tag: '^v\d+\.\d+\.\d+$'
+      prerelease: false
+    run: agent-release-digest
+    params:
+      TOOL: Dagu
+
+  - name: t3code-digest
+    repo: pingdotgg/t3code
+    source: [feed]
+    latest: true
+    match:
+      tag: '^v\d+\.\d+\.\d+$'
+      prerelease: false
+    run: agent-release-digest
+    params:
+      TOOL: T3 Code
