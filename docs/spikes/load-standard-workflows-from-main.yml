@@ -2,12 +2,12 @@ $schema: https://refinery.systems/ontology/spike
 relationships:
   informs:
     - standard-workflows
-    - link-standard-workflows-from-main
+    - copy-standard-workflows-from-main
 objective:
   - Does Dagu's scheduler run a scheduled DAG that is in a subfolder of `dags_dir`?
   - Can Dagu load a scheduled DAG from a folder outside `dags_dir`, such as the `main` checkout, by `alt_dags_dir`, a linked folder or a linked file?
   - Can a DAG loaded through a link call a sub-DAG in `alt_dags_dir` by name?
-  - Can two writers update the same Git clone at once without a lock of our own?
+  - Can two writers fetch into, or fast-forward, the same Git clone at once without a lock of our own?
   - Can `toha apply --update` roll a template change out to a workspace's branch unattended, and what does it do on a conflict or a new question?
 background:
   current-design: >-
@@ -65,22 +65,24 @@ findings:
     notes: |
       A scheduler starting with a fresh data folder planned 360 catch-up runs of an every-minute DAG that was 6 hours old. The scratch config set no `catchup_window`. The workspace's base config sets `catchup_window: "6h"`, which a DAG inherits when it sets none. In the review of this design, a newly linked DAG with `catchup_window: ""` planned no catch-up runs on fresh state or after a restart.
   concurrent-git-writers:
-    rating: GREEN
+    rating: AMBER
     notes: |
-      In 30 rounds on Git 2.56, the scratch test pushed a new commit to two branches each round. Two worktrees of one bare clone then fetched at the same moment, and two `git merge --ff-only --no-overwrite-ignore --no-autostash` ran in the same worktree at the same moment. In every round, one of each pair failed with `cannot lock ref` or `Unable to create '.../index.lock': File exists`, and changed nothing. Every worktree was left clean, one more fast-forward reached the remote head every time, and no lock file was left behind.
+      - Fetches are safe. In 30 rounds on Git 2.56, two worktrees of one bare clone fetched at the same moment. One of each pair failed with `cannot lock ref` and changed nothing.
+      - Fast-forward merges are not. The same 30 rounds had two `git merge --ff-only --no-overwrite-ignore --no-autostash` run in one worktree at the same moment. One of each pair failed and the worktree stayed clean, but that timing missed a case. The round-four review held one writer inside Git's ref transaction. The second writer then updated the index and worktree to a later commit before it failed on `HEAD.lock`. That left the checkout dirty (`A  c`), and every later fast-forward refused it. Only one writer should merge a given checkout.
   config-reload:
     rating: GREEN
     notes: |
       In the review's scratch scheduler, turning `dag_discovery.symlinks` on in the config file had no effect until Dagu restarted. With it on, a replaced link target was read on the next scheduled run with no restart.
 conclusion: >-
-  Met. A standard DAG can live in the `main` checkout and be loaded by every
-  workspace through a file link in `dags/_standard/`, once
-  `dag_discovery.symlinks` is on. An edit merged to `main` takes effect through
-  the link as soon as `main` is fast-forwarded. Only adding or removing a
-  standard DAG needs a step. Rolling copies out with toha would need every
-  workspace re-applied from a Git address, and an unattended caller that runs
-  toha in a throwaway worktree and checks `merge.conflicted`, because a
-  conflict reports success.
+  Met. A standard DAG copied from `main` into a subfolder of `dags_dir`, such
+  as `dags/_standard/`, is listed and scheduled with no Dagu setting. A file
+  link to `main` works too once `dag_discovery.symlinks` is on, but it
+  follows the `/workflows/main` checkout, and two updaters fast-forwarding
+  that checkout at once can leave it stuck. Copying from the repository,
+  where the only write is a fetch, avoids that. Rolling copies out with toha
+  would need every workspace re-applied from a Git address, and an
+  unattended caller that runs toha in a throwaway worktree and checks
+  `merge.conflicted`, because a conflict reports success.
 next-steps:
-  - Turn on `dag_discovery.symlinks` in workspace-ansible's Dagu config. The playbook's existing restart of the `dagu` service on a config change applies it.
   - Set `catchup_window` explicitly on every standard DAG.
+  - Have one writer only for each checkout that automation fast-forwards.
