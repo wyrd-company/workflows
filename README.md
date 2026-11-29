@@ -23,7 +23,8 @@ To check the copies against GitHub's `main`, run:
 
 Status prints both commit IDs and whether each DAG is copied, missing, or
 skipped for a clash with a workspace DAG. It exits 0 when current, 1 for
-differences or local errors, and 2 when it cannot determine the remote state.
+differences, local errors, or invalid usage, and 2 when it cannot determine
+the remote state.
 
 To install the DAGs from the local clone's `origin/main` by hand while the
 scheduled sync is idle, run:
@@ -33,8 +34,9 @@ git -C /repos/workflows.git fetch origin main
 /workflows/main/bin/workspace-standard sync origin/main
 ```
 
-Sync also accepts a commit ID already in `/repos/workflows.git`. It reports DAG
-name clashes and exits 1 until the workspace DAG is renamed.
+Sync also accepts a commit ID already in `/repos/workflows.git`. It reports
+clashes by filename stem or declared DAG name and exits 1 until the
+workspace resolves the clash.
 
 `tests/workspace-standard/validate.sh` checks the source DAGs with Dagu and
 exercises each validation rule against scratch fixtures.

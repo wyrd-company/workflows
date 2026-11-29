@@ -14,7 +14,14 @@ import tempfile
 
 COPY_HEADER = b"# Copied from workflows main. Local edits are overwritten.\n"
 STANDARD_FILE = re.compile(r"standard-.+\.yml")
+TEMP_PREFIX = ".workspace-standard-"
 NETWORK_TIMEOUT = 60
+
+
+class ArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(1, f"{self.prog}: error: {message}\n")
 
 
 def log(message):
@@ -55,7 +62,7 @@ def standard_files(repo, commit):
 
 
 def workspace_dags(dags, installed, names):
-    """Find workspace files whose first DAG is named like a standard DAG."""
+    """Find workspace DAGs with a matching file stem or declared name."""
     if not names or not dags.exists():
         return {}
 
@@ -80,16 +87,18 @@ def workspace_dags(dags, installed, names):
             source = path.resolve()
             if not source.is_relative_to(root) or source.is_relative_to(managed):
                 continue
+            # Dagu checks for duplicate file stems even when YAML cannot be parsed.
+            if source.stem in names:
+                clashes.setdefault(source.stem, path)
             result = subprocess.run(
                 ["yq", "-N", "-o=json", "-I=0", "select(document_index == 0) | .name", source],
                 capture_output=True,
                 check=False,
             )
             if result.returncode:
-                # Dagu cannot discover a DAG name in malformed YAML.
                 continue
             declared = json.loads(result.stdout or b"null")
-            name = (declared.strip() if isinstance(declared, str) else "") or source.stem
+            name = declared.strip() if isinstance(declared, str) else ""
             if name in names:
                 clashes.setdefault(name, path)
     return clashes
@@ -120,7 +129,7 @@ def write_if_changed(path, content):
         return
 
     # The temporary name has no YAML suffix and lives on the destination filesystem.
-    fd, scratch = tempfile.mkstemp(prefix=".workspace-standard-", dir=path.parent)
+    fd, scratch = tempfile.mkstemp(prefix=TEMP_PREFIX, dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as file:
             file.write(content)
@@ -141,6 +150,11 @@ def sync(repo, dags, revision):
     installed = managed_dir(dags)
     clashes = workspace_dags(dags, installed, {Path(name).stem for name in names})
     installed.mkdir(exist_ok=True)
+
+    # Sync has one writer. Regular files with this prefix are interrupted writes.
+    for path in installed.glob(f"{TEMP_PREFIX}*"):
+        if regular_file(path):
+            path.unlink()
 
     # Check that each path we will write belongs to the installed copies.
     writes = [name for name in names if Path(name).stem not in clashes]
@@ -228,11 +242,12 @@ def status(repo, dags):
 
 
 def main():
-    parser = argparse.ArgumentParser(
+    parser = ArgumentParser(
         description=__doc__,
         epilog=(
             "WORKSPACE_STANDARD_REPO defaults to /repos/workflows.git. "
-            "WORKSPACE_STANDARD_DAGS defaults to /workflows/local/dags."
+            "WORKSPACE_STANDARD_DAGS defaults to /workflows/local/dags. "
+            "Invalid usage exits 1."
         ),
     )
     commands = parser.add_subparsers(dest="command", required=True)
@@ -246,7 +261,7 @@ def main():
     commands.add_parser(
         "status",
         help="compare installed standard DAGs with GitHub main",
-        description="Exit 0 when current, 1 when copies differ or a local error occurs, "
+        description="Exit 0 when current, 1 for differences, local errors or invalid usage, "
                     "and 2 when GitHub's head or its DAGs are unknown.",
         epilog="Example: workspace-standard status",
     )
