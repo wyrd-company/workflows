@@ -30,6 +30,7 @@ steps:
   # The notes come from GitHub's public API without a token: the workspace's gh is a
   # GitHub App that is not installed on these upstream owners.
   - id: notes
+    timeout_sec: 300
     run: |
       set -euo pipefail
       [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$TAG" =~ ^[A-Za-z0-9_.+-]+$ ]] \
@@ -37,22 +38,25 @@ steps:
       dir="${DIGEST_NOTES_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-release-digest}"
       mkdir -p "$dir"
       file="$dir/${REPO//\//_}-$TAG.md"
-      curl -fsSL --retry 3 -H "Accept: application/vnd.github+json" \
+      curl -fsSL --connect-timeout 10 --max-time "${DIGEST_CURL_MAX_TIME:-60}" --retry 3 -H "Accept: application/vnd.github+json" \
         "${DIGEST_API:-https://api.github.com}/repos/$REPO/releases/tags/$TAG" \
         | jq -er '.body // ""' >"$file.new"
       mv "$file.new" "$file"
       echo "$file"
     output: NOTES
 
-  # An issue for this release carries the marker line in its body. A failed lookup
-  # fails the run, so the thread never files blind.
+  # An issue for this release starts its body with the marker line; an issue that only
+  # quotes it is not that issue. A failed lookup fails the run, so the thread never
+  # files blind.
   - id: existing
+    timeout_sec: 300
     run: |
       set -euo pipefail
       marker="release-digest: $REPO@$TAG"
       gh issue list -R wyrd-company/kaizen --label release-digest --state all --limit 1000 \
           --json number,body \
-        | jq -er --arg m "<!-- $marker -->" '[.[] | select(.body | contains($m)) | .number] | first // "none"'
+        | jq -er --arg m "<!-- $marker -->" \
+          '[.[] | select(((.body // "") | sub("^\\s+"; "") | split("\n")[0] | rtrimstr("\r")) == $m) | .number] | first // "none"'
     output: EXISTING
 
   - id: digest

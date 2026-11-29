@@ -4,7 +4,7 @@
 # and a file:// stand-in for GitHub's API. Checks that a release's notes are saved for
 # the thread, that it starts one digest thread in the kaizen project with the right
 # model and instructions, that an existing issue is passed on by its marker, and that
-# a failed notes fetch, issue lookup or start notifies through the handler.
+# a failed or stalled notes fetch, issue lookup or start notifies through the handler.
 # Usage: tests/agent-release-digest/handler.sh   (WORKFLOWS_MAIN=<main checkout> [/workflows/main])
 set -euo pipefail
 
@@ -83,12 +83,32 @@ REUSE=release run replay
 check "a replay succeeds" grep -q 'Result: Succeeded' <<<"$status"
 check "but starts no second thread while the first is open" test "$(wc -l <"$stub/starts.log")" -eq 1
 
-run filed "" "  - STUB_GH_ISSUES: '[{\"number\": 7, \"body\": \"x\"}, {\"number\": 31, \"body\": \"<!-- release-digest: openai/codex@rust-v0.172.0 -->\\\\nbody\"}]'"
-check "passes on the issue that carries the marker" grep -q 'looked up by its marker: 31\.' "$stub/start.message"
+issues='[{"number": 7, "body": "Mentions <!-- release-digest: openai/codex@rust-v0.172.0 --> in passing"}, {"number": 31, "body": "<!-- release-digest: openai/codex@rust-v0.172.0 -->\nbody"}]'
+run filed "" "  - STUB_GH_ISSUES: '$issues'"
+check "passes on the issue whose first line is the marker, not one quoting it" grep -q 'looked up by its marker: 31\.' "$stub/start.message"
 
 run lookup-down "" "  - STUB_GH_FAIL: '1'"
 check "a failed lookup fails the run" grep -q 'Result: Failed' <<<"$status"
 check "before any thread starts" test ! -e "$stub/starts.log"
+check "and the handler notifies" grep -q 'agent-release-digest failed for Codex rust-v0.172.0' "$stub/notify.log"
+
+# A server that accepts the connection and never answers: curl's deadline must end it
+python3 -I -c '
+import socket, sys, time
+s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(5)
+print(s.getsockname()[1], flush=True)
+conns = []
+while True:
+    c, _ = s.accept(); conns.append(c)
+' >"$scratch/stall.port" &
+stall=$!
+for _ in $(seq 50); do [ -s "$scratch/stall.port" ] && break; sleep 0.1; done
+started=$SECONDS
+run notes-stalled "" "  - DIGEST_API: http://127.0.0.1:$(cat "$scratch/stall.port")
+  - DIGEST_CURL_MAX_TIME: '2'"
+kill "$stall" 2>/dev/null || true
+check "a stalled notes fetch fails the run" grep -q 'Result: Failed' <<<"$status"
+check "within its deadline" test $((SECONDS - started)) -lt 60
 check "and the handler notifies" grep -q 'agent-release-digest failed for Codex rust-v0.172.0' "$stub/notify.log"
 
 run notes-missing "" "  - DIGEST_API: file://$scratch/nowhere"
