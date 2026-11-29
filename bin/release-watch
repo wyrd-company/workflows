@@ -290,13 +290,36 @@ def latest_tag(w):
 def api_list(w, stop=frozenset()):
     """Releases or tags from the REST API, newest first. Reads 100-entry pages until one
     holds a tag in stop, the listing ends, or RELEASE_WATCH_API_PAGES pages are read.
-    Returns (events, complete): complete is False only when the page limit cut it short."""
+    Returns (events, complete): complete is False only when the page limit cut it short.
+    The listing pages by offset, so a deletion between two reads would shift an entry
+    past the page boundary unseen: after each page it checks that the entry before the
+    boundary is still there, reads the listing again once if not, and fails after that."""
+    for attempt in (1, 2):
+        try:
+            return api_pages(w, stop)
+        except Drift as e:
+            if attempt == 2:
+                raise Fail(f"{w['repo']}: {e}")
+            log(f"{w['name']}: {e}; reading the listing again")
+
+
+class Drift(Exception):
+    pass
+
+
+def api_pages(w, stop):
     kind = "releases" if w["kind"] == "release" else "tags"
+    key = "tag_name" if w["kind"] == "release" else "name"
     pages = int(env("RELEASE_WATCH_API_PAGES", "10"))
-    out = []
+    out, names = [], []
     for page in range(1, pages + 1):
         items = api_json(f"/repos/{w['repo']}/{kind}?per_page=100&page={page}") or []
         out += api_events(w, items)
+        names += [i[key] for i in items]
+        if page > 1:
+            at = api_json(f"/repos/{w['repo']}/{kind}?per_page=1&page={100 * (page - 1)}") or []
+            if not isinstance(at, list) or [i.get(key) for i in at if isinstance(i, dict)] != [names[100 * (page - 1) - 1]]:
+                raise Drift(f"the {kind} listing changed between pages {page - 1} and {page}")
         if len(items) < 100 or stop & {ev["TAG"] for ev in out}:
             return out, True
     return out, False
@@ -692,6 +715,12 @@ def backfill_gap(w, seen, candidates):
                if not complete else
                f"none of the last poll's entries is in the API's {len(listed)} either; were they deleted?")
         notify(f"release-watch gap: {w['name']}", f"{w['repo']}: {why}")
+    if w["kind"] == "tag" and len(older) < len(listed):
+        # The tags API lists by name, not date: entries past the checkpoint may be newer
+        notify(f"release-watch gap: {w['name']}",
+               f"{w['repo']}: the tags API is not in date order, so tags past the last poll's "
+               f"may have been missed; {len(older)} found before it were started",
+               github(f"/{w['repo']}/tags"))
     have = {e["TAG"] for e in candidates}
     extra = [ev for ev in reversed(older) if ev["TAG"] not in have]
     # API events carry the prerelease flag the feed lacks, so prefer them

@@ -301,13 +301,18 @@ feed a/b releases n1 v1
 poll
 feed a/b releases n10 n9 n8 n7 n6 n5 n4 n3 n2 n0
 mkdir -p "$dir/api/repos/a/b"
-# api_page PAGE TAG...: one page of the releases listing
+# api_page PAGE TAG...: one page of the releases listing, and the one-entry page that
+# names its last entry, as the backfill reads to check the boundary
 api_page() {
     local page=$1; shift
+    releases "$@" >"$dir/api/repos/a/b/releases?per_page=100&page=$page.json"
+    releases "${@: -1}" >"$dir/api/repos/a/b/releases?per_page=1&page=$((page * 100)).json"
+}
+releases() {
     python3 -I -c '
 import json, sys
 print(json.dumps([{"tag_name": t, "name": t, "html_url": "u/" + t, "published_at": "", "prerelease": False, "draft": False} for t in sys.argv[1:]]))
-' "$@" >"$dir/api/repos/a/b/releases?per_page=100&page=$page.json"
+' "$@"
 }
 api_page 1 $(seq -f 'n%g' 200 -1 101)
 api_page 2 $(seq -f 'n%g' 100 -1 2) v2
@@ -321,6 +326,42 @@ api_page 1 $(seq -f 'm%g' 200 -1 101)
 api_page 2 $(seq -f 'm%g' 100 -1 1)
 RELEASE_WATCH_API_PAGES=2 poll
 check "a gap past the page limit notifies" grep -q "release-watch gap: w.*more than 200 new entries" "$STUB_STATE/notify.log"
+
+new_case gap-drift
+watches <<'EOF2'
+watches:
+  - {name: w, repo: a/b, match: {tag: '^v\d+$'}, run: h}
+EOF2
+feed a/b releases n1 v1
+poll
+feed a/b releases n10 n9 n8 n7 n6 n5 n4 n3 n2 n0
+mkdir -p "$dir/api/repos/a/b"
+# Read as [n200..n101, v2, v1], then n200 is deleted before page 2: v2 moves to
+# position 100, which page 1 already covered, and page 2 holds only v1
+api_page 1 $(seq -f 'n%g' 200 -1 101)
+releases v1 >"$dir/api/repos/a/b/releases?per_page=100&page=2.json"
+releases v2 >"$dir/api/repos/a/b/releases?per_page=1&page=100.json"
+poll
+check "a listing that shifts between pages does not pass as complete" \
+    grep -q "release-watch gap: w.*listing changed between pages 1 and 2" "$STUB_STATE/notify.log"
+check "and reads it again before giving up" \
+    is "$(grep -c "reading the listing again" <<<"$out" || true)" 1
+
+new_case gap-tags
+watches <<'EOF2'
+watches:
+  - {name: w, repo: a/b, kind: tag, match: {tag: '^v\d+$'}, run: h}
+EOF2
+feed a/b tags n1 v1
+poll
+feed a/b tags n10 n9 n8 n7 n6 n5 n4 n3 n2 n0
+mkdir -p "$dir/api/repos/a/b"
+python3 -I -c 'import json; print(json.dumps([{"name": t, "commit": {"sha": "s"}} for t in ["v9", "v1", "v2"]]))' \
+    >"$dir/api/repos/a/b/tags?per_page=100&page=1.json"
+poll
+check "a tag backfill starts what precedes the last poll's tag" grep -q "^enqueue h $(release-watch run-id w v9)$" "$STUB_STATE/dagu.log"
+check "and alerts that tags past it may be missed, as the tags API is not in date order" \
+    grep -q "release-watch gap: w.*not in date order" "$STUB_STATE/notify.log"
 
 new_case feed-down
 echo "$t3_watch" | watches
