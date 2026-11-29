@@ -24,85 +24,134 @@ background:
     workspace-ansible applies the base template from the folder
     `/workflows/main` when it creates a branch, so `.toha.json` records no
     revision. workspace-ansible already writes one DAG into
-    `/workflows/local/dags/_managed/`, kept out of Git by `info/exclude`.
+    `/workflows/local/dags/_managed/`, kept out of Git by `info/exclude`. On a
+    workspace that is already set up, it checks out no workflows branch again
+    and leaves `/workflows/main` where it is. Every update DAG shares the one
+    `workspace-update` queue, so they run one at a time; the workspace-ansible
+    update can hold it for up to 30 minutes. The base Dagu config sets
+    `catchup_window: "6h"`, which every DAG that does not set its own inherits.
   problems:
     - A copy reaches a workspace only when someone applies it, and a change never reaches a workspace that already has a copy. Of the nine workspace branches, none runs the nightly memory push. Two have the release watch, and their copies of its handler, `t3code-release`, differ.
     - Fixing a standard workflow takes one pull request per workspace.
     - A workspace branch's `dags/` mixes copies of standard workflows with the workspace's own, so an editor cannot tell which is which.
 design-challenges:
   Q01: >-
-    Whether the release watch becomes a standard workflow. It is applied to two
-    workspaces with a schedule answer, and does nothing without
-    `release-watches.yml`. As a standard workflow, its schedule would be the
-    same everywhere, and a workspace with no watch list would run it for
-    nothing. That is the operator's decision.
-  Q02: >-
-    Whether Dagu reads a changed `dag_discovery.symlinks` without a restart of
-    its scheduler and server. If not, workspace-ansible restarts them when it
-    changes the config.
-  Q03: >-
-    How the scheduler's catch-up treats a standard DAG with a schedule that is
-    newly linked into a workspace with its own data folder. The spike saw 360
-    catch-up runs planned for a new every-minute DAG on a fresh data folder,
-    although the DAG set no `catchup_window`, which Dagu's schema says turns
-    replay off. If a new link can start runs it missed before it existed,
-    standard DAGs need a setting that stops it.
+    Whether the release watch becomes a standard workflow. Two workspaces run
+    it, both every 15 minutes, each with its own watch list
+    (`release-watches.yml`) and its own handler DAG. Without the watch list,
+    `bin/release-watch` stops with an error and the polling DAG sends a failure
+    notification. As a standard workflow, a missing watch list would have to
+    be a success that does nothing, and the two workspaces would keep their
+    watch lists and handlers. That is the operator's decision, and it does not
+    block the rest.
 proposed-design:
   high-level-overview: >-
     A standard workflow is a DAG file in `main`'s `standard/` folder. Every
     workspace links to each one from `/workflows/local/dags/_standard/`, a
     folder Git ignores and nobody edits. Dagu loads the DAG through the link,
     so an edit merged to `main` takes effect when `/workflows/main` is
-    fast-forwarded. A link step, `workspace-standard link`, runs after every
-    fast-forward of `/workflows/main` and when a workspace is set up. It adds a
-    link for each new file and removes the link of each removed one. A
-    workspace keeps its own DAGs in the rest of `dags/`, and its settings for
-    standard workflows in files at the root of its branch.
+    fast-forwarded. `workspace-standard reconcile` fast-forwards
+    `/workflows/main` and makes the links match `standard/`. A push to `main`
+    runs it within seconds, and a DAG that workspace-ansible installs runs it
+    every 5 minutes, so a missed push, a failed run or a stale checkout is
+    caught up within 5 minutes. A workspace keeps its own DAGs in the rest of
+    `dags/`, and its settings for standard workflows in files at the root of
+    its branch.
   layout: |
     ```text
     /workflows/main/
       standard/<name>.yml          complete workflows every workspace runs
       sub-dags/<name>.yml          building blocks, called by name; never scheduled
-      bin/workspace-standard       the link step and status
+      bin/workspace-standard       reconcile, check and status
     /workflows/local/
       dags/_standard/<name>.yml -> /workflows/main/standard/<name>.yml
+      dags/_managed/workspace-standard.yml   installed by workspace-ansible
       dags/<name>.yml              the workspace's own DAGs
       <settings>.yml               per-workspace settings a standard DAG reads
     ```
 
     The folder names match, apart from the leading `_`. The `_` sorts it apart in `dags/` and follows `_managed/`.
+  dag-names: >-
+    Dagu 2.27 identifies a DAG by its declared `name:`, or by its file's stem
+    when it declares none, whether the file ends in `.yml` or `.yaml`. When two
+    DAGs under `dags/` share a name, Dagu loads neither: the review's scratch
+    scheduler stopped scheduling a workspace's own DAG when a standard link of
+    the same name was added, and scheduled it again when the link was removed.
+    So a standard DAG's name is the stem of its file in `standard/` and it
+    declares no other `name:`. A name is free for it only when no other DAG
+    under `dags/`, `_managed/` included, has it as a stem or a declared name.
   link-step: >-
-    `workspace-standard link` makes `dags/_standard/` hold exactly one link per
-    file in `standard/`. It reads `/workflows/main/standard/*.yml`. It creates
-    each missing link by writing it under a temporary name and renaming it, so
-    Dagu never sees a half-made file. It removes a link whose target is not in
-    `standard/`. It changes nothing else. Anything in `dags/_standard/` that is
-    not a link into `standard/` is reported and left alone, and the step exits
-    1 after doing the rest. A standard DAG whose name is also the name of a
-    workspace's own DAG, anywhere else under `dags/`, is not linked, because a
-    DAG name must be unique and the workspace's DAG would shadow it or be
-    shadowed. The step names it and exits 1. A link that already points at its
-    file is left as it is, so running the step again changes nothing.
+    `workspace-standard reconcile` first fast-forwards `/workflows/main`, with
+    the same rules `workspace-checkouts route` uses: a clean checkout of
+    `main` only, `git merge --ff-only --no-overwrite-ignore --no-autostash`.
+    Then it makes `dags/_standard/` hold one link for each file in `standard/`
+    whose name is free. It creates each missing link under a temporary name
+    and renames it, so Dagu never sees a half-made file. It removes a link
+    whose target is not in `standard/`. It also removes a link whose name a
+    workspace DAG has since taken, so the workspace's DAG runs again, and it
+    reports that the standard DAG is not running in this workspace. It
+    leaves anything in `dags/_standard/` that is not its own link alone, and
+    reports it. It exits 1 when any standard DAG is not linked, after doing
+    everything else. Running it again changes nothing.
   when-it-runs: >-
-    The step runs after every fast-forward of `/workflows/main`, as the last
-    action of `workspace-update-checkouts` and of `workspace-update-workflows`,
-    which keeps it until it is retired (https://github.com/wyrd-company/workflows/issues/18). Every push to `main` already runs
-    one of them within seconds, so a new or removed standard DAG is linked or
-    unlinked well within 15 minutes. A DAG file is read when its run starts, so
-    the step is added to those DAGs' scripts in the same change that adds
-    `bin/workspace-standard`. The run that pulls the change runs the old script,
-    and the next push runs the new one. Setup and the first rollout run the
-    step directly, as below. A failed step fails the run, as a failed
-    fast-forward does.
-  workspace-setup: >-
-    workspace-ansible does four things. It sets `dag_discovery.symlinks: true`
-    in `templates/etc/dagu/config.yml.j2`. It adds `dags/_standard/` to the
-    workflows clone's `info/exclude`, next to `dags/_managed/`. It runs
-    `workspace-standard link` after it checks out `/workflows/main` and
-    `/workflows/local`. Every run of the playbook does this, so a new workspace
-    has every link before its scheduler first reads `dags/`, and an existing
-    workspace gets them the next time workspace-ansible reapplies itself, which
-    every push to its `main` causes.
+    Three things run `workspace-standard reconcile`.
+
+    - workspace-ansible installs `dags/_managed/workspace-standard.yml`, a DAG
+      it owns, next to `_managed/dagu-triage-recover.yml`. It is scheduled
+      every 5 minutes with `catchup_window: ""`, so missed ticks are never
+      replayed. Its script fast-forwards `/workflows/main` itself and then
+      runs `workspace-standard reconcile`, so it works on a workspace whose
+      `main` checkout is older than `bin/workspace-standard`. A failed run
+      notifies, and the next tick is its retry.
+    - `workspace-update-checkouts` runs it after its other steps, so a push to
+      `main` reaches the workspace within seconds where Trowel delivers it.
+    - workspace-ansible runs that same DAG's script once at the end of each
+      apply, after the Dagu config is written and Dagu restarted, so a new
+      workspace has its links before anyone uses it.
+
+    The legacy `workspace-update-workflows` is left alone and will be retired
+    (https://github.com/wyrd-company/workflows/issues/18): the 5-minute DAG
+    covers the workspaces that only run it.
+  queues: >-
+    The workflows updates move to a queue of their own. `workspace-update`
+    keeps `workspace-update-checkouts`, `workspace-update-workflows` and the
+    5-minute DAG, which write the workflows clones and the registered
+    checkouts. `workspace-update-ansible` and `workspace-update-dotfiles` move
+    to `workspace-update-system`, because the workspace-ansible run also
+    applies the dotfiles. The two groups write different clones. The
+    workspace-ansible update writes the workflows clone only when it creates
+    a workspace, before Dagu runs. The dotfiles update writes the chezmoi
+    source and `~/.local/share/skills/base`, which are separate clones from
+    the checkouts under `/workspace`. So a long workspace-ansible run no
+    longer holds a workflows update back. Runs on `workspace-update` are
+    short: each has a 300-second timeout. A 5-minute tick that finds the queue
+    busy queues behind at most a few of them.
+  convergence: >-
+    A change merged to `main` takes effect in a workspace by the latest of:
+    the push's `workspace-update-checkouts` run, or the next 5-minute tick plus
+    the queue ahead of it. With workflows runs bounded at 300 seconds, a
+    healthy workspace converges in well under 15 minutes. A workspace that
+    cannot converge fails the 5-minute DAG every 5 minutes and notifies. That
+    happens when its `main` checkout is not clean, or when GitHub can't be
+    reached.
+  replay: >-
+    Every DAG in `standard/` sets `catchup_window` explicitly. It is `""`
+    unless the DAG means to replay missed runs. Without it, a newly linked
+    DAG inherits the base config's 6 hours, and the review's scratch
+    scheduler planned 360 runs of a new every-minute DAG on fresh state. With
+    `catchup_window: ""` it planned none. A DAG that does want catch-up states
+    a window and says why, because the window also replays slots from before
+    the link existed.
+  dagu-config: >-
+    workspace-ansible sets `dag_discovery.symlinks: true` in
+    `templates/etc/dagu/config.yml.j2`. Dagu reads that file only at startup,
+    and the playbook already restarts the `dagu` service when it changes
+    (`container.yml`, "Restart dagu when its server configuration changed").
+    The service runs `dagu start-all`, server and scheduler both. Once
+    discovery is on, adding, removing or editing a link needs no restart: the
+    review's scratch scheduler picked up a replaced link target on its next
+    scheduled run. workspace-ansible also adds `dags/_standard/` to the
+    workflows clone's `info/exclude`, next to `dags/_managed/`.
   per-workspace-settings: >-
     A standard DAG cannot ask a workspace a question. A value that differs
     between workspaces is read from a settings file at the root of the
@@ -111,32 +160,58 @@ proposed-design:
     creates the file for a new workspace when it should start with content. A
     schedule is not a setting: it is the same in every workspace.
   status: >-
-    `workspace-standard status` prints the commit `/workflows/main` is at,
-    whether `origin/main` is ahead of it, and each standard DAG with its link's
-    state: linked, missing, or blocked by a name or by a file that is not a
-    link. It exits 1 when any is not linked or `main` is behind. That commit is
-    the workspace's version of the standard workflows.
+    `workspace-standard status` reads `main`'s head on GitHub with
+    `git ls-remote`, which changes no ref or file in the workspace. It prints
+    that head, the commit `/workflows/main` is at, and each standard DAG with
+    its state: linked, missing, or blocked by a name or by a file that is not
+    its link. It exits 0 when the checkout is at GitHub's head and every
+    standard DAG is linked, 1 when it is behind or any is not linked, and 2
+    when GitHub cannot be reached. Exit 2 prints "unknown", because a cached
+    `origin/main` can agree with a stale checkout. The `main` commit is the
+    workspace's version of the standard workflows.
   checks-in-main: >-
     The tests in `main` check that every file in `standard/` passes
-    `dagu validate`, and that no DAG name appears twice across `standard/`,
-    `sub-dags/` and `template/dags/`. They run the link step against scratch
-    folders: a new file, a removed file, a name clash, a stray file, and a
-    second run that changes nothing.
+    `dagu validate`, sets `catchup_window`, and declares no `name:` other
+    than its stem. They check that no name appears twice across `standard/`,
+    `sub-dags/`, `template/dags/` and the DAGs workspace-ansible installs in
+    `_managed/`. They run `reconcile` against scratch folders for these cases:
+    a new file, a removed file, a clash by stem, a clash by declared name, a
+    `.yaml` clash, a workspace DAG added after its link, a stray file, a
+    `main` checkout too old to have the helper, and a second run that changes
+    nothing.
+
+    `workspace-standard check` lists clashes between `standard/` and every
+    workspace branch's DAGs, from `git ls-tree` of each `origin/workspace/*`.
+    A pull request that adds a standard DAG runs it. A clash is cleared in
+    the workspace's branch first, by renaming its DAG in a pull request of
+    its own, which keeps its edits. Then the standard DAG merges.
+  validation: >-
+    Before the design counts as built, one push of a new standard DAG with
+    a nightly schedule is checked in two workspaces. One has local work in
+    `/workflows/local`. The other only receives the legacy Trowel relay, with
+    its `main` checkout older than `bin/workspace-standard`. In both, Dagu
+    lists the new DAG within 15 minutes, with no catch-up run planned, and
+    the first workspace's files and branch are unchanged. The DAG then runs
+    at its scheduled time. A restart of Dagu after the link exists plans no
+    catch-up run either.
   migration: >-
     The nightly memory push moves from `template/dags/memory-push.yml` and
-    `skills/memory-push/template/` to `standard/memory-push.yml`. The local
-    copy that a pending pull request adds to the Kaizen workspace is then
-    replaced by the link, and that pull request is closed. `template/dags/`
-    keeps only its `AGENTS.md`. Each workspace's own DAGs, such as Kaizen's
-    `kaizen-collect`, stay in its branch. The release watch waits on Q01.
+    `skills/memory-push/template/` to `standard/memory-push.yml`, with
+    `catchup_window: ""`. The local copy that a pending pull request adds to
+    the Kaizen workspace is then replaced by the link, and that pull request
+    is closed. `template/dags/` keeps only its `AGENTS.md`. Each workspace's
+    own DAGs, such as Kaizen's `kaizen-collect`, stay in its branch. The
+    release watch waits on Q01.
   frame-changes: >-
-    The frame on https://github.com/wyrd-company/workflows/issues/20 is met with two of its requirements restated. The
-    rollout requirement becomes: a change merged to `main` takes effect in
-    every workspace within 15 minutes, through the existing fast-forward of
-    `/workflows/main` and the link step, with no commit to any workspace's
-    branch. The requirement that a conflict or a new question starts a T3
-    thread no longer applies: nothing is merged into a workspace's branch, and
-    a standard workflow asks no questions.
+    The frame on https://github.com/wyrd-company/workflows/issues/20 is met
+    with two of its requirements restated. The rollout requirement becomes:
+    a change merged to `main` takes effect in every workspace within 15
+    minutes, with no commit to any workspace's branch. The requirement that a
+    conflict or a new question starts a T3 thread no longer applies: nothing
+    is merged into a workspace's branch, and a standard workflow asks no
+    questions. In the acceptance scenario, the workspace with local work
+    receives the new DAG on schedule and keeps its files and branch as they
+    were.
   out-of-scope:
     - Turning a standard workflow off in one workspace. The operator settled that a workspace cannot, for now.
-    - Retiring `workspace-update-workflows`, which https://github.com/wyrd-company/workflows/issues/18 covers. The link step runs from both DAGs until then.
+    - Retiring `workspace-update-workflows`, which https://github.com/wyrd-company/workflows/issues/18 covers.
