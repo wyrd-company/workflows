@@ -34,6 +34,7 @@ jq -n '{tag_name: "rust-v0.172.0", body: "Adds `codex exec --sandbox` profiles.\
 
 # run CASE [EXTRA_PATH] [ENV_LINES]: one handler run for Codex rust-v0.172.0, leaving its
 # status. A CASE that names an existing case directory reuses its state (a replay).
+# WAIT_SEC sets the handler's wait for the thread [60]; it looks every 0.2 s.
 run() {
     case_name=$1
     local dir="$scratch/${REUSE:-$1}"
@@ -46,7 +47,6 @@ env:
   - XDG_STATE_HOME: $dir/xdg
   - DIGEST_API: file://$api
   - STUB_SHARED_T3: $main/tests/reactions/stubs/t3
-  - DIGEST_POLL_SEC: "0.2"
   - PATH: ${2:+$2:}$here/stubs:$root/bin:$main/bin:${PATH}
 ${3:-}
 EOT
@@ -61,7 +61,8 @@ paths:
 EOT
     (cd "$dir" && dagu start --config "$dir/config.yml" "$root/dags/agent-release-digest.yml" -- \
         TOOL=Codex REPO=openai/codex TAG=rust-v0.172.0 VERSION=0.172.0 \
-        URL=https://github.com/openai/codex/releases/tag/rust-v0.172.0 >/dev/null 2>&1) || true
+        URL=https://github.com/openai/codex/releases/tag/rust-v0.172.0 \
+        WAIT_SEC="${WAIT_SEC:-60}" POLL_SEC=0.2 >/dev/null 2>&1) || true
     status=$(dagu status --config "$dir/config.yml" "$root/dags/agent-release-digest.yml" 2>/dev/null) || status=""
     [ -n "$status" ] || echo "FAIL $case_name: no Dagu status (does the DAG load? dagu dry $root/dags/agent-release-digest.yml)" >&2
 }
@@ -203,9 +204,9 @@ run no-digest-line "" "  - STUB_T3_REPLY: 'All done.'"
 check "a reply without a DIGEST line fails the run" grep -q 'Result: Failed' <<<"$status"
 check "and notifies" grep -q 'agent-release-digest failed for Codex rust-v0.172.0' "$stub/notify.log"
 
-run thread-stuck "" "  - STUB_T3_RUNNING_SHOWS: '1000000'
-  - DIGEST_WAIT_SEC: '1'"
+WAIT_SEC=1 run thread-stuck "" "  - STUB_T3_RUNNING_SHOWS: '1000000'"
 check "a thread still running at the deadline fails the run" grep -q 'Result: Failed' <<<"$status"
+check "in the wait" bash -c "grep -q 'still running after 1s' $scratch/thread-stuck/logs/run_*/wait.*.err"
 check "and notifies" grep -q 'agent-release-digest failed for Codex rust-v0.172.0' "$stub/notify.log"
 
 echo "$checks checks, $failures failed"

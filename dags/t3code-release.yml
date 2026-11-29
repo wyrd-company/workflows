@@ -1,7 +1,8 @@
 # Release-watch handler for watch t3code-stable (../release-watches.yml): each stable
 # T3 Code release runs the devcontainers repository's "T3 Code upstream" workflow,
 # which starts that version under the t3code-server feature. When it does not pass, a
-# thread in the devcontainers project investigates, fixes the feature and releases it.
+# thread in the devcontainers project investigates, fixes the feature and releases it,
+# and the run waits for that thread so it can alert when the thread does not complete.
 # See wiki/t3code-release.md.
 description: Test the t3code-server feature against a new stable T3 Code; investigate on failure
 
@@ -18,8 +19,12 @@ params:
   - COMMIT: ""
   - SOURCE: ""
   - PROJECT: /workspace/workspaces/devcontainers
+  # How long to wait for the investigation thread, and how often to look
+  - WAIT_SEC: "14400"
+  - POLL_SEC: "60"
 
-# The test builds images and waits for them; never two at once
+# The test builds images and waits for them; never two at once. A run holds the queue
+# while it waits for an investigation, so the next release's test waits too.
 queue: t3code-release
 overlap_policy: all
 
@@ -80,6 +85,23 @@ steps:
         URL: "${THREAD.outputs.LINK}"
         PRIORITY: high
 
+  # Fails, so the handler notifies, when the investigation ends failed or is still
+  # going after WAIT_SEC
+  - id: done
+    depends: [investigate]
+    action: dag.run
+    with:
+      dag: t3-thread-wait
+      params:
+        THREAD_ID: ${THREAD.outputs.THREAD_ID}
+        TIMEOUT_SEC: ${WAIT_SEC}
+        INTERVAL_SEC: ${POLL_SEC}
+    output: DONE
+
 handler_on:
   failure:
-    run: notify-send --title "t3code-release failed for ${TAG}" --priority high --message "Dagu run ${DAG_RUN_ID} failed, so T3 Code ${TAG} was not tested against the t3code-server feature."
+    run: >-
+      notify-send --title "t3code-release failed for ${TAG}" --priority high --message
+      "Dagu run ${DAG_RUN_ID} failed: T3 Code ${TAG} was not tested against the
+      t3code-server feature, or its investigation thread did not complete. The run log
+      says which step."

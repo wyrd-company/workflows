@@ -19,7 +19,9 @@ Each stable release starts it once. The handler:
 3. starts one thread in the kaizen project (`/workspace/kaizen/kaizen`, Claude Sonnet
    5.5 at medium effort) titled `Release digest: <tool> <tag>`, given the notes file,
    the marker and the issue it found;
-4. waits up to an hour for the thread to finish, and checks its last line against
+4. waits up to an hour for the thread to finish, with the shared `t3-thread-wait`
+   sub-DAG (`WAIT_SEC` and `POLL_SEC` params, 3600 and 30 by default), and checks
+   its last line against
    what Kaizen now holds: `DIGEST: nothing` with no new marked issue;
    `DIGEST: filed <url>` when there was none before and `<url>` is now the one marked
    issue; `DIGEST: commented <url>` for a comment, made since the thread started, on
@@ -48,18 +50,14 @@ repository we do not already run.
 ## Catch-up
 
 A poll every 15 minutes sees every stable release. When the feed has moved past
-everything the watch saw, the poll reads one page of the API: the 100 newest releases
-of any kind. So the limit is a count, not a time: with more than 100 releases since
-the last poll, the older ones are not checked. For Codex, which publishes a few alphas
-a day, that is about a month; for the other three it is longer. The poll then
-notifies `release-watch gap: <watch>`.
+everything the watch saw, the poll pages back through the releases API to where it
+was, and starts each release it missed once. See the `release-watch` skill.
 
-After that alert, go down the repository's releases page from the newest stable
-release and replay each one that has no `Release digest: <tool> <tag>` thread in the
-kaizen project. Stop at the release before the alert's gap began. Every assessed
-release has a thread, whether or not it filed an issue, and the poll that raised the
-alert assesses only the newest, so a newer thread does not mean the older ones were
-assessed.
+Only a `release-watch gap: <watch>` alert needs you: the poll could not read back far
+enough, or could not tell where it was. The alert says which. Then go down the
+repository's releases page from the newest stable release and replay each one that
+has no `Release digest: <tool> <tag>` thread in the kaizen project, back to where the
+gap began.
 
 ## Running it again
 
