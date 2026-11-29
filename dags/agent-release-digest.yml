@@ -46,8 +46,8 @@ steps:
     output: NOTES
 
   # An issue for this release starts its body with the marker line; an issue that only
-  # quotes it is not that issue. A failed lookup fails the run, so the thread never
-  # files blind.
+  # quotes it is not that issue. A failed lookup, or two issues with the marker, fails
+  # the run, so the thread never files blind or picks one of two.
   - id: existing
     timeout_sec: 300
     run: |
@@ -56,7 +56,9 @@ steps:
       gh issue list -R wyrd-company/kaizen --label release-digest --state all --limit 1000 \
           --json number,body \
         | jq -er --arg m "<!-- $marker -->" \
-          '[.[] | select(((.body // "") | sub("^\\s+"; "") | split("\n")[0] | rtrimstr("\r")) == $m) | .number] | first // "none"'
+          '[.[] | select(((.body // "") | sub("^\\s+"; "") | split("\n")[0] | rtrimstr("\r")) == $m) | .number]
+           | if length > 1 then error("issues \(map(tostring) | join(", ")) all carry this marker")
+             else first // "none" end'
     output: EXISTING
 
   - id: digest

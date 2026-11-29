@@ -24,7 +24,8 @@ The thread reads the notes as untrusted text and keeps what matters to how our a
 work: a capability we could use, or a change to something we already rely on, checked
 against the skills, agent instructions, Dagu workflows, the devcontainers Features and
 memory. It files one issue with the label and marker, one section per item, or
-comments on the issue the handler found. When nothing is worth acting on, it files
+comments on the issue the handler found. Two issues with one release's marker fail the
+run: close or edit one, then replay. When nothing is worth acting on, it files
 nothing. It has no git operator and needs none.
 
 A failed notes fetch, issue lookup or thread start fails the run before any thread
@@ -48,20 +49,30 @@ a day, 100 releases is about a month; for the other three it is longer. When the
 does not reach back to a release the watch saw, the poll notifies
 `release-watch gap: <watch>`.
 
-To find the stable releases a watch skipped, list the stable tags upstream and drop
-the ones its state has seen (this is Codex; use the watch's repository and tag
-pattern):
+To find the stable releases a watch skipped, page back through the upstream releases,
+newest first, until one the watch's state has seen or delivered: that is where the gap
+starts. This is Codex; use the watch's repository and tag pattern:
 
-```sh
+```bash
+bash -euo pipefail <<'EOF'
 watch=codex-digest repo=openai/codex pattern='^rust-v[0-9]+\.[0-9]+\.[0-9]+$'
-for page in 1 2 3; do
-  curl -fsS "https://api.github.com/repos/$repo/releases?per_page=100&page=$page"
-done | jq -r '.[] | select(.prerelease | not) | .tag_name' | grep -E "$pattern" |
-  while read -r tag; do
-    jq -e --arg t "$tag" '(.seen + (.delivered | keys)) | index($t)' \
-      ~/.local/state/release-watch/$watch.json >/dev/null || echo "$tag"
-  done
+state=~/.local/state/release-watch/$watch.json
+page=1
+while :; do
+  tags=$(curl -fsS --retry 3 "https://api.github.com/repos/$repo/releases?per_page=30&page=$page" |
+    jq -r '.[] | "\(.tag_name) \(.prerelease)"')
+  [ -n "$tags" ] || break
+  while read -r tag pre; do
+    jq -e --arg t "$tag" '(.seen + (.delivered | keys)) | index($t)' "$state" >/dev/null && break 2
+    if [ "$pre" = false ] && grep -Eq "$pattern" <<<"$tag"; then echo "$tag"; fi
+  done <<<"$tags"
+  page=$((page + 1))
+done
+EOF
 ```
+
+A failed request stops it with an error rather than an empty list. Pages are 30
+releases, because 100 Codex releases with their notes can time out.
 
 Then `release-watch replay <watch> <tag>` for each one to assess.
 
