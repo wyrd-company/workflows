@@ -56,7 +56,9 @@ checkout itself, so the registry cannot disagree with Git.
   left alone and reported, and the run fails after trying the others, when it
   has uncommitted or untracked changes (whatever `status.showUntrackedFiles`
   says), has diverged, changed branch while fetching, or would have an ignored
-  file overwritten by the update. It fetches and runs
+  file overwritten by the update. Work that appears while the update runs is
+  protected by Git itself: a fast-forward refuses to overwrite a local change
+  or untracked file. It fetches and runs
   `git merge --ff-only --no-overwrite-ignore`, not `git pull`, because a plain
   merge overwrites ignored files even on a fast-forward.
 - `trowel` writes `/etc/trowel/conf.d/50-workspace-checkouts.yml`: one subject,

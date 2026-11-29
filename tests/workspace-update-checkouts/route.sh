@@ -177,11 +177,14 @@ cat >"$tmp/gitwrap/git" <<EOF
 #!/bin/sh
 "$realgit" "\$@"
 rc=\$?
-case " \$* " in *" fetch "*) "$realgit" -C "$tmp/q/race" checkout -q "\$(cat "$tmp/switch-to")" ;; esac
+# After a fetch in the checkout named in switch-when, switch the one in switch-what
+case " \$* " in *" fetch "*) [ "\$2" != "\$(cat "$tmp/switch-when")" ] || "$realgit" -C "\$(cat "$tmp/switch-what")" checkout -q "\$(cat "$tmp/switch-to")" ;; esac
 exit \$rc
 EOF
 chmod +x "$tmp/gitwrap/git"
 register "$tmp/q/race"
+echo "$tmp/q/race" >"$tmp/switch-when"
+echo "$tmp/q/race" >"$tmp/switch-what"
 echo topic >"$tmp/switch-to"
 if PATH="$tmp/gitwrap:$PATH" alone route acme/race refs/heads/main; then fail "route: exits 1 when the branch changes while fetching"; else pass "route: exits 1 when the branch changes while fetching"; fi
 check "route: says the branch changed" grep -q "race changed branch while fetching" "$tmp/route.err"
@@ -194,6 +197,15 @@ g -C "$tmp/q/race" checkout -q main
 echo twin >"$tmp/switch-to"
 if PATH="$tmp/gitwrap:$PATH" alone route acme/race refs/heads/main; then fail "route: exits 1 when switched to a branch tracking the same remote branch"; else pass "route: exits 1 when switched to a branch tracking the same remote branch"; fi
 check "route: leaves that branch" [ "$(g -C "$tmp/q/race" rev-parse twin)" = "$race_main" ]
+# A checkout that switches branch while an earlier one is fetching
+g -C "$tmp/q/race" checkout -q main
+clone acme/race "$tmp/q/race0" main
+register "$tmp/q/race0" "$tmp/q/race"
+echo "$tmp/q/race0" >"$tmp/switch-when"
+echo topic >"$tmp/switch-to"
+if PATH="$tmp/gitwrap:$PATH" alone route acme/race refs/heads/main; then fail "route: exits 1 when a later checkout switches branch first"; else pass "route: exits 1 when a later checkout switches branch first"; fi
+check "route: says it changed branch since it was matched" grep -q "q/race changed branch since it was matched" "$tmp/route.err"
+check "route: leaves the later checkout's branch" [ "$(g -C "$tmp/q/race" rev-parse topic)" = "$race_topic" ]
 
 # A registered path with a space in it
 origin acme/spaced
@@ -237,7 +249,7 @@ if route acme/workflows refs/heads/main; then fail "route: exits 1 for a malform
 echo "checkouts: [$tmp/w/main]" >"$tmp/checkouts.yml"
 check "trowel: writes the snippet before the shape checks" quiet "$bin" trowel
 before="$(cat "$snippet")"
-for bad in "checkouts: $tmp/w/main" "checkouts: {a: $tmp/w/main}" "checkouts: [1]"; do
+for bad in "checkouts: $tmp/w/main" "checkouts: {a: $tmp/w/main}" "checkouts: [1]" "checkouts: false" "checkouts: 0" "[$tmp/w/main]"; do
     echo "$bad" >"$tmp/checkouts.yml"
     if "$bin" trowel >/dev/null 2>&1; then fail "trowel: exits 1 for '$bad'"; else pass "trowel: exits 1 for '$bad'"; fi
     check "trowel: keeps the live snippet for '$bad'" [ "$(cat "$snippet")" = "$before" ]

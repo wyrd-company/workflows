@@ -55,11 +55,15 @@ repo_of() {
 # The registered paths, globs expanded, one per line, each once. Fails when the
 # registry cannot be read, so a broken registry never reads as an empty one.
 paths() {
-    local patterns=() p entries match
+    local patterns=() p entries match doc list
     read -r -a patterns <<<"$BUILTIN"
     if [ -f "$REGISTRY" ]; then
         # A list of strings, or nothing: any other shape is an error, not an empty registry
-        if [ "$(yq '.checkouts // [] | type' "$REGISTRY" 2>/dev/null)" != '!!seq' ] ||
+        # Not yq's //, which also replaces false: only an absent or null list is empty
+        doc=$(yq 'type' "$REGISTRY" 2>/dev/null || true)
+        list=$(yq '.checkouts | type' "$REGISTRY" 2>/dev/null || true)
+        if { [ "$doc" != '!!map' ] && [ "$doc" != '!!null' ]; } ||
+            { [ "$list" != '!!seq' ] && [ "$list" != '!!null' ]; } ||
             [ "$(yq '[(.checkouts // [])[] | select(type != "!!str")] | length' "$REGISTRY" 2>/dev/null)" != 0 ]; then
             log "the registry $REGISTRY is not valid: it needs 'checkouts:' as a list of paths or globs"
             return 1
@@ -134,6 +138,13 @@ cmd_route() {
         before=$(git -C "$path" rev-parse --short HEAD)
         head=$(git -C "$path" symbolic-ref --quiet HEAD || true)
         tracking=$(git -C "$path" rev-parse --symbolic-full-name '@{upstream}' 2>/dev/null || true)
+        # The list was read before earlier checkouts were fetched: the branch matched
+        # then must still be the one checked out, tracking the pushed branch
+        if [ -z "$head" ] || [ "$(git -C "$path" for-each-ref --format='%(upstream:remotename) %(upstream:remoteref)' "$head")" != "$remote $rf" ]; then
+            log "$path changed branch since it was matched; not updating"
+            failed=1
+            continue
+        fi
         if ! git -C "$path" fetch --quiet "$remote"; then
             log "$path cannot fetch $remote; not updating"
             failed=1
