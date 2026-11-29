@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 # t3 stand-in for tests/agent-release-digest/handler.sh. `thread show` reports the
 # thread as $STUB_T3_STATUS [completed] with $STUB_T3_REPLY as its last message, after
-# $STUB_T3_RUNNING_SHOWS shows as running [0]; everything else goes to the shared stub.
+# $STUB_T3_RUNNING_SHOWS shows as running [0], for threads the shared stub started;
+# everything else, and the link lookup, goes to the shared stub.
 set -euo pipefail
 if [ "$1 $2" = "thread show" ]; then
+    # Only threads the shared stub started exist; the link lookup (--messages 0) is not
+    # a status poll, so it leaves the running count alone
+    jq -e --arg id "$3" 'any(.[]; .threadId == $id)' "$STUB_STATE/threads.json" >/dev/null 2>&1 \
+        || { echo "t3 stub: no thread $3" >&2; exit 1; }
+    [[ " $* " == *" --messages 0 "* ]] && exec "${STUB_SHARED_T3:?}" "$@"
     count="$STUB_STATE/shows"
     n=$(( $(cat "$count" 2>/dev/null || echo 0) + 1 ))
     echo "$n" >"$count"
