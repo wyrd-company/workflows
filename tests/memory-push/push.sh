@@ -22,6 +22,13 @@ mkdir -p "$stubs"
 cat >"$stubs/git" <<WRAP
 #!/usr/bin/env bash
 printf 'git %s\n' "\$*" >>"$scratch/git.log"
+# A writer that commits right after memory-push compares a store with its upstream
+if [ -n "\${RACE_STORE:-}" ] && [ -e "\${RACE_FLAG:-/nonexistent}" ] && [[ "\$*" == "-C \$RACE_STORE "*"rev-list --left-right --count"* ]]; then
+    rm -f "\$RACE_FLAG"
+    echo meanwhile >"\$RACE_STORE/.mnemonic/notes/meanwhile.md"
+    "$real_git" -C "\$RACE_STORE" add .mnemonic/notes/meanwhile.md
+    "$real_git" -C "\$RACE_STORE" commit --quiet -m "remember: written meanwhile"
+fi
 exec "$real_git" "\$@"
 WRAP
 chmod +x "$stubs/git"
@@ -306,6 +313,51 @@ run
 check "the folder is skipped" line_has "$dir/alpha/memory" "not a git work tree of its own"
 check "the parent clone's commit was not pushed" bash -c "! git --git-dir='$remote' log main --format=%s | grep -Fq 'parent only'"
 
+# --- a commit made while the run compares: kept, and nothing is lost -----------
+new_case race alpha
+w="$dir/alpha/memory"
+upstream_commit alpha .mnemonic/notes/remote.md remote "remember: remote"
+export RACE_STORE="$w" RACE_FLAG="$dir/race.flag"
+: >"$RACE_FLAG"
+run
+unset RACE_STORE RACE_FLAG
+check "the run fails rather than moving past the new commit" is "$rc" 1
+check "says the branch got a commit" has "got a commit during the rebase"
+check "the commit is still on the branch" bash -c "git -C '$w' log --format=%s | grep -Fq 'written meanwhile'"
+check "nothing was pushed" is "$(head_of "$remote" alpha)" "$(git -C "$w" rev-parse origin/alpha)"
+run
+check "the next run succeeds" is "$rc" 0
+check "and the commit reaches the remote with the upstream's note" bash -c "git --git-dir='$remote' log alpha --format=%s | grep -Fq 'written meanwhile' && git --git-dir='$remote' ls-tree -r --name-only alpha | grep -Fq remote.md"
+check "the store is clean" bash -c "[ -z \"\$(git -C '$w' status --porcelain)\" ]"
+
+# --- a commit upstream already has, then edited there: not a failure -----------
+new_case already-upstream alpha
+w="$dir/alpha/memory"
+commit "$w" .mnemonic/notes/shared.md "shared" "remember: shared"
+commit "$w" .mnemonic/notes/local.md local "remember: local"
+upstream_commit alpha .mnemonic/notes/shared.md "shared" "remember: shared"
+git -C "$dir/other" pull --quiet --rebase origin alpha 2>/dev/null || true
+commit "$dir/other" .mnemonic/notes/shared.md "shared, edited" "update: shared edited" alpha
+run
+check "exit 0" is "$rc" 0
+check "the local note reached the remote" bash -c "git --git-dir='$remote' ls-tree -r --name-only alpha | grep -Fq local.md"
+check "with the upstream's edit of the shared note" is "$(git --git-dir="$remote" show alpha:.mnemonic/notes/shared.md)" "shared, edited"
+
+# --- a standalone clone at the registered path --------------------------------
+new_case standalone alpha
+w="$dir/alpha/memory"
+git -C "$bare" worktree list --porcelain >/dev/null
+rm -rf "$w"
+git clone --quiet "$remote" "$w" 2>/dev/null
+git -C "$w" checkout --quiet -b alpha origin/alpha
+git -C "$w" config branch.alpha.remote origin
+git -C "$w" config branch.alpha.merge refs/heads/alpha
+commit "$w" .mnemonic/notes/unrelated.md unrelated "remember: unrelated clone"
+run
+check "the folder is skipped as not a worktree of the bare clone" line_has "$dir/alpha/memory" "is not a worktree of"
+check "the unrelated clone's commit was not pushed" bash -c "! git --git-dir='$remote' log alpha --format=%s | grep -Fq 'unrelated clone'"
+check "the help does not claim a dry run changes nothing" bash -c "! memory-push --help | grep -Fq 'changes nothing'"
+
 # --- a merge commit's own changes are not lost --------------------------------
 new_case merge alpha
 w="$dir/alpha/memory"
@@ -321,7 +373,7 @@ before=$(store_head "$w")
 upstream_commit alpha .mnemonic/notes/remote.md remote "remember: remote"
 run
 check "exit 1" is "$rc" 1
-check "says the rebase would lose changes" has "does not keep every change"
+check "says the rebase would lose changes" has "does not keep a merge commit's own changes"
 check "the store's head is where it was" is "$(store_head "$w")" "$before"
 check "the merge-only note is still in the store" test -f "$w/.mnemonic/notes/merge-only.md"
 check "nothing of the store reached the remote" bash -c "! git --git-dir='$remote' log alpha --format=%s | grep -Fq 'merge side'"

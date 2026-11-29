@@ -28,7 +28,8 @@
 #
 # Prints one line per store and a total, and exits 1 when any store failed (or
 # there were no stores at all). With --dry-run (or MEMORY_PUSH_DRY_RUN=1) it
-# fetches, then reports what it would rebase and push, and changes nothing.
+# fetches (which updates the remote-tracking refs), then reports what it would rebase
+# and push. No branch, file or remote changes.
 #
 # Unattended, Dagu's base config makes git run as wyrd-automation[bot] over
 # HTTPS (GIT_OPERATOR=automation, and the credential helper rewrites the
@@ -155,9 +156,8 @@ dirty_note() {
 # there. Nothing in the store changes unless the whole move can be made. Sets tip
 # to the commit the store now holds, which is the one to push.
 rebase_store() {
-    local old target tree conflicts err base expected actual
-    old=$head_oid
-    target=$(git -C "$store" rev-parse "$upstream") || { fail "cannot read $upstream"; return 1; }
+    local old target tree conflicts err base expected actual rollback
+    old=$head_oid target=$upstream_oid
     if [ "$ahead" -eq 0 ]; then
         tip=$target
     else
@@ -185,11 +185,15 @@ rebase_store() {
         tree_store=
         # The rebase must keep every change: a merge commit's own edits, for one, are
         # lost by a rebase. Compare with a three-way merge of the same two commits.
-        base=$(git -C "$store" merge-base "$old" "$target") \
-            && expected=$(git -C "$store" merge-tree --write-tree --merge-base="$base" "$old" "$target" 2>/dev/null | head -n 1) \
-            && actual=$(git -C "$store" rev-parse "$tip^{tree}") \
-            && [ "$expected" = "$actual" ] \
-            || { fail "the rebase does not keep every change, as with a merge commit; store unchanged"; return 1; }
+        # Only where a merge commit is replayed: a linear replay keeps every change, and
+        # the endpoint merge would reject one that skipped a commit already upstream.
+        if [ -n "$(git -C "$store" rev-list --merges --max-count=1 "$target..$old")" ]; then
+            base=$(git -C "$store" merge-base "$old" "$target") \
+                && expected=$(git -C "$store" merge-tree --write-tree --merge-base="$base" "$old" "$target" 2>/dev/null | head -n 1) \
+                && actual=$(git -C "$store" rev-parse "$tip^{tree}") \
+                && [ "$expected" = "$actual" ] \
+                || { fail "the rebase does not keep a merge commit's own changes; store unchanged"; return 1; }
+        fi
     fi
     # The work tree first. A two-way merge keeps staged and unstaged files, and
     # refuses, changing nothing, when one collides with an incoming change.
@@ -203,17 +207,20 @@ rebase_store() {
     # which reads as deleting what was just fetched.
     if ! err=$(git -C "$store" update-ref -m "memory-push: rebase onto $upstream" \
         "refs/heads/$branch" "$tip" "$old" 2>&1); then
-        if [ "$(git -C "$store" rev-parse "refs/heads/$branch" 2>/dev/null)" = "$old" ]; then
-            git -C "$store" read-tree -m -u "$tip" "$old" >/dev/null 2>&1
+        if [ "$(git -C "$store" rev-parse "refs/heads/$branch" 2>/dev/null)" != "$old" ]; then
+            fail "$branch got a commit during the rebase and was left as it is; nothing was pushed. Incoming files may show as staged until the next run replays that commit"
+        elif rollback=$(git -C "$store" read-tree -m -u "$tip" "$old" 2>&1); then
+            fail "$branch could not be updated, and the work tree was put back: $(first_line "$err")"
+        else
+            fail "$branch could not be updated and the work tree could not be put back ($(first_line "$rollback")); incoming files show as staged until the next run settles them: $(first_line "$err")"
         fi
-        fail "$branch changed during the rebase; not touching it: $(first_line "$err")"
         return 1
     fi
 }
 
 process_store() {
     store=$1 branch= result= detail= dirty= remote= merge= upstream= tip=
-    local err counts behind ahead pushed_note= rebased_note= top common head_oid
+    local err counts behind ahead pushed_note= rebased_note= top common head_oid upstream_oid
 
     if [ ! -d "$store" ]; then skip "worktree folder is missing"; return; fi
     # The folder must be a work tree of its own, not a folder inside another repository
@@ -253,10 +260,14 @@ process_store() {
         fail "fetch from $remote failed: $(first_line "$net_out")"
         return
     fi
-    counts=$(git -C "$store" rev-list --left-right --count "HEAD...$upstream") \
+    # Object ids, read once: a commit made in the store from here on changes neither
+    # the comparison nor what is moved or pushed, and the branch update below
+    # refuses if the branch is no longer at head_oid
+    head_oid=$(git -C "$store" rev-parse "refs/heads/$branch") || { fail "cannot read $branch"; return; }
+    upstream_oid=$(git -C "$store" rev-parse "$upstream") || { fail "cannot read $upstream"; return; }
+    counts=$(git -C "$store" rev-list --left-right --count "$head_oid...$upstream_oid") \
         || { fail "cannot compare with $upstream"; return; }
     read -r ahead behind <<<"$counts"
-    head_oid=$(git -C "$store" rev-parse HEAD) || { fail "cannot read HEAD"; return; }
     tip=$head_oid
 
     if [ "$behind" -gt 0 ]; then
