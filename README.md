@@ -36,6 +36,38 @@ dagu enqueue --config /etc/dagu/config.yml /workflows/main/sub-dags/workspace-up
 Test: `tests/workspace-update/preconditions.sh` dry-runs the DAGs and checks
 which refs run the step.
 
+## Checkout updates
+
+`sub-dags/workspace-update-checkouts.yml` fast-forwards the workspace's own Git
+checkouts when the branch they track is pushed, so an agent working in one sees
+merged changes without pulling first. `/workflows/main` and `/workflows/local`
+(the workspace's `workspace/<name>` branch) are always included;
+`/workflows/local/checkouts.yml` adds more by path or glob, such as
+`/workspace/*/*/main`. Each checkout's repository and branch are read from the
+checkout itself, so the registry cannot disagree with Git.
+
+`bin/workspace-checkouts` does the work:
+
+- `route` fast-forwards each checkout whose `origin` repository and tracked
+  branch match the push's `REPO` and `REF`. A checkout that is on another
+  branch is not matched. One with uncommitted changes, or that has diverged, is
+  left alone and reported, and the run fails after trying the others.
+- `trowel` writes `/etc/trowel/conf.d/50-workspace-checkouts.yml`: one subject,
+  `github.<owner>.<repo>.push.none`, per repository a checkout tracks, so a
+  push to an unregistered repository starts no run. It validates the whole
+  Trowel configuration first and keeps the live snippet if that fails.
+
+Each run does both, so a change to the registry takes effect at the next push to
+a registered repository. To apply one at once, or to set up a new workspace,
+enqueue the DAG with no params:
+
+```sh
+dagu enqueue --config /etc/dagu/config.yml /workflows/main/sub-dags/workspace-update-checkouts.yml
+```
+
+Test: `tests/workspace-update-checkouts/route.sh` runs `workspace-checkouts`
+against local bare repositories, and the DAG with the script stubbed.
+
 ## Fork sync
 
 A workspace may run on forks of the workspace repositories (`upstream_org` set
