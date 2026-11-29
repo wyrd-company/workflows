@@ -59,7 +59,9 @@ checkouts:
   - $tmp/p/*/main
   - $tmp/p/tools/main
   - $tmp/missing/*
+  - $tmp/p/tools/main/sub
 EOF
+mkdir -p "$tmp/p/tools/main/sub"
 mkdir -p "$tmp/stubs" "$tmp/trowel/conf.d"
 printf '#!/bin/sh\nexit 0\n' >"$tmp/stubs/trowel"
 chmod +x "$tmp/stubs/trowel"
@@ -74,14 +76,15 @@ export WORKSPACE_CHECKOUTS_WORKSPACE=test
 # --- list
 list="$("$bin" list 2>"$tmp/list.err")"
 expected="$(printf '%s\n' \
-    "$tmp/w/main	acme/workflows	refs/heads/main" \
-    "$tmp/w/local	acme/workflows	refs/heads/workspace/a" \
-    "$tmp/p/dirty/main	acme/tools	refs/heads/main" \
-    "$tmp/p/other/main	acme/other	refs/heads/main" \
-    "$tmp/p/tools/main	acme/tools	refs/heads/main")"
+    "$tmp/w/main	acme/workflows	refs/heads/main	origin" \
+    "$tmp/w/local	acme/workflows	refs/heads/workspace/a	origin" \
+    "$tmp/p/dirty/main	acme/tools	refs/heads/main	origin" \
+    "$tmp/p/other/main	acme/other	refs/heads/main	origin" \
+    "$tmp/p/tools/main	acme/tools	refs/heads/main	origin")"
 check "list: built-ins, then globs, each checkout once" [ "$list" = "$expected" ]
 check "list: ignores a detached head" grep -q "detached/main is on a detached head" "$tmp/list.err"
 check "list: ignores a folder that is not a checkout" grep -q "plain/main is not a Git checkout" "$tmp/list.err"
+check "list: a folder inside a checkout does not select the checkout" grep -q "tools/main/sub is inside the checkout" "$tmp/list.err"
 
 # --- route
 route() { REPO="$1" REF="$2" SHA="${3:-}" "$bin" route >"$tmp/route.out" 2>"$tmp/route.err"; }
@@ -108,10 +111,17 @@ echo change >"$tmp/p/dirty/main/tracked"
 g -C "$tmp/p/dirty/main" add tracked
 dirty_before="$(head_of "$tmp/p/dirty/main")"
 if route acme/tools refs/heads/main; then fail "route: exits 1 for a dirty checkout"; else pass "route: exits 1 for a dirty checkout"; fi
-check "route: reports the dirty checkout" grep -q "dirty/main has uncommitted changes" "$tmp/route.err"
+check "route: reports the dirty checkout" grep -q "dirty/main has uncommitted" "$tmp/route.err"
 check "route: leaves the dirty checkout where it was" [ "$(head_of "$tmp/p/dirty/main")" = "$dirty_before" ]
 check "route: still fast-forwards the clean checkout" [ "$(head_of "$tmp/p/tools/main")" = "$(tip_of acme/tools main)" ]
 g -C "$tmp/p/dirty/main" reset -q --hard
+
+advance acme/tools main
+echo draft >"$tmp/p/dirty/main/draft.txt"
+dirty_before="$(head_of "$tmp/p/dirty/main")"
+if route acme/tools refs/heads/main; then fail "route: exits 1 for an untracked file"; else pass "route: exits 1 for an untracked file"; fi
+check "route: leaves the checkout with an untracked file where it was" [ "$(head_of "$tmp/p/dirty/main")" = "$dirty_before" ]
+rm "$tmp/p/dirty/main/draft.txt"
 
 advance acme/other main
 g -C "$tmp/p/other/main" commit -q --allow-empty -m "local work"
@@ -123,6 +133,38 @@ check "route: keeps the local commit" [ "$(head_of "$tmp/p/other/main")" = "$loc
 check "route: a deleted branch pulls nothing" route acme/tools refs/heads/main 0000000000000000000000000000000000000000
 check "route: says the branch was deleted" grep -q "push deleted" "$tmp/route.out"
 
+
+# --- checkouts registered on their own: each case gets a registry of one
+alone() { WORKSPACE_CHECKOUTS_BUILTIN="" WORKSPACE_CHECKOUTS="$tmp/alone.yml" "$@"; }
+register() { printf 'checkouts:\n' >"$tmp/alone.yml"; for p in "$@"; do printf '  - "%s"\n' "$p" >>"$tmp/alone.yml"; done; }
+
+# An ignored file that the incoming commits start to track must not be overwritten
+origin acme/ign
+echo ignored.txt >"$tmp/seed/acme/ign/.gitignore"
+g -C "$tmp/seed/acme/ign" add .gitignore
+g -C "$tmp/seed/acme/ign" commit -q -m ignore
+g -C "$tmp/seed/acme/ign" push -q origin HEAD:main
+clone acme/ign "$tmp/q/ign" main
+echo local >"$tmp/q/ign/ignored.txt"
+echo remote >"$tmp/seed/acme/ign/ignored.txt"
+g -C "$tmp/seed/acme/ign" add -f ignored.txt
+g -C "$tmp/seed/acme/ign" commit -q -m "track ignored.txt"
+g -C "$tmp/seed/acme/ign" push -q origin HEAD:main
+ign_before="$(head_of "$tmp/q/ign")"
+register "$tmp/q/ign"
+if alone route acme/ign refs/heads/main; then fail "route: exits 1 rather than overwrite an ignored file"; else pass "route: exits 1 rather than overwrite an ignored file"; fi
+check "route: leaves HEAD when the update would overwrite an ignored file" [ "$(head_of "$tmp/q/ign")" = "$ign_before" ]
+check "route: keeps the ignored file's contents" [ "$(cat "$tmp/q/ign/ignored.txt")" = local ]
+
+# A registered path with a space in it
+origin acme/spaced
+clone acme/spaced "$tmp/sp ace/main" main
+register "$tmp/sp ace/*"
+check "list: a path with a space is registered" grep -Fq "$tmp/sp ace/main	acme/spaced" <<<"$(alone "$bin" list 2>/dev/null)"
+advance acme/spaced main
+check "route: fast-forwards a path with a space" alone route acme/spaced refs/heads/main
+check "route: the spaced checkout is at the tip" [ "$(head_of "$tmp/sp ace/main")" = "$(tip_of acme/spaced main)" ]
+
 # --- trowel
 check "trowel: writes the snippet" quiet "$bin" trowel
 snippet="$tmp/trowel/conf.d/50-workspace-checkouts.yml"
@@ -130,7 +172,7 @@ check "trowel: one subject per repository" [ "$(grep -c 'subject: github\.' "$sn
 for r in acme.workflows acme.tools acme.other; do
     check "trowel: subscribes to $r pushes" grep -q "subject: github.$r.push.none" "$snippet"
 done
-check "trowel: names relays by workspace" grep -q "name: test-checkouts-acme-workflows" "$snippet"
+check "trowel: names relays by workspace and repository" grep -Eq "name: test-checkouts-acme-workflows-[0-9a-f]{8}$" "$snippet"
 check "trowel: the snippet is YAML with three subjects" quiet yq -e '.subjects | length == 3' "$snippet"
 check "trowel: enqueues workspace-update-checkouts" grep -q "sub-dags/workspace-update-checkouts.yml" "$snippet"
 printf '#!/bin/sh\necho "bad config" >&2\nexit 1\n' >"$tmp/stubs/trowel"
@@ -141,6 +183,33 @@ check "trowel: keeps the live snippet when the result does not validate" [ "$(ca
 printf '#!/bin/sh\nexit 0\n' >"$tmp/stubs/trowel"
 WORKSPACE_CHECKOUTS_BUILTIN="" WORKSPACE_CHECKOUTS="$tmp/none.yml" "$bin" trowel >/dev/null
 check "trowel: removes the snippet when nothing is registered" [ ! -e "$snippet" ]
+
+# A registry that cannot be read keeps the live snippet and fails
+echo "checkouts: [$tmp/w/main]" >"$tmp/checkouts.yml"
+check "trowel: writes the snippet again" quiet "$bin" trowel
+before="$(cat "$snippet")"
+echo "checkouts: [" >"$tmp/checkouts.yml"
+if "$bin" trowel >/dev/null 2>&1; then fail "trowel: exits 1 for a malformed registry"; else pass "trowel: exits 1 for a malformed registry"; fi
+check "trowel: keeps the live snippet for a malformed registry" [ "$(cat "$snippet")" = "$before" ]
+if "$bin" list >/dev/null 2>&1; then fail "list: exits 1 for a malformed registry"; else pass "list: exits 1 for a malformed registry"; fi
+if route acme/workflows refs/heads/main; then fail "route: exits 1 for a malformed registry"; else pass "route: exits 1 for a malformed registry"; fi
+
+# Repositories whose names read the same once made safe still get distinct relays
+origin acme/foo-bar
+origin acme/foo_bar
+clone acme/foo-bar "$tmp/r/dash" main
+clone acme/foo_bar "$tmp/r/underscore" main
+register "$tmp/r/dash" "$tmp/r/underscore"
+names="$(alone "$bin" trowel --dry-run 2>/dev/null | yq -r '.subjects[].name')"
+check "trowel: two relays for foo-bar and foo_bar" [ "$(sort -u <<<"$names" | grep -c .)" = 2 ]
+
+# A repository with a dot in its name cannot have a subject: fail, but write the rest
+origin acme/tool.js
+clone acme/tool.js "$tmp/r/dotted" main
+register "$tmp/r/dotted" "$tmp/r/dash"
+if alone "$bin" trowel >/dev/null 2>"$tmp/trowel.err"; then fail "trowel: exits 1 for a repository with a dot"; else pass "trowel: exits 1 for a repository with a dot"; fi
+check "trowel: says which repository has no subject" grep -q "acme/tool.js has a dot" "$tmp/trowel.err"
+check "trowel: still subscribes to the other repository" grep -q "subject: github.acme.foo-bar.push.none" "$snippet"
 
 # --- the DAG, run for real with workspace-checkouts stubbed to record its calls
 home="$tmp/dagu"
@@ -172,7 +241,7 @@ dag "trowel" Succeeded
 touch "$tmp/route-fails"
 dag "route trowel" Failed REPO=acme/tools REF=refs/heads/main
 
-if [ "$failures" -ne 0 ] || [ "$checks" -lt 30 ]; then
+if [ "$failures" -ne 0 ] || [ "$checks" -lt 50 ]; then
     echo "FAILED: $failures of $checks checks" >&2
     exit 1
 fi

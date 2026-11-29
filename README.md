@@ -48,14 +48,20 @@ checkout itself, so the registry cannot disagree with Git.
 
 `bin/workspace-checkouts` does the work:
 
-- `route` fast-forwards each checkout whose `origin` repository and tracked
-  branch match the push's `REPO` and `REF`. A checkout that is on another
-  branch is not matched. One with uncommitted changes, or that has diverged, is
-  left alone and reported, and the run fails after trying the others.
+- `route` fast-forwards each checkout whose tracked repository and branch
+  match the push's `REPO` and `REF`. A checkout that is on another branch is
+  not matched. A registered folder must be a checkout's root. A checkout is
+  left alone and reported, and the run fails after trying the others, when it
+  has uncommitted or untracked changes, has diverged, or would have an ignored
+  file overwritten by the update. It fetches and runs
+  `git merge --ff-only --no-overwrite-ignore`, not `git pull`, because a plain
+  merge overwrites ignored files even on a fast-forward.
 - `trowel` writes `/etc/trowel/conf.d/50-workspace-checkouts.yml`: one subject,
   `github.<owner>.<repo>.push.none`, per repository a checkout tracks, so a
   push to an unregistered repository starts no run. It validates the whole
-  Trowel configuration first and keeps the live snippet if that fails.
+  Trowel configuration first and keeps the live snippet if that fails, or if
+  the registry cannot be read. A repository with a dot in its name cannot be
+  matched by a NATS subject, so it gets none and the run fails, naming it.
 
 Each run does both, so a change to the registry takes effect at the next push to
 a registered repository. To apply one at once, or to set up a new workspace,
