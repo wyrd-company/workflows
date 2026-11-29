@@ -54,7 +54,7 @@ decision-outcome:
     folder names match, `standard/` and `dags/_standard/`.
 expected-outcomes:
   positive:
-    - A merged change reaches every workspace within seconds of the push, or within 5 minutes without it.
+    - A merged change reaches every workspace within seconds of the push, or within about 7 minutes without it: up to 5 for the next tick and up to 2 for the run.
     - A new workspace runs every standard workflow from setup, with no template answers.
     - A workspace's version of the standard workflows is the commit in `dags/_standard/.commit`.
   negative:
