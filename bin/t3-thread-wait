@@ -19,36 +19,43 @@ set -euo pipefail
 [ $# -eq 1 ] && [[ "$1" =~ ^[A-Za-z0-9._:%-]+$ ]] || { echo "usage: t3-thread-wait THREAD_ID" >&2; exit 2; }
 id=$1
 timeout=${T3_THREAD_WAIT_TIMEOUT:-3600} interval=${T3_THREAD_WAIT_INTERVAL:-30}
-deadline=$((SECONDS + timeout)) misses=0 status=unknown
+# Times in microseconds, so a sub-second timeout or interval is kept to
+now() { local t=${EPOCHREALTIME/[.,]/}; echo "$((10#$t))"; }
+usec() { awk -v s="$1" 'BEGIN { printf "%d", s * 1000000 }'; }
+sec() { awk -v u="$1" 'BEGIN { printf "%.6f", u / 1000000 }'; }
+deadline=$(( $(now) + $(usec "$timeout") )) step=$(usec "$interval") misses=0 status=unknown
+late() { echo "thread $id still $status after ${timeout}s" >&2; exit 1; }  # the last status seen
 
 while :; do
-    left=$((deadline - SECONDS))
-    [ "$left" -gt 0 ] || { echo "thread $id still $status after ${timeout}s" >&2; exit 1; }
+    left=$((deadline - $(now)))
+    [ "$left" -gt 0 ] || late
     # A show that outlasts the deadline counts as a failed one
-    if shown=$(timeout "$left" t3 thread show "$id" --messages 1 --json) \
-        && status=$(jq -er '.thread.status' <<<"$shown"); then
-        misses=0
+    if shown=$(timeout "$(sec "$left")" t3 thread show "$id" --messages 1 --json) \
+        && seen=$(jq -er '.thread.status' <<<"$shown"); then
+        misses=0 status=$seen
         case $status in
-            completed) [ "$SECONDS" -lt "$deadline" ] && break ;;
+            completed) [ "$(now)" -lt "$deadline" ] && break ;;
             failed|interrupted|cancelled|rolled_back)
                 echo "thread $id ended $status: $(jq -r '.error // ""' <<<"$shown")" >&2; exit 1 ;;
         esac
     else
         misses=$((misses + 1))
         [ "$misses" -lt 3 ] || { echo "thread $id: t3 thread show failed $misses times in a row" >&2; exit 1; }
-        status=unknown
     fi
     # idle, pending, running or waiting: give it until the deadline
-    left=$((deadline - SECONDS))
-    [ "$left" -gt 0 ] || { echo "thread $id still $status after ${timeout}s" >&2; exit 1; }
-    sleep "$(awk -v i="$interval" -v l="$left" 'BEGIN { print (i < l ? i : l) }')"
+    left=$((deadline - $(now)))
+    [ "$left" -gt 0 ] || late
+    sleep "$(sec $((step < left ? step : left)))"
 done
 
 dir="${XDG_STATE_HOME:-$HOME/.local/state}/t3-thread-wait"
 mkdir -p "$dir"
 reply="$dir/$id.md"
-jq -r '.messages[-1].text // ""' <<<"$shown" >"$reply.new"
-mv "$reply.new" "$reply"
+# The message exactly, with no newline added; a temp file of its own, so overlapping
+# waits for one thread each publish a whole copy
+tmp=$(mktemp "$reply.XXXXXX")
+jq -j '.messages[-1].text // ""' <<<"$shown" >"$tmp"
+mv "$tmp" "$reply"
 echo "STATUS=$status"
 echo "CREATED_AT=$(jq -r '.thread.createdAt // ""' <<<"$shown")"
 echo "REPLY_FILE=$reply"

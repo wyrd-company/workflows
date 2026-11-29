@@ -97,14 +97,15 @@ started() { id=$(printf 'Go.\n' | XDG_STATE_HOME="$STUB_STATE/xdg" t3-thread-sta
 
 new_case t3-wait-completed
 started
-XDG_STATE_HOME="$STUB_STATE/xdg" STUB_T3_RUNNING_SHOWS=2 STUB_T3_REPLY=$'Assessed.\n   Example: ${TIMEOUT_SEC} $(id)\n' \
+XDG_STATE_HOME="$STUB_STATE/xdg" STUB_T3_RUNNING_SHOWS=2 STUB_T3_REPLY=$'Assessed.\n   Example: ${TIMEOUT_SEC} $(id)\n\n' \
     run t3-thread-wait "$id"
 check "a completed thread passes" is "$rc" 0
 check "after waiting while it ran" is "$(cat "$STUB_STATE/shows.$id")" 3
 check "reports the status" has "$out" "STATUS=completed"
 check "when the thread was created" has "$out" "CREATED_AT=2026-11-29T01:00:00.000Z"
 check "and saves the reply to a file" has "$out" "REPLY_FILE=$STUB_STATE/xdg/t3-thread-wait/$id.md"
-check "verbatim" is "$(cat "$STUB_STATE/xdg/t3-thread-wait/$id.md")" $'Assessed.\n   Example: ${TIMEOUT_SEC} $(id)'
+check "byte for byte, trailing newlines included" \
+    cmp "$STUB_STATE/xdg/t3-thread-wait/$id.md" <(printf '%s' $'Assessed.\n   Example: ${TIMEOUT_SEC} $(id)\n\n')
 
 new_case t3-wait-dagu
 # A parent DAG reads the reply through REPLY_FILE, as callers are told to
@@ -138,7 +139,7 @@ printf 'skip_examples: true\npaths:\n  base_config: %s\n  dags_dir: %s\n  alt_da
     "$STUB_STATE/base.yml" "$STUB_STATE/dags" "$root/sub-dags" "$STUB_STATE/data" "$STUB_STATE/logs" >"$STUB_STATE/config.yml"
 (cd "$STUB_STATE" && dagu start --config "$STUB_STATE/config.yml" "$STUB_STATE/dags/parent.yml" >/dev/null 2>&1) || true
 check "a parent DAG gets the reply verbatim, indented and unexpanded" \
-    is "$(cat "$STUB_STATE/received" 2>/dev/null)" '   Example: ${TIMEOUT_SEC}'
+    cmp "$STUB_STATE/received" "$STUB_STATE/reply"
 
 new_case t3-wait-late
 started
@@ -146,6 +147,25 @@ started
 T3_THREAD_WAIT_TIMEOUT=2 T3_THREAD_WAIT_INTERVAL=5 STUB_T3_RUNNING_SHOWS=1 run t3-thread-wait "$id"
 check "a thread that completes after the deadline fails" is "$rc" 1
 check "without sleeping past the deadline" is "$(cat "$STUB_STATE/shows.$id")" 1
+
+new_case t3-wait-subsecond
+started
+T3_THREAD_WAIT_TIMEOUT=1 STUB_T3_SHOW_DELAY=0.6 run t3-thread-wait "$id"
+check "a completion seen 0.6 s into a 1 s timeout passes" is "$rc" 0
+start=$EPOCHREALTIME
+T3_THREAD_WAIT_TIMEOUT=1 T3_THREAD_WAIT_INTERVAL=5 STUB_T3_STATUS=running run t3-thread-wait "$id"
+check "and a wait ends at a 1 s timeout, not the next whole second" awk -v a="$start" -v b="$EPOCHREALTIME" 'BEGIN { exit !(b - a < 1.3) }'
+
+new_case t3-wait-overlap
+started
+for i in $(seq 16); do
+    (XDG_STATE_HOME="$STUB_STATE/xdg" STUB_T3_REPLY="$(printf 'line %s\n' $(seq 2000))" \
+        t3-thread-wait "$id" >/dev/null 2>&1 || echo "$i" >>"$STUB_STATE/failed") &
+done
+wait
+check "overlapping waits for one thread all pass" test ! -e "$STUB_STATE/failed"
+check "and leave one whole reply" is "$(wc -l <"$STUB_STATE/xdg/t3-thread-wait/$id.md")" 1999
+check "and no temp files" is "$(ls "$STUB_STATE/xdg/t3-thread-wait" | wc -l)" 1
 
 new_case t3-wait-slow-show
 started

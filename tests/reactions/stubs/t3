@@ -34,7 +34,10 @@ case "$1 $2" in
         echo "$n" >"$STUB_STATE/shows.$id"
         status=${STUB_T3_STATUS:-completed}
         [ "$n" -gt "${STUB_T3_RUNNING_SHOWS:-0}" ] || status=running
-        jq --arg id "$id" --arg s "$status" --arg reply "$(if [ -n "${STUB_T3_REPLY_FILE:-}" ]; then cat "$STUB_T3_REPLY_FILE"; else printf %s "${STUB_T3_REPLY:-Done.}"; fi)" \
+        # Exactly, trailing newlines included: --rawfile, not a command substitution
+        if [ -n "${STUB_T3_REPLY_FILE:-}" ]; then reply=$STUB_T3_REPLY_FILE; else
+            reply="$STUB_STATE/reply.$id.$$"; printf %s "${STUB_T3_REPLY:-Done.}" >"$reply"; fi
+        jq --arg id "$id" --arg s "$status" --rawfile reply "$reply" \
             '{thread: ((.[] | select(.threadId == $id)) + {status: $s, createdAt: "2026-11-29T01:00:00.000Z"}),
               error: null, messages: [{role: "assistant", text: $reply}]}' "$threads"
         ;;
