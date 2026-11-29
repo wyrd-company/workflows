@@ -22,17 +22,18 @@ Stores are found on every run, never listed: the vault clone (`$VAULT_PATH`, els
 | The store has | memory-push |
 | --- | --- |
 | A detached HEAD, or a branch with no upstream | Skips it and says why. It is not a failure |
-| A worktree folder that is missing | Skips it |
+| A worktree folder that is missing, or that no longer holds its own checkout (an empty folder inside another repository, or a checkout of another repository) | Skips it. Nothing is read from or pushed to the repository around it |
 | Commits behind its upstream | Rebases its own commits onto the fetched upstream and moves the branch there |
 | Commits ahead of its upstream | Pushes them to the upstream branch. Never forced |
 | A rebase conflict | Aborts and leaves the store exactly as it was. The line is `FAILED` and names the files |
+| A rebase that would lose a change (a merge commit's own edits are the known case) | `FAILED`, store unchanged. The result is compared with a three-way merge of the same commits before the branch moves. Rebase or merge it by hand |
 | A push the remote refuses, a fetch that fails or hangs | `FAILED` with git's reason. Each network call is bounded (`MEMORY_PUSH_GIT_TIMEOUT`, 120 seconds) |
 | Staged, modified or untracked files | Leaves them alone and counts them in the store's line |
 
 Why it is built this way:
 
 - **It never commits or stashes.** Other threads stage a note mid-write. A commit would publish half a note, and a stash would take it from under the thread.
-- **The rebase runs in a throwaway worktree.** A conflict never reaches the store. When it succeeds, the branch moves with `git update-ref`, which refuses if the branch moved meanwhile, and the work tree follows with `git read-tree -m -u`. That keeps staged and modified files, and refuses, putting the branch back, when one of them collides with a file the upstream changed. Neither `git rebase --autostash` nor `git reset --keep` does this: autostash writes conflict markers into a thread's files, and `--keep` unstages new files.
+- **The rebase runs in a throwaway worktree.** A conflict never reaches the store. When it succeeds, the work tree moves first with `git read-tree -m -u`, which keeps staged and modified files and refuses, changing nothing, when one of them collides with a file the upstream changed. Then the branch moves with `git update-ref`, which refuses if the branch moved meanwhile. In that order a commit another thread makes in between has the old branch as its parent and the new files, which the next run replays harmlessly; the other order would commit the new branch with the old files, which reads as deleting what was just fetched. The push names the commit it verified, never `HEAD`. Neither `git rebase --autostash` nor `git reset --keep` does this: autostash writes conflict markers into a thread's files, and `--keep` unstages new files.
 - **It tries every store.** One failure does not stop the rest, and the run fails at the end. A run that finds no stores at all fails as well.
 - **It pushes only the branch's own upstream.** Branches without a worktree here are not this workspace's stores.
 
@@ -49,8 +50,9 @@ memory-push: 3 store(s): 1 ok, 1 skipped, 1 failed
 
 | To | Do |
 | --- | --- |
-| See what a run would do, changing nothing | `dagu start memory-push -- DRY_RUN=1` or `memory-push --dry-run` |
+| See what a run would do | `dagu start memory-push -- DRY_RUN=1` or `memory-push --dry-run`. It fetches, so it updates each store's remote-tracking ref (`refs/remotes/origin/...`), but changes no branch, file or remote |
 | Run it now | `dagu start memory-push` |
+| Fix a `FAILED` store | Read its line: the run prints why. Every night retries it, so a store that stays failed (a conflict, a merge commit, a collision, a missing push permission) fails every night until fixed |
 | Fix a conflict | In the store: `git fetch`, `git rebase @{u}`, resolve, `git rebase --continue`. The next run pushes it |
 | Fix `uncommitted files collide` | Commit or move the named file in the store, which the thread that is writing it should do. The next run retries |
 | Publish a store that has no upstream | `git push -u origin <branch>` from the store, as its operator. It is a deliberate step: a branch with no upstream may be a handoff nobody wants published |

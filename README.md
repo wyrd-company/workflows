@@ -210,7 +210,8 @@ each worktree of `/repos/memory.git`, found on every run. A store behind its
 upstream is rebased in a throwaway worktree, so a conflict is aborted with the
 store untouched; a store ahead is pushed, never forced; staged and uncommitted
 files are counted and never committed. A detached HEAD or a branch with no
-upstream is skipped and reported. One line per store, and the run fails when any
+upstream is skipped and reported; a rebase that would lose a change (a merge
+commit's own edits) fails the store instead of moving it. One line per store, and the run fails when any
 store failed.
 
 The workflows template adds `dags/memory-push.yml`, nightly at 00:30 UTC, to new

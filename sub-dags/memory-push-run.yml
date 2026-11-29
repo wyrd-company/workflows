@@ -16,7 +16,8 @@
 description: Push every memory store in the workspace to its upstream on GitHub
 
 params:
-  # "1" fetches and reports what would be rebased and pushed, and changes nothing
+  # "1" fetches (updating remote-tracking refs) and reports what would be rebased and
+  # pushed; no branch, file or remote changes
   - DRY_RUN: ""
 
 # One at a time, also across a manual run and the schedule

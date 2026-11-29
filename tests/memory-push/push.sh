@@ -110,7 +110,7 @@ no_force_logged() {
 nothing_in_progress() { # no rebase underway and no leftover worktree in the store
     [ ! -d "$(git -C "$1" rev-parse --git-path rebase-merge)" ] \
         && [ ! -d "$(git -C "$1" rev-parse --git-path rebase-apply)" ] \
-        && ! git -C "$1" worktree list | grep -q 'memory-push'
+        && ! git -C "$1" worktree list | grep -Eq '/memory-push\.[A-Za-z0-9]{8}/tree'
 }
 
 # --- up to date ---------------------------------------------------------------
@@ -133,6 +133,7 @@ check "the remote has the store's head" is "$(head_of "$remote" alpha)" "$(store
 check "reports two pushed" has "pushed 2 commit(s)"
 check "beta is untouched" is "$(head_of "$remote" beta)" "$(store_head "$dir/beta/memory")"
 check "nothing was forced" no_force_logged
+check "the push names the commit, not HEAD" bash -c "grep -E ' push ' '$scratch/git.log' | grep -Eq ' [0-9a-f]{40}:refs/heads/alpha'"
 check "the guard sees pushes" grep -Eq ' push ' "$scratch/git.log"
 run
 check "a second run has nothing to push" has "up to date"
@@ -276,6 +277,56 @@ check "exit 1" is "$rc" 1
 check "reports the fetch failure" has "fetch from origin failed"
 mv "$remote.gone" "$remote"
 
+# --- uncommitted files in a new directory are counted one by one --------------
+new_case nested-untracked alpha
+w="$dir/alpha/memory"
+mkdir -p "$w/.mnemonic/new-dir"
+echo a >"$w/.mnemonic/new-dir/a.md"
+echo b >"$w/.mnemonic/new-dir/b.md"
+run
+check "counts both files" has "2 uncommitted (0 staged, 0 modified, 2 untracked)"
+
+# --- the remote-tracking ref is gone: the upstream is still the configured one -
+new_case no-tracking-ref alpha
+w="$dir/alpha/memory"
+commit "$w" .mnemonic/notes/one.md one "remember: one"
+git -C "$bare" update-ref -d refs/remotes/origin/alpha
+run
+check "exit 0" is "$rc" 0
+check "the store is not reported as having no upstream" lacks "no upstream"
+check "its commit was pushed" is "$(head_of "$remote" alpha)" "$(store_head "$w")"
+
+# --- a registered worktree folder replaced by an empty one inside another clone
+new_case replaced alpha
+rm -rf "$dir/alpha"
+git clone --quiet "$remote" "$dir/alpha" 2>/dev/null
+mkdir "$dir/alpha/memory"
+commit "$dir/alpha" notes/parent.md parent "remember: parent only"
+run
+check "the folder is skipped" line_has "$dir/alpha/memory" "not a git work tree of its own"
+check "the parent clone's commit was not pushed" bash -c "! git --git-dir='$remote' log main --format=%s | grep -Fq 'parent only'"
+
+# --- a merge commit's own changes are not lost --------------------------------
+new_case merge alpha
+w="$dir/alpha/memory"
+git -C "$w" checkout --quiet -b side
+commit "$w" .mnemonic/notes/side.md side "remember: side"
+git -C "$w" checkout --quiet alpha
+git -C "$w" merge --quiet --no-ff --no-commit side >/dev/null 2>&1
+echo "merge-only" >"$w/.mnemonic/notes/merge-only.md"
+git -C "$w" add .mnemonic/notes/merge-only.md
+git -C "$w" commit --quiet -m "merge side"
+git -C "$w" branch --quiet -D side
+before=$(store_head "$w")
+upstream_commit alpha .mnemonic/notes/remote.md remote "remember: remote"
+run
+check "exit 1" is "$rc" 1
+check "says the rebase would lose changes" has "does not keep every change"
+check "the store's head is where it was" is "$(store_head "$w")" "$before"
+check "the merge-only note is still in the store" test -f "$w/.mnemonic/notes/merge-only.md"
+check "nothing of the store reached the remote" bash -c "! git --git-dir='$remote' log alpha --format=%s | grep -Fq 'merge side'"
+check "the remote keeps the note it had" bash -c "git --git-dir='$remote' ls-tree -r --name-only alpha | grep -Fq remote.md"
+
 # --- dry run ------------------------------------------------------------------
 new_case dry alpha
 w="$dir/alpha/memory"
@@ -314,9 +365,11 @@ case_name=dag
 home="$scratch/dagu-home"
 mkdir -p "$home"
 if command -v dagu >/dev/null 2>&1; then
-    dry="$(dagu dry --dagu-home "$home" "$root/sub-dags/memory-push-run.yml" 2>&1)" || true
-    check "the sub-DAG dry-runs" grep -Fq "memory-push-run" <<<"$dry"
-    check "the sub-DAG has no error" bash -c "! grep -Eqi 'error|invalid' <<<'$dry'"
+    dry_rc=0
+    dry="$(dagu dry --dagu-home "$home" "$root/sub-dags/memory-push-run.yml" 2>&1)" || dry_rc=$?
+    check "the sub-DAG dry-runs successfully" is "$dry_rc" 0
+    check "and names the sub-DAG" grep -Fq "memory-push-run" <<<"$dry"
+    check "and reports no error" no_error_in_dry
 else
     echo "skip $case_name: dagu is not installed"
 fi
