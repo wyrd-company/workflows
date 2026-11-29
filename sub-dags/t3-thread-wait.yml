@@ -1,0 +1,40 @@
+# Waits for a thread from t3-thread-start to finish (bin/t3-thread-wait), so a DAG can
+# fail, and its handler alert, when the thread's work did not complete. Fails when the
+# thread ends failed, interrupted, cancelled or rolled back, or is still going when
+# TIMEOUT_SEC runs out.
+#
+# Exposes STATUS, CREATED_AT and LAST_LINE (the last non-blank line of the thread's
+# latest message) as step outputs, so the caller can check the thread's reply.
+description: Wait for a T3 Code thread to complete and return its last reply line
+
+params:
+  - THREAD_ID: ""
+  - TIMEOUT_SEC: "3600"
+  - INTERVAL_SEC: "30"
+
+overlap_policy: all
+
+shell: bash
+
+steps:
+  - name: wait
+    output: RESULT
+    env:
+      - T3_THREAD_WAIT_TIMEOUT: ${TIMEOUT_SEC}
+      - T3_THREAD_WAIT_INTERVAL: ${INTERVAL_SEC}
+    run: t3-thread-wait "$THREAD_ID"
+  - name: status
+    depends: [wait]
+    output: STATUS
+    run: |
+      printf '%s\n' "${RESULT}" | awk -F= '$1 == "STATUS" { sub(/^[^=]*=/, ""); print; exit }'
+  - name: created_at
+    depends: [wait]
+    output: CREATED_AT
+    run: |
+      printf '%s\n' "${RESULT}" | awk -F= '$1 == "CREATED_AT" { sub(/^[^=]*=/, ""); print; exit }'
+  - name: last_line
+    depends: [wait]
+    output: LAST_LINE
+    run: |
+      printf '%s\n' "${RESULT}" | awk -F= '$1 == "LAST_LINE" { sub(/^[^=]*=/, ""); print; exit }'

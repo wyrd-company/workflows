@@ -89,6 +89,47 @@ run bash -c 'printf "Go.\n" | t3-thread-start --project /p --title "a title"'
 check "a new thread's link comes from thread show" has "$out" "LINK=https://t3/thread-0"
 unset XDG_STATE_HOME
 
+# --- t3-thread-wait ---------------------------------------------------------------
+
+export T3_THREAD_WAIT_INTERVAL=0
+# started: a thread from the t3 stub, its id in $id
+started() { id=$(printf 'Go.\n' | XDG_STATE_HOME="$STUB_STATE/xdg" t3-thread-start --project /p --title "t" --json | jq -r .threadId); }
+
+new_case t3-wait-completed
+started
+STUB_T3_RUNNING_SHOWS=2 STUB_T3_REPLY=$'Assessed.\n\nDIGEST: nothing  \n\n' run t3-thread-wait "$id"
+check "a completed thread passes" is "$rc" 0
+check "after waiting while it ran" is "$(cat "$STUB_STATE/shows.$id")" 3
+check "reports the status" has "$out" "STATUS=completed"
+check "when the thread was created" has "$out" "CREATED_AT=2026-11-29T01:00:00.000Z"
+check "and the reply's last non-blank line" has "$out" "LAST_LINE=DIGEST: nothing"
+
+for s in failed interrupted cancelled rolled_back; do
+    new_case "t3-wait-$s"
+    started
+    STUB_T3_STATUS=$s run t3-thread-wait "$id"
+    check "a thread that ended $s fails" is "$rc" 1
+    check "and says so" logged stderr "ended $s"
+done
+
+new_case t3-wait-waiting
+started
+T3_THREAD_WAIT_TIMEOUT=0 STUB_T3_STATUS=waiting run t3-thread-wait "$id"
+check "a thread still waiting at the deadline fails" is "$rc" 1
+check "and says how it was left" logged stderr "still waiting after 0s"
+
+new_case t3-wait-down
+started
+T3_THREAD_WAIT_TIMEOUT=60 STUB_T3_SHOW_FAIL=1 run t3-thread-wait "$id"
+check "three failed shows in a row fail" is "$rc" 1
+check "and says so" logged stderr "failed 3 times in a row"
+
+new_case t3-wait-unknown
+T3_THREAD_WAIT_TIMEOUT=60 run t3-thread-wait thread-404
+check "a thread T3 does not know fails" is "$rc" 1
+run t3-thread-wait
+check "and no thread is a usage error" is "$rc" 2
+
 # --- artifact-wait ----------------------------------------------------------------
 
 export ARTIFACT_WAIT_INTERVAL=0
@@ -119,7 +160,7 @@ check "an unknown kind is refused" is "$rc" 2
 # --- the sub-DAGs parse -----------------------------------------------------------
 
 case_name=sub-dags
-for dag in gh-workflow-run artifact-wait release-watch-poll release-watch-route; do
+for dag in gh-workflow-run artifact-wait t3-thread-wait release-watch-poll release-watch-route; do
     check "$dag.yml loads" dagu dry --config /dev/null "$root/sub-dags/$dag.yml"
 done
 

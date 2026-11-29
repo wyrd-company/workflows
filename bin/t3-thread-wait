@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Waits for a T3 Code thread's run to end: t3-thread-start returns once T3 accepts the
+# thread, not when its work is done.
+#
+# Usage: t3-thread-wait THREAD_ID
+#
+# Environment: T3_THREAD_WAIT_TIMEOUT seconds [3600], T3_THREAD_WAIT_INTERVAL seconds [30]
+#
+# Prints STATUS, CREATED_AT (the thread's creation time, ISO 8601) and LAST_LINE (the
+# last non-blank line of the thread's latest message), one KEY=value per line, once the
+# thread is completed. Exits 1 when it ended failed, interrupted, cancelled or rolled
+# back, when the timeout runs out (it is still running, or waiting on someone), or when
+# `t3 thread show` fails three times in a row.
+set -euo pipefail
+
+[ $# -eq 1 ] && [ -n "$1" ] || { echo "usage: t3-thread-wait THREAD_ID" >&2; exit 2; }
+id=$1
+timeout=${T3_THREAD_WAIT_TIMEOUT:-3600} interval=${T3_THREAD_WAIT_INTERVAL:-30}
+deadline=$((SECONDS + timeout)) misses=0
+
+while :; do
+    if shown=$(t3 thread show "$id" --messages 1 --json) && status=$(jq -er '.thread.status' <<<"$shown"); then
+        misses=0
+        case $status in
+            completed) break ;;
+            failed|interrupted|cancelled|rolled_back)
+                echo "thread $id ended $status: $(jq -r '.error // ""' <<<"$shown")" >&2; exit 1 ;;
+        esac
+    else
+        misses=$((misses + 1))
+        [ "$misses" -lt 3 ] || { echo "thread $id: t3 thread show failed $misses times in a row" >&2; exit 1; }
+        status=unknown
+    fi
+    # idle, pending, running or waiting: give it until the deadline
+    [ "$SECONDS" -lt "$deadline" ] || { echo "thread $id still $status after ${timeout}s" >&2; exit 1; }
+    sleep "$interval"
+done
+
+echo "STATUS=$status"
+echo "CREATED_AT=$(jq -r '.thread.createdAt // ""' <<<"$shown")"
+echo "LAST_LINE=$(jq -r '.messages[-1].text // ""' <<<"$shown" | sed -e 's/[[:space:]]*$//' -e '/^$/d' | tail -n 1)"
