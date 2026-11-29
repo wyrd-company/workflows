@@ -58,6 +58,12 @@ paths() {
     local patterns=() p entries match
     read -r -a patterns <<<"$BUILTIN"
     if [ -f "$REGISTRY" ]; then
+        # A list of strings, or nothing: any other shape is an error, not an empty registry
+        if [ "$(yq '.checkouts // [] | type' "$REGISTRY" 2>/dev/null)" != '!!seq' ] ||
+            [ "$(yq '[(.checkouts // [])[] | select(type != "!!str")] | length' "$REGISTRY" 2>/dev/null)" != 0 ]; then
+            log "the registry $REGISTRY is not valid: it needs 'checkouts:' as a list of paths or globs"
+            return 1
+        fi
         if ! entries=$(yq -r '.checkouts // [] | .[]' "$REGISTRY"); then
             log "cannot read the registry $REGISTRY"
             return 1
@@ -106,7 +112,7 @@ cmd_list() {
 }
 
 cmd_route() {
-    local repo ref sha failed=0 matched=0 all path r rf remote before
+    local repo ref sha failed=0 matched=0 all path r rf remote before head tracking
     repo=$(echo "${REPO:?REPO is required}" | tr '[:upper:]' '[:lower:]')
     ref="${REF:?REF is required}"
     sha="${SHA:-}"
@@ -118,17 +124,33 @@ cmd_route() {
     while IFS=$'\t' read -r path r rf remote; do
         [ -n "$path" ] && [ "$r" = "$repo" ] && [ "$rf" = "$ref" ] || continue
         matched=$((matched + 1))
-        # Untracked files count too: they may be someone's work in progress
-        if [ -n "$(git -C "$path" status --porcelain)" ]; then
+        # Untracked files count too: they may be someone's work in progress. Explicit,
+        # so a checkout's status.showUntrackedFiles=no cannot hide them
+        if [ -n "$(git -C "$path" status --porcelain --untracked-files=normal)" ]; then
             log "$path has uncommitted or untracked changes; not updating"
             failed=1
             continue
         fi
         before=$(git -C "$path" rev-parse --short HEAD)
+        head=$(git -C "$path" symbolic-ref --quiet HEAD || true)
+        tracking=$(git -C "$path" rev-parse --symbolic-full-name '@{upstream}' 2>/dev/null || true)
+        if ! git -C "$path" fetch --quiet "$remote"; then
+            log "$path cannot fetch $remote; not updating"
+            failed=1
+            continue
+        fi
+        # The checkout may have changed while fetching: update only the branch matched
+        # above, still tracking the same remote branch
+        if [ "$(git -C "$path" symbolic-ref --quiet HEAD || true)" != "$head" ] ||
+            [ "$(git -C "$path" rev-parse --symbolic-full-name '@{upstream}' 2>/dev/null || true)" != "$tracking" ] ||
+            [ -z "$tracking" ]; then
+            log "$path changed branch while fetching; not updating"
+            failed=1
+            continue
+        fi
         # Not git pull: a merge overwrites ignored files that the incoming commits
         # start to track, even on a fast-forward, unless told not to
-        if ! git -C "$path" fetch --quiet "$remote" ||
-            ! git -C "$path" merge --ff-only --no-overwrite-ignore --quiet '@{upstream}'; then
+        if ! git -C "$path" merge --ff-only --no-overwrite-ignore --quiet "$tracking"; then
             log "$path cannot fast-forward to $repo ${ref#refs/heads/}; not updating"
             failed=1
             continue

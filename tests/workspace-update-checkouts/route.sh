@@ -121,6 +121,10 @@ echo draft >"$tmp/p/dirty/main/draft.txt"
 dirty_before="$(head_of "$tmp/p/dirty/main")"
 if route acme/tools refs/heads/main; then fail "route: exits 1 for an untracked file"; else pass "route: exits 1 for an untracked file"; fi
 check "route: leaves the checkout with an untracked file where it was" [ "$(head_of "$tmp/p/dirty/main")" = "$dirty_before" ]
+g -C "$tmp/p/dirty/main" config status.showUntrackedFiles no
+if route acme/tools refs/heads/main; then fail "route: exits 1 for an untracked file that status.showUntrackedFiles hides"; else pass "route: exits 1 for an untracked file that status.showUntrackedFiles hides"; fi
+check "route: leaves that checkout where it was" [ "$(head_of "$tmp/p/dirty/main")" = "$dirty_before" ]
+g -C "$tmp/p/dirty/main" config --unset status.showUntrackedFiles
 rm "$tmp/p/dirty/main/draft.txt"
 
 advance acme/other main
@@ -155,6 +159,41 @@ register "$tmp/q/ign"
 if alone route acme/ign refs/heads/main; then fail "route: exits 1 rather than overwrite an ignored file"; else pass "route: exits 1 rather than overwrite an ignored file"; fi
 check "route: leaves HEAD when the update would overwrite an ignored file" [ "$(head_of "$tmp/q/ign")" = "$ign_before" ]
 check "route: keeps the ignored file's contents" [ "$(cat "$tmp/q/ign/ignored.txt")" = local ]
+
+# A branch switch while fetching must not fast-forward the branch switched to
+origin acme/race
+clone acme/race "$tmp/q/race" main
+g -C "$tmp/q/race" checkout -q -b topic --track origin/workspace/a
+g -C "$tmp/q/race" checkout -q main
+advance acme/race main
+advance acme/race workspace/a
+race_main="$(g -C "$tmp/q/race" rev-parse main)"
+race_topic="$(g -C "$tmp/q/race" rev-parse topic)"
+mkdir -p "$tmp/gitwrap"
+# The git binary itself, not a git on PATH: a shim there may run the first git on
+# PATH, which would be this wrapper again
+realgit="$(git --exec-path)/git"
+cat >"$tmp/gitwrap/git" <<EOF
+#!/bin/sh
+"$realgit" "\$@"
+rc=\$?
+case " \$* " in *" fetch "*) "$realgit" -C "$tmp/q/race" checkout -q "\$(cat "$tmp/switch-to")" ;; esac
+exit \$rc
+EOF
+chmod +x "$tmp/gitwrap/git"
+register "$tmp/q/race"
+echo topic >"$tmp/switch-to"
+if PATH="$tmp/gitwrap:$PATH" alone route acme/race refs/heads/main; then fail "route: exits 1 when the branch changes while fetching"; else pass "route: exits 1 when the branch changes while fetching"; fi
+check "route: says the branch changed" grep -q "race changed branch while fetching" "$tmp/route.err"
+check "route: leaves the branch switched to" [ "$(g -C "$tmp/q/race" rev-parse topic)" = "$race_topic" ]
+check "route: leaves the matched branch" [ "$(g -C "$tmp/q/race" rev-parse main)" = "$race_main" ]
+# The same, to a second branch that tracks the same remote branch
+g -C "$tmp/q/race" checkout -q -b twin --track origin/main
+g -C "$tmp/q/race" reset -q --hard "$race_main"
+g -C "$tmp/q/race" checkout -q main
+echo twin >"$tmp/switch-to"
+if PATH="$tmp/gitwrap:$PATH" alone route acme/race refs/heads/main; then fail "route: exits 1 when switched to a branch tracking the same remote branch"; else pass "route: exits 1 when switched to a branch tracking the same remote branch"; fi
+check "route: leaves that branch" [ "$(g -C "$tmp/q/race" rev-parse twin)" = "$race_main" ]
 
 # A registered path with a space in it
 origin acme/spaced
@@ -193,6 +232,16 @@ if "$bin" trowel >/dev/null 2>&1; then fail "trowel: exits 1 for a malformed reg
 check "trowel: keeps the live snippet for a malformed registry" [ "$(cat "$snippet")" = "$before" ]
 if "$bin" list >/dev/null 2>&1; then fail "list: exits 1 for a malformed registry"; else pass "list: exits 1 for a malformed registry"; fi
 if route acme/workflows refs/heads/main; then fail "route: exits 1 for a malformed registry"; else pass "route: exits 1 for a malformed registry"; fi
+
+# A registry of the wrong shape is invalid too, not empty
+echo "checkouts: [$tmp/w/main]" >"$tmp/checkouts.yml"
+check "trowel: writes the snippet before the shape checks" quiet "$bin" trowel
+before="$(cat "$snippet")"
+for bad in "checkouts: $tmp/w/main" "checkouts: {a: $tmp/w/main}" "checkouts: [1]"; do
+    echo "$bad" >"$tmp/checkouts.yml"
+    if "$bin" trowel >/dev/null 2>&1; then fail "trowel: exits 1 for '$bad'"; else pass "trowel: exits 1 for '$bad'"; fi
+    check "trowel: keeps the live snippet for '$bad'" [ "$(cat "$snippet")" = "$before" ]
+done
 
 # Repositories whose names read the same once made safe still get distinct relays
 origin acme/foo-bar
