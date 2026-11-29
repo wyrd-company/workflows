@@ -207,7 +207,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def fetch(url, follow=True):
+def fetch(url, follow=True, headers=None):
     """Returns (status, body, location). file:// reads a fixture; a file named
     <path>.location stands in for a redirect."""
     if url.startswith("file://"):
@@ -217,7 +217,7 @@ def fetch(url, follow=True):
         if not os.path.exists(path):
             return 404, b"", None
         return 200, open(path, "rb").read(), None
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*", **(headers or {})})
     opener = urllib.request.build_opener() if follow else urllib.request.build_opener(NoRedirect)
     try:
         with opener.open(req, timeout=30) as r:
@@ -237,11 +237,13 @@ def github(path):
     return env("RELEASE_WATCH_GITHUB", "https://github.com").rstrip("/") + path
 
 
-def api_json(path):
+def api_json(path, fresh=False):
+    """fresh asks any cache on the way to revalidate with GitHub, which lets listings be
+    cached for 60 seconds."""
     url = env("RELEASE_WATCH_API", "https://api.github.com").rstrip("/") + path
     if url.startswith("file://"):
         url += ".json"
-    status, body, _ = fetch(url)
+    status, body, _ = fetch(url, headers={"Cache-Control": "no-cache"} if fresh else None)
     if status == 404:
         return None
     if status != 200:
@@ -288,12 +290,15 @@ def latest_tag(w):
 
 
 def api_list(w, stop=frozenset()):
-    """Releases or tags from the REST API, newest first. Reads 100-entry pages until one
-    holds a tag in stop, the listing ends, or RELEASE_WATCH_API_PAGES pages are read.
-    Returns (events, complete): complete is False only when the page limit cut it short.
+    """Releases or tags from the REST API, newest first, read 100 at a time until the
+    entries in stop are passed, the listing ends, or RELEASE_WATCH_API_PAGES pages are
+    read. Returns (events, complete): complete is False only when the page limit cut it
+    short.
+
     The listing pages by offset, so a deletion during a read can shift an entry past a
     page boundary unseen, and a later publication can shift it back. So it reads the
-    listing until two reads in a row agree, up to three reads, and fails if none do."""
+    listing, bypassing caches, until two reads in a row agree, up to three reads, and
+    fails if none do."""
     last = None
     for attempt in range(3):
         read = api_pages(w, stop)
@@ -305,14 +310,33 @@ def api_list(w, stop=frozenset()):
     raise Fail(f"{w['repo']}: the listing changed on each of 3 reads")
 
 
+def cutoff(events, stop):
+    """The earliest publication among the entries in stop that the listing holds, or None."""
+    times = [e["PUBLISHED_AT"] for e in events if e["TAG"] in stop and e["PUBLISHED_AT"]]
+    return min(times) if times else None
+
+
 def api_pages(w, stop):
+    """One read. The releases listing is only roughly in date order (Codex lists a
+    release published six hours after another just behind it), so reaching an entry in
+    stop is not enough: it reads on until a whole page was published before the
+    earliest of them. The tags listing is in name order, so for tags it stops at the
+    page holding one; backfill_gap alerts that tags past it may be missed."""
     kind = "releases" if w["kind"] == "release" else "tags"
     pages = int(env("RELEASE_WATCH_API_PAGES", "10"))
     out = []
     for page in range(1, pages + 1):
-        items = api_json(f"/repos/{w['repo']}/{kind}?per_page=100&page={page}") or []
-        out += api_events(w, items)
-        if len(items) < 100 or stop & {ev["TAG"] for ev in out}:
+        items = api_json(f"/repos/{w['repo']}/{kind}?per_page=100&page={page}", fresh=True) or []
+        events = api_events(w, items)
+        out += events
+        if len(items) < 100:
+            return out, True
+        if w["kind"] == "tag":
+            if stop & {ev["TAG"] for ev in out}:
+                return out, True
+            continue
+        since = cutoff(out, stop)
+        if since and not any(e["PUBLISHED_AT"] >= since for e in events if e["TAG"] not in stop):
             return out, True
     return out, False
 
@@ -697,17 +721,27 @@ def backfill_gap(w, seen, candidates):
                f"{w['repo']}: entries may have been missed and the API backfill failed: {e}",
                github(f"/{w['repo']}/{'releases' if w['kind'] == 'release' else 'tags'}"))
         return candidates
-    older = []
-    for ev in listed:  # newest first
-        if ev["TAG"] in seen:
-            break
-        older.append(ev)
+    since = cutoff(listed, seen)
+    if w["kind"] == "release" and since:
+        # Everything published since the earliest of the last poll's entries, in any order;
+        # what the watch has already seen is dropped later
+        older = [ev for ev in listed if ev["TAG"] not in seen and ev["PUBLISHED_AT"] >= since]
     else:
+        older = []
+        for ev in listed:  # newest first
+            if ev["TAG"] in seen:
+                break
+            older.append(ev)
+    if not any(ev["TAG"] in seen for ev in listed):
         why = (f"more than {len(listed)} new entries since the last poll; older ones were not checked"
                if not complete else
                f"none of the last poll's entries is in the API's {len(listed)} either; were they deleted?")
         notify(f"release-watch gap: {w['name']}", f"{w['repo']}: {why}")
-    if w["kind"] == "tag" and len(older) < len(listed):
+    elif not complete:
+        notify(f"release-watch gap: {w['name']}",
+               f"{w['repo']}: the page limit was reached before the listing passed the last poll's entries; "
+               "older ones were not checked")
+    if w["kind"] == "tag" and any(ev["TAG"] in seen for ev in listed):
         # The tags API lists by name, not date: entries past the checkpoint may be newer
         notify(f"release-watch gap: {w['name']}",
                f"{w['repo']}: the tags API is not in date order, so tags past the last poll's "
