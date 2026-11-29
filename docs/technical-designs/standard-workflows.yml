@@ -36,14 +36,10 @@ background:
     - A workspace branch's `dags/` mixes copies of standard workflows with the workspace's own, so an editor cannot tell which is which.
 design-challenges:
   Q01: >-
-    Whether the release watch becomes a standard workflow. Two workspaces run
-    it, both every 15 minutes, each with its own watch list
-    (`release-watches.yml`) and its own handler DAG. Without the watch list,
-    `bin/release-watch` stops with an error and the polling DAG sends a failure
-    notification. As a standard workflow, a missing watch list would have to
-    be a success that does nothing, and the two workspaces would keep their
-    watch lists and handlers. That is the operator's decision, and it does not
-    block the rest.
+    Whether the release watch becomes a standard workflow. Settled by the
+    operator: it does. Its polling DAG becomes standard; each workspace keeps
+    its own watch list (`release-watches.yml`) and handler DAGs. See
+    migration.
 proposed-design:
   high-level-overview: >-
     A standard workflow is a DAG file in `main`'s `standard/` folder. Every
@@ -54,9 +50,11 @@ proposed-design:
     `/workflows/main` and makes the links match `standard/`. A push to `main`
     runs it within seconds, and a DAG that workspace-ansible installs runs it
     every 5 minutes, so a missed push, a failed run or a stale checkout is
-    caught up within 5 minutes. A workspace keeps its own DAGs in the rest of
-    `dags/`, and its settings for standard workflows in files at the root of
-    its branch.
+    caught up within 5 minutes. No custom lock is added: Git already refuses
+    a second write to a clone while one is in progress, and a writer that
+    loses that race fails without changing anything and is retried. A
+    workspace keeps its own DAGs in the rest of `dags/`, and its settings for
+    standard workflows in files at the root of its branch.
   layout: |
     ```text
     /workflows/main/
@@ -82,77 +80,103 @@ proposed-design:
     under `dags/`, `_managed/` included, has it as a stem or a declared name.
   link-step: >-
     `workspace-standard reconcile` works in three passes, and the first runs
-    whatever happens to the others. First it removes every link in
-    `dags/_standard/` whose name a workspace DAG now has, using the tree as
+    before anything that needs GitHub. First, `clear`: it removes every link
+    in `dags/_standard/` whose name a workspace DAG has, using the tree as
     installed. A workspace's own DAG therefore runs again even when GitHub or
-    the checkout is failing. Second, under the writer lock, it fast-forwards
-    `/workflows/main` with the rules `workspace-checkouts route` uses: a clean
-    checkout of `main` only, `git merge --ff-only --no-overwrite-ignore
-    --no-autostash`. Third, whether or not that worked, it makes
-    `dags/_standard/` hold one link for each file in the installed
+    the checkout is failing. Second, it fast-forwards `/workflows/main` with
+    the rules `workspace-checkouts route` uses: a clean checkout of `main`
+    only, one fetch cut off after 60 seconds, and `git merge --ff-only
+    --no-overwrite-ignore --no-autostash`. `--no-fetch` skips this pass for a
+    caller that has just fast-forwarded. Third, whether or not that worked,
+    it makes `dags/_standard/` hold one link for each file in the installed
     `standard/` whose name is free. It creates each missing link under a
     temporary name and renames it, so Dagu never sees a half-made file. It
     removes a link whose target is gone. It leaves anything in
     `dags/_standard/` that is not its own link alone, and reports it. It
     exits 1 when the fast-forward failed or any standard DAG is not linked,
     after doing everything else. Running it again changes nothing.
+
+    `workspace-standard clear --incoming <commit>` runs the first pass
+    against the DAGs of a commit that is about to be checked out instead of
+    the installed tree.
   when-it-runs: >-
     Three things run `workspace-standard reconcile`.
 
     - workspace-ansible installs `dags/_managed/workspace-standard.yml`, a DAG
       it owns, next to `_managed/dagu-triage-recover.yml`. It is scheduled
       every 5 minutes with `catchup_window: ""`, so missed ticks are never
-      replayed. It names no shared queue: Dagu gives it a queue of its own,
-      so it is never behind the checkout updates in `workspace-update`, and
-      the writer lock serializes its Git writes with theirs instead. Its own
-      script takes the writer lock and fast-forwards `/workflows/main`, then
-      runs `workspace-standard reconcile`, so it works on a workspace whose
-      `main` checkout is older than `bin/workspace-standard`. A failed run
-      notifies, and the next tick is its retry.
-    - `workspace-update-checkouts` runs it after its other steps, so a push to
-      `main` reaches the workspace within seconds where Trowel delivers it.
-    - workspace-ansible runs that DAG's script directly. When it creates a
-      workspace, it runs it before Dagu starts, so the workspace has its links
-      before anything is scheduled. On a running workspace, the script takes
-      the same writer lock as every other writer.
+      replayed, and `timeout_sec: 120`. It names no shared queue: Dagu gives
+      it a queue of its own, with one run at a time, so it never waits behind
+      the checkout updates in `workspace-update`. Its script runs
+      `workspace-standard clear` if the helper is installed, then does the
+      one fetch and fast-forward of `/workflows/main` itself, then runs
+      `workspace-standard reconcile --no-fetch`. Clearing comes before any
+      remote call, and the fast-forward is in the script, so it works with
+      GitHub unreachable and on a `main` checkout older than the helper. A
+      checkout that old has no links to clear. A failed run notifies, and
+      the next tick is its retry.
+    - `workspace-update-checkouts` runs `reconcile --no-fetch` after its other
+      steps, so a push to `main` reaches the workspace within seconds where
+      Trowel delivers it. Before it fast-forwards `/workflows/local`,
+      `workspace-checkouts route` runs `workspace-standard clear --incoming`
+      with the fetched commit, so a workspace DAG arriving with a standard
+      DAG's name has its link removed before the file appears. Dagu never sees
+      both. Nothing else fast-forwards `/workflows/local`.
+    - workspace-ansible runs that DAG's script directly when it creates a
+      workspace, before Dagu starts, so the workspace has its links before
+      anything is scheduled.
+
+    A DAG that someone writes by hand into `/workflows/local/dags` with a
+    standard DAG's name is new, so nothing that was running stops. Neither it
+    nor the standard DAG loads until the next tick clears the link, within 5
+    minutes.
 
     The legacy `workspace-update-workflows` stays until it is retired
     (https://github.com/wyrd-company/workflows/issues/18). The 5-minute DAG
     covers the workspaces that only run that one.
-  writer-lock: >-
+  concurrent-writers: >-
     `/workflows/main`, `/workflows/local` and their worktrees share one
-    repository, `/repos/workflows.git`. A Dagu queue is not enough to keep
-    its writers apart. A queue that the config does not declare does not
-    hold back a scheduled run: the round-2 review's scratch Dagu started one
-    while an enqueued run of the same queue was active. A playbook run and an
-    old DAG snapshot are outside any queue. So every writer of a clone takes
-    an exclusive `flock` on `<git-common-dir>/workspace-update.lock` around
-    its fetch and merge. It waits at most 120 seconds for the lock. Under the
-    lock it does one fetch, cut off after 60 seconds, and one local merge.
-    The writers are:
+    repository, `/repos/workflows.git`. Several writers can touch it at once:
+    the 5-minute DAG, `workspace-update-checkouts`, the legacy `pull-main`
+    step, a queued copy of an older version of any of them, and a playbook
+    run. A new lock would not keep them apart, because old copies and the
+    current playbook would not take it. Git's own locks do: a fetch takes a lock on each
+    ref it updates, and a merge takes the worktree's `index.lock`. A writer
+    that finds a lock taken stops with an error and changes nothing. In a
+    scratch run of 30 rounds on Git 2.56, two worktrees of one bare clone
+    fetched at the same moment and two fast-forwards ran in the same worktree
+    at the same moment. Every round, one of the pair failed with
+    `cannot lock ref` or `Unable to create ... index.lock`. Every worktree
+    was left clean, and one more fast-forward brought each to the remote head.
+    No lock file was left behind.
 
-    - `workspace-checkouts route`, for each checkout;
-    - `workspace-standard reconcile`;
-    - the 5-minute DAG's fast-forward;
-    - the legacy `pull-main` step;
-    - workspace-ansible's tasks that write a clone's config or
-      `info/exclude`.
+    Every writer checks the worktree is clean before it merges. A playbook
+    edit to `info/exclude` during that check can at worst make a clean
+    worktree look dirty, so the writer refuses and is retried.
 
-    Every lock is per clone, so updates of different repositories still run
-    side by side. The queues stay as they are: `workspace-update` keeps
-    ordering the update DAGs, and nothing moves queue.
+    A writer that loses the race is retried as follows. The 5-minute DAG retries on its next tick.
+    `workspace-checkouts route` retries a fetch or fast-forward that failed
+    on a Git lock twice more, 10 seconds apart, before it reports the
+    checkout as not updated. A registered project clone has no 5-minute
+    retry, so this keeps a lost race from losing its one push.
+
+    A writer killed mid-merge can leave `index.lock` behind. The worktree is
+    unchanged, but every later merge fails. The 5-minute DAG then fails and
+    notifies every 5 minutes, naming the lock file, until someone removes it.
+    Nothing removes it automatically, because a live writer may own it.
   convergence: >-
     A change merged to `main` takes effect in a workspace by whichever comes
-    first. One is the push's `workspace-update-checkouts` run. The other is
-    the next 5-minute tick. That tick waits only for the writer lock, never
-    for the `workspace-update` queue, so a backlog of checkout updates does
-    not delay it. No writer holds the lock for longer than one 60-second
-    fetch and a local merge. In the worst case, the 5 minutes until the
-    tick, up to 2 minutes for the lock and the run itself stay under 15
-    minutes. If the lock can't be had in 2 minutes, the run fails
-    and the next tick retries. A workspace that cannot converge fails the
-    5-minute DAG every 5 minutes and notifies: its `main` checkout is not
-    clean, or GitHub can't be reached.
+    first. One is the push's `workspace-update-checkouts` run, within
+    seconds. The other is the next 5-minute tick. A tick waits for nothing
+    but its own previous run, which ends within 120 seconds. So a backlog in
+    `workspace-update` does not delay it. It makes one fetch, cut off after
+    60 seconds. In the worst case, a merge lands just after a tick, and the
+    push's run and the next tick at minute 5 both fail. The tick at minute
+    10 then links the DAG by minute 12, and Dagu lists it on its next scan of
+    `dags/`. That is within 15 minutes when at most one tick fails. A
+    workspace where two ticks in a row fail is outside the window. It
+    notifies on each failure. The usual cause is a `main` checkout that is
+    not clean, a lock file left behind, or GitHub being unreachable.
   replay: >-
     Every DAG in `standard/` sets `catchup_window` explicitly. It is `""`
     unless the DAG means to replay missed runs. Without it, a newly linked
@@ -227,25 +251,60 @@ proposed-design:
     In each, the DAG is listed within 15 minutes with no catch-up run
     planned. The first workspace's files and branch are unchanged. The DAG
     runs at its scheduled time. A Dagu restart after the link exists plans
-    no catch-up run either. Two more cases are run in scratch Dagu: a
-    5-minute tick while a checkout update holds the lock, and a playbook run
-    during a checkout update. In each, the second writer waits, and no
-    fetch or merge overlaps.
+    no catch-up run either. These cases are run in scratch Dagu:
+
+    - a 5-minute tick during a checkout update of the same clone. Either both
+      succeed or one fails with a Git lock error and the next tick finishes.
+      The worktree is clean either way.
+    - a failed first tick, then a timed recovery on the next.
+    - an installed tick with GitHub unreachable while a hand-written
+      workspace DAG shares a standard DAG's name. The link is removed and the
+      workspace DAG is scheduled.
+    - a push to the workspace branch that adds a DAG with a standard DAG's
+      name. The link is gone before the file appears, and Dagu lists the
+      workspace DAG without a gap.
+    - a queued copy of the old `pull-main` running beside the new tick. It
+      fails or succeeds cleanly, as above.
   rollout-order: >-
-    The workflows change goes first: the helper, the writer lock in every
-    workflows writer, and `standard/`. The workspace-ansible change goes
-    after `workspace-standard status`, run in every workspace, shows it at
-    that commit. That change brings the symlink setting, the `_managed` DAG
-    and the exclude. By then no DAG snapshot older than the lock is still
-    queued, so no writer without the lock can overlap one that has it.
+    The workflows change goes first: the helper, `standard/`, and the
+    `clear --incoming` and retry changes to `workspace-checkouts route`. The
+    workspace-ansible change follows: the symlink setting, the `_managed`
+    DAG and the exclude. The order is not needed for safety, because no
+    writer depends on a new lock. It is needed so that a workspace's first
+    tick finds a helper and something to link. Then the pull requests that
+    remove a workspace's own copy of a now-standard DAG merge, as the
+    migration describes.
   migration: >-
-    The nightly memory push moves from `template/dags/memory-push.yml` and
-    `skills/memory-push/template/` to `standard/memory-push.yml`, with
-    `catchup_window: ""`. The local copy that a pending pull request adds to
-    the Kaizen workspace is then replaced by the link, and that pull request
-    is closed. `template/dags/` keeps only its `AGENTS.md`. Each workspace's
-    own DAGs, such as Kaizen's `kaizen-collect`, stay in its branch. The
-    release watch waits on Q01.
+    Two standard workflows move into `standard/`, both with
+    `catchup_window: ""`.
+
+    - The nightly memory push moves from `template/dags/memory-push.yml` and
+      `skills/memory-push/template/` to `standard/memory-push.yml`.
+      `template/dags/` keeps only its `AGENTS.md`. No workspace branch has a
+      copy. The pull request that would have added one to Kaizen
+      (https://github.com/wyrd-company/workflows/pull/15) was closed in
+      favour of this.
+    - The release watch's polling DAG moves from
+      `skills/release-watch/template/dags/release-watch.yml` to
+      `standard/release-watch.yml`, every 15 minutes. The template keeps the
+      watch list and wiki page, and drops its schedule question.
+      `bin/release-watch` treats a missing watch list as an empty one, so
+      both its steps succeed and do nothing in a workspace that watches
+      nothing. Kaizen and Toolchain each have their own copy,
+      `dags/release-watch.yml`. Kaizen's came from
+      https://github.com/wyrd-company/workflows/pull/8 and Toolchain's from
+      https://github.com/wyrd-company/workflows/pull/11. Their copies are
+      identical. Until each copy is removed, the copy keeps the name and
+      keeps running, and `status` shows the standard DAG as blocked by name.
+      One pull request per workspace removes the copy. It merges after
+      `status` shows the standard DAG linked in another workspace. On merge,
+      `workspace-update-checkouts` links the standard DAG within seconds.
+      Their watch lists and handlers, such as `t3code-release`, stay in their
+      branches.
+
+    Each workspace's own DAGs, such as Kaizen's `kaizen-collect`, stay in its
+    branch. No other merged pull request into a workspace branch added a copy
+    of either DAG.
   frame-changes: >-
     The frame on https://github.com/wyrd-company/workflows/issues/20 is met
     with two of its requirements restated. The rollout requirement becomes:

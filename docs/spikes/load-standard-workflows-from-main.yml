@@ -7,6 +7,7 @@ objective:
   - Does Dagu's scheduler run a scheduled DAG that is in a subfolder of `dags_dir`?
   - Can Dagu load a scheduled DAG from a folder outside `dags_dir`, such as the `main` checkout, by `alt_dags_dir`, a linked folder or a linked file?
   - Can a DAG loaded through a link call a sub-DAG in `alt_dags_dir` by name?
+  - Can two writers update the same Git clone at once without a lock of our own?
   - Can `toha apply --update` roll a template change out to a workspace's branch unattended, and what does it do on a conflict or a new question?
 background:
   current-design: >-
@@ -63,6 +64,10 @@ findings:
     rating: AMBER
     notes: |
       A scheduler starting with a fresh data folder planned 360 catch-up runs of an every-minute DAG that was 6 hours old. The scratch config set no `catchup_window`. The workspace's base config sets `catchup_window: "6h"`, which a DAG inherits when it sets none. In the review of this design, a newly linked DAG with `catchup_window: ""` planned no catch-up runs on fresh state or after a restart.
+  concurrent-git-writers:
+    rating: GREEN
+    notes: |
+      In 30 rounds on Git 2.56, the scratch test pushed a new commit to two branches each round. Two worktrees of one bare clone then fetched at the same moment, and two `git merge --ff-only --no-overwrite-ignore --no-autostash` ran in the same worktree at the same moment. In every round, one of each pair failed with `cannot lock ref` or `Unable to create '.../index.lock': File exists`, and changed nothing. Every worktree was left clean, one more fast-forward reached the remote head every time, and no lock file was left behind.
   config-reload:
     rating: GREEN
     notes: |
