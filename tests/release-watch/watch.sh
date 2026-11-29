@@ -36,6 +36,8 @@ new_case() {
     export RELEASE_WATCH_GITHUB="file://$dir/web" RELEASE_WATCH_API="file://$dir/api"
     export RELEASE_WATCH_STATE="$dir/state" RELEASE_WATCHES="$dir/watches.yml" STUB_STATE="$dir/stub"
     export RELEASE_WATCH_DAGS="$dir/dags"
+    # Polls happen on the 21st, after the fixtures' last poll's entries and before their new ones
+    export RELEASE_WATCH_NOW=2026-11-21T00:00:00Z
     mkdir -p "$RELEASE_WATCH_DAGS"
     : >"$STUB_STATE/dagu.log"
     : >"$STUB_STATE/notify.log"
@@ -439,6 +441,53 @@ api_page 2 $(seq -f 'm%g@22' 100 -1 1)
 RELEASE_WATCH_API_PAGES=2 poll
 check "a listing still newer than the last poll's at the page limit alerts" \
     grep -q "release-watch gap: w.*page limit was reached before the listing passed" "$STUB_STATE/notify.log"
+
+new_case gap-edge
+watches <<'EOF2'
+watches:
+  - {name: w, repo: a/b, match: {tag: '^v\d+$'}, run: h}
+EOF2
+feed a/b releases n1 v1
+poll
+feed a/b releases n10 n9 n8 n7 n6 n5 n4 n3 n2 n0
+mkdir -p "$dir/api/repos/a/b"
+# Page 2 ends with the last poll's v1, and the rest of it is older; v2, published after
+# v1, starts page 3
+api_page 1 $(seq -f 'n%g@25' 200 -1 101)
+api_page 2 n1@20 $(seq -f 'o%g@09' 98 -1 1) v1@20
+api_page 3 v2@21 p1@08
+RELEASE_WATCH_API_PAGES=3 poll
+check "a release just past a page ending at the last poll's is read and started" \
+    grep -q "^enqueue h $(release-watch run-id w v2)$" "$STUB_STATE/dagu.log"
+check "without a gap alert" bash -c "! grep -q gap '$STUB_STATE/notify.log'"
+
+new_case gap-deleted
+watches <<'EOF2'
+watches:
+  - {name: w, repo: a/b, match: {tag: '^v\d+$'}, run: h}
+EOF2
+feed a/b releases n1 v1
+poll
+feed a/b releases n10 n9 n8 n7 n6 n5 n4 n3 n2 n0
+mkdir -p "$dir/api/repos/a/b"
+# The last poll's n1 and v1 are gone from the API; below the new releases lie 300 old ones
+api_page 1 $(seq -f 'n%g@25' 200 -1 102) v5@22
+api_page 2 $(seq -f 'v%g@01' 400 -1 301)
+api_page 3 $(seq -f 'v%g@01' 300 -1 201)
+api_page 4 $(seq -f 'v%g@01' 200 -1 101)
+api_page 5 v100@01
+cp "$RELEASE_WATCH_STATE/w.json" "$dir/before.json"
+poll
+check "with the last poll's entries deleted, one published since that poll starts" \
+    grep -q "^enqueue h $(release-watch run-id w v5)$" "$STUB_STATE/dagu.log"
+check "and the old ones below it do not" is "$(enqueued h)" 1
+check "without a gap alert, as the last poll's time bounds it" bash -c "! grep -q gap '$STUB_STATE/notify.log'"
+jq 'del(.polled_at)' "$dir/before.json" >"$RELEASE_WATCH_STATE/w.json"
+: >"$STUB_STATE/dagu.log"
+: >"$STUB_STATE/notify.log"
+poll
+check "with no time saved for the last poll, nothing is started from the API" is "$(enqueued h)" 0
+check "and the alert says why" grep -q "release-watch gap: w.*no date to start from" "$STUB_STATE/notify.log"
 
 new_case gap-tags
 watches <<'EOF2'

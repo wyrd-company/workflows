@@ -26,6 +26,7 @@ Environment (defaults in brackets; the tests point them at fixtures):
   RELEASE_WATCH_GITHUB   GitHub web base, http(s):// or file:// [https://github.com]
   RELEASE_WATCH_API      GitHub REST base, http(s):// or file:// [https://api.github.com]
   RELEASE_WATCH_API_PAGES  most 100-entry API pages a gap backfill reads [10]
+  RELEASE_WATCH_NOW      the time a poll records, as 2026-11-21T00:00:00Z [now]
   RELEASE_WATCH_DAGU     dagu binary [dagu]
   RELEASE_WATCH_DAGU_CONFIG  Dagu config passed to enqueue [/etc/dagu/config.yml]
   RELEASE_WATCH_TROWEL_CONFIG  Trowel's main config [/etc/trowel/config.yml]
@@ -33,6 +34,7 @@ Environment (defaults in brackets; the tests point them at fixtures):
                          the workspace/<slug> branch of /workflows/local]
 """
 
+import calendar
 import fcntl
 import hashlib
 import http.client
@@ -55,6 +57,7 @@ REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SOURCES = {"feed", "webhook"}
 KINDS = {"release", "tag"}
 SEEN_LIMIT = 1000
+GAP_MARGIN = 86400  # seconds before the last poll a gap backfill starts from
 FEED_SIZE = 10  # GitHub's Atom feeds hold the 10 newest entries
 USER_AGENT = "release-watch (workflows)"
 ROUTE_DAG = "/workflows/main/sub-dags/release-watch-route.yml"
@@ -63,6 +66,11 @@ SNIPPET = "50-release-watch.yml"
 
 def env(name, default):
     return os.environ.get(name) or default
+
+
+def utc(t):
+    """t, Unix seconds, in the form GitHub gives published_at, so the two compare as text."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
 
 
 def log(msg):
@@ -289,11 +297,13 @@ def latest_tag(w):
     raise Fail(f"{w['repo']}: /releases/latest gave HTTP {status}")
 
 
-def api_list(w, stop=frozenset()):
+def api_list(w, stop=frozenset(), since=None):
     """Releases or tags from the REST API, newest first, read 100 at a time until the
-    entries in stop are passed, the listing ends, or RELEASE_WATCH_API_PAGES pages are
-    read. Returns (events, complete): complete is False only when the page limit cut it
-    short.
+    entries in stop are passed (for releases, until a page is older than their cutoff,
+    with since as a fallback), the listing ends, or RELEASE_WATCH_API_PAGES pages are
+    read. Returns (events, complete): complete is "end" when the listing ended, "date"
+    when the read passed the cutoff or, for tags, an entry in stop, and False when the
+    page limit cut it short.
 
     The listing pages by offset, so a deletion during a read can shift an entry past a
     page boundary unseen, and a later publication can shift it back. So it reads the
@@ -301,7 +311,7 @@ def api_list(w, stop=frozenset()):
     fails if none do."""
     last = None
     for attempt in range(3):
-        read = api_pages(w, stop)
+        read = api_pages(w, stop, since)
         if last is not None and [e["TAG"] for e in read[0]] == [e["TAG"] for e in last[0]]:
             return read
         if last is not None:
@@ -310,18 +320,25 @@ def api_list(w, stop=frozenset()):
     raise Fail(f"{w['repo']}: the listing changed on each of 3 reads")
 
 
-def cutoff(events, stop):
-    """The earliest publication among the entries in stop that the listing holds, or None."""
+def cutoff(events, stop, fallback=None):
+    """What a new release was published at or after: the earlier of the earliest of the
+    entries in stop that the listing holds and fallback, the last poll's time less a
+    margin. None when entries in stop are listed but undated: the caller then walks to
+    them instead."""
+    if not any(e["TAG"] in stop for e in events):
+        return fallback
     times = [e["PUBLISHED_AT"] for e in events if e["TAG"] in stop and e["PUBLISHED_AT"]]
-    return min(times) if times else None
+    if not times:
+        return None
+    return min([min(times)] + ([fallback] if fallback else []))
 
 
-def api_pages(w, stop):
+def api_pages(w, stop, fallback=None):
     """One read. The releases listing is only roughly in date order (Codex lists a
     release published six hours after another just behind it), so reaching an entry in
-    stop is not enough: it reads on until a whole page was published before the
-    earliest of them. The tags listing is in name order, so for tags it stops at the
-    page holding one; backfill_gap alerts that tags past it may be missed."""
+    stop is not enough: it reads on until a whole page was published before the cutoff.
+    The tags listing is in name order, so for tags it stops at the page holding one;
+    backfill_gap alerts that tags past it may be missed."""
     kind = "releases" if w["kind"] == "release" else "tags"
     pages = int(env("RELEASE_WATCH_API_PAGES", "10"))
     out = []
@@ -330,14 +347,15 @@ def api_pages(w, stop):
         events = api_events(w, items)
         out += events
         if len(items) < 100:
-            return out, True
+            return out, "end"
         if w["kind"] == "tag":
             if stop & {ev["TAG"] for ev in out}:
-                return out, True
+                return out, "date"
             continue
-        since = cutoff(out, stop)
-        if since and not any(e["PUBLISHED_AT"] >= since for e in events if e["TAG"] not in stop):
-            return out, True
+        since = cutoff(out, stop, fallback)
+        # Every entry, those in stop too: one at the cutoff may be followed by a newer one
+        if since and all(e["PUBLISHED_AT"] and e["PUBLISHED_AT"] < since for e in events):
+            return out, "date"
     return out, False
 
 
@@ -680,7 +698,7 @@ def poll_one(w, dry_run):
             candidates.append(event(w, latest, prerelease=False, source="feed"))
 
     if not first and len(feed) >= FEED_SIZE and not checkpoint & {e["TAG"] for e in feed}:
-        candidates = backfill_gap(w, checkpoint, candidates)
+        candidates = backfill_gap(w, checkpoint, candidates, st.get("polled_at"))
 
     held = pending_tags(st)
     new = [ev for ev in candidates if ev["TAG"] not in seen and ev["TAG"] not in held]
@@ -693,6 +711,7 @@ def poll_one(w, dry_run):
         todo, record, retry = select(w, st, retrying + new)
     ok = apply(w, st, todo, record, retry, dry_run, [ev["TAG"] for ev in retrying + new])
     st["feed"] = [e["TAG"] for e in feed]
+    st["polled_at"] = env("RELEASE_WATCH_NOW", "") or utc(time.time())
     if not dry_run:
         save_state(w["name"], st)
     return ok
@@ -710,38 +729,53 @@ def retry_pending(w, dry_run):
     return ok
 
 
-def backfill_gap(w, seen, candidates):
+def backfill_gap(w, seen, candidates, polled_at=None):
     """Nothing the feed held at the last poll is in it now, so entries may have fallen off it.
-    seen is that checkpoint."""
+    seen is that checkpoint, and polled_at when it was taken."""
     log(f"{w['name']}: no entry from the last poll is still in the feed; backfilling from the API")
+    # What was published since the last poll is new, whether or not the checkpoint's
+    # releases are still listed. A day's margin covers clock skew and feed lag; what the
+    # watch has seen is dropped later.
+    fallback = None
+    if w["kind"] == "release" and polled_at:
+        fallback = utc(calendar.timegm(time.strptime(polled_at, "%Y-%m-%dT%H:%M:%SZ")) - GAP_MARGIN)
     try:
-        listed, complete = api_list(w, seen)
+        listed, complete = api_list(w, seen, fallback)
     except Fail as e:
         notify(f"release-watch gap: {w['name']}",
                f"{w['repo']}: entries may have been missed and the API backfill failed: {e}",
                github(f"/{w['repo']}/{'releases' if w['kind'] == 'release' else 'tags'}"))
         return candidates
-    since = cutoff(listed, seen)
+    found = any(ev["TAG"] in seen for ev in listed)
+    since = cutoff(listed, seen, fallback)
     if w["kind"] == "release" and since:
         # Everything published since the earliest of the last poll's entries, in any order;
         # what the watch has already seen is dropped later
         older = [ev for ev in listed if ev["TAG"] not in seen and ev["PUBLISHED_AT"] >= since]
+    elif not found:
+        # No boundary: starting the whole listing would replay the archive
+        older = []
     else:
         older = []
         for ev in listed:  # newest first
             if ev["TAG"] in seen:
                 break
             older.append(ev)
-    if not any(ev["TAG"] in seen for ev in listed):
-        why = (f"more than {len(listed)} new entries since the last poll; older ones were not checked"
-               if not complete else
-               f"none of the last poll's entries is in the API's {len(listed)} either; were they deleted?")
-        notify(f"release-watch gap: {w['name']}", f"{w['repo']}: {why}")
+    if not found and not complete:
+        notify(f"release-watch gap: {w['name']}",
+               f"{w['repo']}: more than {len(listed)} new entries since the last poll; older ones were not checked")
+    elif not found and (complete == "end" or not since):
+        # Passing the last poll's time without reaching its entries is expected; reading
+        # the whole listing without them is not
+        notify(f"release-watch gap: {w['name']}",
+               f"{w['repo']}: none of the last poll's entries is in the API's {len(listed)} either; were they "
+               "deleted? " + (f"Started {len(older)} published since {since}." if since else
+                              "Nothing was started from the API, as there is no date to start from."))
     elif not complete:
         notify(f"release-watch gap: {w['name']}",
                f"{w['repo']}: the page limit was reached before the listing passed the last poll's entries; "
                "older ones were not checked")
-    if w["kind"] == "tag" and any(ev["TAG"] in seen for ev in listed):
+    if w["kind"] == "tag" and found:
         # The tags API lists by name, not date: entries past the checkpoint may be newer
         notify(f"release-watch gap: {w['name']}",
                f"{w['repo']}: the tags API is not in date order, so tags past the last poll's "
