@@ -157,6 +157,10 @@ start=$EPOCHREALTIME
 T3_THREAD_WAIT_TIMEOUT=1 T3_THREAD_WAIT_INTERVAL=5 STUB_T3_STATUS=running run t3-thread-wait "$id"
 check "and a wait ends at a 1 s timeout, not the next whole second" awk -v a="$start" -v b="$EPOCHREALTIME" 'BEGIN { exit !(b - a < 1.3) }'
 
+new_case t3-wait-clock
+check "times the wait by uptime, which a wall-clock change does not move" \
+    bash -c 'grep -q /proc/uptime "$1" && ! grep -Eq "EPOCHREALTIME|date \+%s|\\\$SECONDS" "$1"' _ "$root/bin/t3-thread-wait"
+
 new_case t3-wait-overlap
 started
 for i in $(seq 16); do

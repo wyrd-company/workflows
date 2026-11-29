@@ -20,8 +20,9 @@ set -euo pipefail
 [ $# -eq 1 ] && [[ "$1" =~ ^[A-Za-z0-9._:%-]+$ ]] || { echo "usage: t3-thread-wait THREAD_ID" >&2; exit 2; }
 id=$1
 timeout=${T3_THREAD_WAIT_TIMEOUT:-3600} interval=${T3_THREAD_WAIT_INTERVAL:-30}
-# Times in microseconds, so a sub-second timeout or interval is kept to
-now() { local t=${EPOCHREALTIME/[.,]/}; echo "$((10#$t))"; }
+# Times in microseconds since boot, from /proc/uptime: a monotonic clock, so setting the
+# wall clock back cannot stretch the wait, and a sub-second timeout or interval is kept to
+now() { local up; read -r up _ </proc/uptime; awk -v s="$up" 'BEGIN { printf "%d", s * 1000000 }'; }
 usec() { awk -v s="$1" 'BEGIN { printf "%d", s * 1000000 }'; }
 sec() { awk -v u="$1" 'BEGIN { printf "%.6f", u / 1000000 }'; }
 deadline=$(( $(now) + $(usec "$timeout") )) step=$(usec "$interval") misses=0 status=unknown
