@@ -25,6 +25,7 @@ Environment (defaults in brackets; the tests point them at fixtures):
   RELEASE_WATCH_DAGS     where handler DAGs are, as <run>.yml or .yaml [/workflows/local/dags]
   RELEASE_WATCH_GITHUB   GitHub web base, http(s):// or file:// [https://github.com]
   RELEASE_WATCH_API      GitHub REST base, http(s):// or file:// [https://api.github.com]
+  RELEASE_WATCH_API_PAGES  most 100-entry API pages a gap backfill reads [10]
   RELEASE_WATCH_DAGU     dagu binary [dagu]
   RELEASE_WATCH_DAGU_CONFIG  Dagu config passed to enqueue [/etc/dagu/config.yml]
   RELEASE_WATCH_TROWEL_CONFIG  Trowel's main config [/etc/trowel/config.yml]
@@ -286,16 +287,28 @@ def latest_tag(w):
     raise Fail(f"{w['repo']}: /releases/latest gave HTTP {status}")
 
 
-def api_list(w):
-    """The newest 100 releases or tags from the REST API, newest first."""
+def api_list(w, stop=frozenset()):
+    """Releases or tags from the REST API, newest first. Reads 100-entry pages until one
+    holds a tag in stop, the listing ends, or RELEASE_WATCH_API_PAGES pages are read.
+    Returns (events, complete): complete is False only when the page limit cut it short."""
+    kind = "releases" if w["kind"] == "release" else "tags"
+    pages = int(env("RELEASE_WATCH_API_PAGES", "10"))
+    out = []
+    for page in range(1, pages + 1):
+        items = api_json(f"/repos/{w['repo']}/{kind}?per_page=100&page={page}") or []
+        out += api_events(w, items)
+        if len(items) < 100 or stop & {ev["TAG"] for ev in out}:
+            return out, True
+    return out, False
+
+
+def api_events(w, items):
     if w["kind"] == "release":
-        items = api_json(f"/repos/{w['repo']}/releases?per_page=100") or []
         if not isinstance(items, list) or not all(isinstance(r, dict) and "tag_name" in r for r in items):
             raise Fail(f"{w['repo']}: unexpected releases listing")
         return [event(w, r["tag_name"], title=r.get("name") or "", url=r.get("html_url", ""),
                       published=r.get("published_at") or "", prerelease=r.get("prerelease"),
                       source="api") for r in items if not r.get("draft")]
-    items = api_json(f"/repos/{w['repo']}/tags?per_page=100") or []
     if not isinstance(items, list) or not all(isinstance(t, dict) and "name" in t for t in items):
         raise Fail(f"{w['repo']}: unexpected tags listing")
     return [event(w, t["name"], url=github(f"/{w['repo']}/releases/tag/{t['name']}"),
@@ -663,7 +676,7 @@ def backfill_gap(w, seen, candidates):
     seen is that checkpoint."""
     log(f"{w['name']}: no entry from the last poll is still in the feed; backfilling from the API")
     try:
-        listed = api_list(w)
+        listed, complete = api_list(w, seen)
     except Fail as e:
         notify(f"release-watch gap: {w['name']}",
                f"{w['repo']}: entries may have been missed and the API backfill failed: {e}",
@@ -675,8 +688,10 @@ def backfill_gap(w, seen, candidates):
             break
         older.append(ev)
     else:
-        notify(f"release-watch gap: {w['name']}",
-               f"{w['repo']}: more than {len(listed)} new entries since the last poll; older ones were not checked")
+        why = (f"more than {len(listed)} new entries since the last poll; older ones were not checked"
+               if not complete else
+               f"none of the last poll's entries is in the API's {len(listed)} either; were they deleted?")
+        notify(f"release-watch gap: {w['name']}", f"{w['repo']}: {why}")
     have = {e["TAG"] for e in candidates}
     extra = [ev for ev in reversed(older) if ev["TAG"] not in have]
     # API events carry the prerelease flag the feed lacks, so prefer them

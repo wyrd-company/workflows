@@ -283,14 +283,44 @@ python3 -I -c '
 import json, sys
 tags = ["n12", "n11", "n10", "n9", "n8", "n7", "n6", "n5", "n4", "n3", "v2", "n2", "n1", "v1"]
 print(json.dumps([{"tag_name": t, "name": t, "html_url": "u/" + t, "published_at": "", "prerelease": False, "draft": False} for t in tags]))
-' >"$dir/api/repos/a/b/releases?per_page=100.json"
+' >"$dir/api/repos/a/b/releases?per_page=100&page=1.json"
 poll
 check "a full feed with nothing seen backfills from the API" grep -q "^enqueue h $(release-watch run-id w v2)$" "$STUB_STATE/dagu.log"
 check "events found that way say so" is "$(param "$(release-watch run-id w v2)" SOURCE)" api
-rm "$dir/api/repos/a/b/releases?per_page=100.json"
+rm "$dir/api/repos/a/b/releases?per_page=100&page=1.json"
 feed a/b releases m10 m9 m8 m7 m6 m5 m4 m3 m2 m1
 poll
 check "a gap the API cannot close notifies" grep -q "release-watch gap: w" "$STUB_STATE/notify.log"
+
+new_case gap-pages
+watches <<'EOF2'
+watches:
+  - {name: w, repo: a/b, match: {tag: '^v\d+$'}, run: h}
+EOF2
+feed a/b releases n1 v1
+poll
+feed a/b releases n10 n9 n8 n7 n6 n5 n4 n3 n2 n0
+mkdir -p "$dir/api/repos/a/b"
+# api_page PAGE TAG...: one page of the releases listing
+api_page() {
+    local page=$1; shift
+    python3 -I -c '
+import json, sys
+print(json.dumps([{"tag_name": t, "name": t, "html_url": "u/" + t, "published_at": "", "prerelease": False, "draft": False} for t in sys.argv[1:]]))
+' "$@" >"$dir/api/repos/a/b/releases?per_page=100&page=$page.json"
+}
+api_page 1 $(seq -f 'n%g' 200 -1 101)
+api_page 2 $(seq -f 'n%g' 100 -1 2) v2
+api_page 3 n1 v1
+poll
+check "a gap deeper than one API page pages back to the last poll's entries" \
+    grep -q "^enqueue h $(release-watch run-id w v2)$" "$STUB_STATE/dagu.log"
+check "without a gap alert" bash -c "! grep -q gap '$STUB_STATE/notify.log'"
+feed a/b releases m10 m9 m8 m7 m6 m5 m4 m3 m2 m1
+api_page 1 $(seq -f 'm%g' 200 -1 101)
+api_page 2 $(seq -f 'm%g' 100 -1 1)
+RELEASE_WATCH_API_PAGES=2 poll
+check "a gap past the page limit notifies" grep -q "release-watch gap: w.*more than 200 new entries" "$STUB_STATE/notify.log"
 
 new_case feed-down
 echo "$t3_watch" | watches
@@ -378,7 +408,7 @@ mkdir -p "$dir/api/repos/a/b"
 python3 -I -c '
 import json
 print(json.dumps([{"tag_name": "v%d" % n, "name": "", "html_url": "", "published_at": "", "prerelease": False, "draft": False} for n in range(12, 0, -1)]))
-' >"$dir/api/repos/a/b/releases?per_page=100.json"
+' >"$dir/api/repos/a/b/releases?per_page=100&page=1.json"
 poll
 check "a webhook delivery does not hide a feed gap" grep -q "^enqueue h $(release-watch run-id w v2)$" "$STUB_STATE/dagu.log"
 check "the webhook's tag is not started twice" is "$(grep -c "$(release-watch run-id w v12)" "$STUB_STATE/dagu.log")" 1
