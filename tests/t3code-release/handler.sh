@@ -59,6 +59,7 @@ check "in the t3code-client project, on Claude Opus 5.5 at high effort" \
 check "titled for the release" grep -q -- '--title Plan and release t3code-client for T3 Code v0.1.14' "$stub/start.argv"
 check "copying the operator from the source thread" grep -q 'git operator set --from source-thread' "$stub/start.message"
 check "naming the pinned version" grep -q 'pins T3 Code 0.1.13' "$stub/start.message"
+check "and covering every release since it" grep -q 'cover every stable release after 0.1.13 up to' "$stub/start.message"
 check "and the orchestrator's model" grep -q 'Codex `gpt-6.2-sol`' "$stub/start.message"
 check "and the run that started it" grep -Eq 'Started by Dagu run t3code-release/[0-9a-f-]+' "$stub/start.message"
 check "and notifies with the thread" grep -q -- '--url https://t3/thread-0' "$stub/notify.log"
