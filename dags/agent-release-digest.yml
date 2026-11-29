@@ -19,6 +19,9 @@ params:
   - SOURCE: ""
   - TOOL: ""
   - PROJECT: /workspace/kaizen/kaizen
+  # How long to wait for the thread, and how often to look
+  - WAIT_SEC: "3600"
+  - POLL_SEC: "30"
 
 # One digest thread starts at a time, so two releases of one tool never race to file
 queue: agent-release-digest
@@ -119,34 +122,37 @@ steps:
           - `DIGEST: nothing`
     output: THREAD
 
-  # The thread start returns once T3 accepts it. Wait for the assessment to end, and
-  # fail (so the handler notifies) unless its DIGEST line matches what Kaizen now
-  # holds: no new marked issue for `nothing`, a new one at that URL for `filed`, and a
-  # comment made since the thread started, on the issue found before, for `commented`.
-  - id: outcome
+  # The thread start returns once T3 accepts it: wait for the assessment to end. This
+  # fails, so the handler notifies, when the thread ends failed or is still going at
+  # WAIT_SEC.
+  - id: done
     depends: [digest]
-    timeout_sec: 4000
+    action: dag.run
+    with:
+      dag: t3-thread-wait
+      params:
+        THREAD_ID: ${THREAD.outputs.THREAD_ID}
+        TIMEOUT_SEC: ${WAIT_SEC}
+        INTERVAL_SEC: ${POLL_SEC}
+    output: DONE
+
+  # Fail unless the thread's DIGEST line matches what Kaizen now holds: no new marked
+  # issue for `nothing`, a new one at that URL for `filed`, and a comment made since the
+  # thread started, on the issue found before, for `commented`.
+  - id: outcome
+    depends: [done]
+    timeout_sec: 300
     env:
       - THREAD_ID: ${THREAD.outputs.THREAD_ID}
       - CREATED: ${THREAD.outputs.CREATED}
       - EXISTING: ${EXISTING}
+      - REPLY_FILE: ${DONE.outputs.REPLY_FILE}
+      - CREATED_AT: ${DONE.outputs.CREATED_AT}
     run: |
       set -euo pipefail
-      deadline=$((SECONDS + ${DIGEST_WAIT_SEC:-3600}))
-      while :; do
-        shown=$(t3 thread show "$THREAD_ID" --messages 1 --json)
-        status=$(jq -r '.thread.status // ""' <<<"$shown")
-        case $status in
-          completed) break ;;
-          failed|error|interrupted|cancelled|stopped)
-            echo "thread $THREAD_ID ended $status: $(jq -r '.error // ""' <<<"$shown")" >&2; exit 1 ;;
-        esac
-        # Running, or waiting on someone: give it until the deadline
-        [ "$SECONDS" -lt "$deadline" ] || { echo "thread $THREAD_ID still ${status:-unknown} at the deadline" >&2; exit 1; }
-        sleep "${DIGEST_POLL_SEC:-30}"
-      done
-      last=$(jq -r '.messages[-1].text // ""' <<<"$shown" | sed -e 's/[[:space:]]*$//' -e '/^$/d' | tail -n 1)
-      created=$(jq -r '.thread.createdAt // ""' <<<"$shown")
+      # The reply is a file, so Dagu never trims or expands it
+      last=$(sed -e 's/[[:space:]]*$//' -e '/^$/d' "$REPLY_FILE" | tail -n 1)
+      created=$CREATED_AT
       fail() { echo "thread $THREAD_ID: $*" >&2; exit 1; }
 
       # Judge the reply by what Kaizen holds, not by what the thread says it did
