@@ -128,6 +128,7 @@ steps:
     timeout_sec: 4000
     env:
       - THREAD_ID: ${THREAD.outputs.THREAD_ID}
+      - CREATED: ${THREAD.outputs.CREATED}
       - EXISTING: ${EXISTING}
     run: |
       set -euo pipefail
@@ -158,13 +159,16 @@ steps:
         "DIGEST: nothing")
           [ "$after" = "$before" ] || fail "says nothing, but issue $after now carries the marker" ;;
         "DIGEST: filed $issues/"*)
-          [ "$before" = none ] || fail "says it filed, but issue $before already existed"
+          [ "$after" != none ] || fail "says '$last', but no issue carries the marker"
+          # A replay reuses the open thread, whose earlier filing is the issue found before
+          [ "$before" = none ] || { [ "$CREATED" = false ] && [ "$after" = "$before" ]; } \
+            || fail "says it filed, but issue $before already existed"
           [ "$last" = "DIGEST: filed $issues/$after" ] || fail "says '$last', but the marked issue is ${after}" ;;
         "DIGEST: commented $issues/"*)
           [ "$before" != none ] && [ "$after" = "$before" ] || fail "says it commented, but the marked issue was $before and is $after"
           url=${last#DIGEST: commented }
           [[ "$url" =~ ^$issues/$before#issuecomment-([0-9]+)$ ]] || fail "comment $url is not on issue $before"
-          comment=$(gh api "repos/wyrd-company/kaizen/issues/comments/${BASH_REMATCH[1]}")
+          comment=$(GH_REPO=wyrd-company/kaizen gh api "repos/wyrd-company/kaizen/issues/comments/${BASH_REMATCH[1]}")
           [ "$(jq -r .issue_url <<<"$comment")" = "https://api.github.com/repos/wyrd-company/kaizen/issues/$before" ] \
             || fail "comment $url is not on issue $before"
           [[ "$(jq -r .created_at <<<"$comment" | cut -c1-19)" > "$(cut -c1-19 <<<"$created")" ]] \

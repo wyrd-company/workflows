@@ -140,6 +140,21 @@ check "a filed issue the lookup confirms succeeds" grep -q 'Result: Succeeded' <
 check "after waiting while the thread ran" test "$(cat "$stub/shows")" -ge 3
 check "without notifying" test ! -e "$stub/notify.log"
 
+REUSE=filed-confirmed run filed-replay "" "  - STUB_T3_REPLY: 'DIGEST: filed https://github.com/wyrd-company/kaizen/issues/40'
+  - STUB_GH_ISSUES: '$filed'"
+check "a replay of that filing succeeds" grep -q 'Result: Succeeded' <<<"$status"
+check "on the same thread" test "$(wc -l <"$stub/starts.log")" -eq 1
+check "without notifying" test ! -e "$stub/notify.log"
+
+run filed-none "" "  - STUB_T3_REPLY: 'DIGEST: filed https://github.com/wyrd-company/kaizen/issues/none'"
+check "a filed URL ending in none, with no marked issue, fails the run" grep -q 'Result: Failed' <<<"$status"
+check "and notifies" grep -q 'agent-release-digest failed for Codex rust-v0.172.0' "$stub/notify.log"
+
+filed41='[{"number": 41, "body": "<!-- release-digest: openai/codex@rust-v0.172.0 -->\nbody"}]'
+run filed-again "" "  - STUB_T3_REPLY: 'DIGEST: filed https://github.com/wyrd-company/kaizen/issues/41'
+  - STUB_GH_ISSUES: '$filed41'"
+check "a new thread that says it filed when the issue already existed fails the run" grep -q 'Result: Failed' <<<"$status"
+
 run filed-unconfirmed "" "  - STUB_T3_REPLY: 'DIGEST: filed https://github.com/wyrd-company/kaizen/issues/40'"
 check "a filed issue with no marker in Kaizen fails the run" grep -q 'Result: Failed' <<<"$status"
 check "and notifies" grep -q 'agent-release-digest failed for Codex rust-v0.172.0' "$stub/notify.log"
