@@ -9,7 +9,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 here="$root/tests/release-watch"
 scratch="$(mktemp -d)"
-trap 'rm -rf "$scratch"' EXIT
+trap '[ -z "${server:-}" ] || kill "$server" 2>/dev/null || true; rm -rf "$scratch"' EXIT
 
 export PATH="$here/stubs:$root/bin:$PATH"
 export RELEASE_WATCH_DAGU=dagu RELEASE_WATCH_DAGU_CONFIG=/dev/null RELEASE_WATCH_WORKSPACE=test
@@ -301,12 +301,10 @@ feed a/b releases n1 v1
 poll
 feed a/b releases n10 n9 n8 n7 n6 n5 n4 n3 n2 n0
 mkdir -p "$dir/api/repos/a/b"
-# api_page PAGE TAG...: one page of the releases listing, and the one-entry page that
-# names its last entry, as the backfill reads to check the boundary
+# api_page PAGE TAG...: one page of the releases listing
 api_page() {
     local page=$1; shift
     releases "$@" >"$dir/api/repos/a/b/releases?per_page=100&page=$page.json"
-    releases "${@: -1}" >"$dir/api/repos/a/b/releases?per_page=1&page=$((page * 100)).json"
 }
 releases() {
     python3 -I -c '
@@ -327,6 +325,35 @@ api_page 2 $(seq -f 'm%g' 100 -1 1)
 RELEASE_WATCH_API_PAGES=2 poll
 check "a gap past the page limit notifies" grep -q "release-watch gap: w.*more than 200 new entries" "$STUB_STATE/notify.log"
 
+# serve DIR: an HTTP API on loopback whose Nth request for a path gets DIR/<path>.N,
+# or the highest N there is: a listing that changes between reads. Sets RELEASE_WATCH_API.
+serve() {
+    python3 -I - "$1" "$dir/port" <<'PY' &
+import http.server, os, re, sys, urllib.parse
+root, portfile = sys.argv[1], sys.argv[2]
+seen = {}
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        name = os.path.join(root, urllib.parse.unquote(self.path).lstrip("/"))
+        n = seen[name] = seen.get(name, 0) + 1
+        have = sorted(int(m.group(1)) for f in os.listdir(os.path.dirname(name))
+                      if (m := re.fullmatch(re.escape(os.path.basename(name)) + r"\.(\d+)", f)))
+        pick = [k for k in have if k <= n] or have[:1]
+        if not pick:
+            self.send_response(404); self.end_headers(); return
+        body = open(f"{name}.{pick[-1]}", "rb").read()
+        self.send_response(200); self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+s = http.server.HTTPServer(("127.0.0.1", 0), H)
+open(portfile, "w").write(str(s.server_port))
+s.serve_forever()
+PY
+    server=$!
+    for _ in $(seq 50); do [ -s "$dir/port" ] && break; sleep 0.1; done
+    export RELEASE_WATCH_API="http://127.0.0.1:$(cat "$dir/port")"
+}
+stop_serving() { kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true; rm -f "$dir/port"; }
+
 new_case gap-drift
 watches <<'EOF2'
 watches:
@@ -335,17 +362,38 @@ EOF2
 feed a/b releases n1 v1
 poll
 feed a/b releases n10 n9 n8 n7 n6 n5 n4 n3 n2 n0
-mkdir -p "$dir/api/repos/a/b"
-# Read as [n200..n101, v2, v1], then n200 is deleted before page 2: v2 moves to
-# position 100, which page 1 already covered, and page 2 holds only v1
-api_page 1 $(seq -f 'n%g' 200 -1 101)
-releases v1 >"$dir/api/repos/a/b/releases?per_page=100&page=2.json"
-releases v2 >"$dir/api/repos/a/b/releases?per_page=1&page=100.json"
+api="$dir/served/repos/a/b"
+mkdir -p "$api"
+# The first read sees page 1 of [n200..n101, v2, v1]; n200 is deleted before its page
+# 2, so v2 moves into page 1, already read, and page 2 holds only v1. Later reads see
+# the listing as it now stands.
+releases $(seq -f 'n%g' 200 -1 101) >"$api/releases?per_page=100&page=1.1"
+releases $(seq -f 'n%g' 199 -1 101) v2 >"$api/releases?per_page=100&page=1.2"
+releases v1 >"$api/releases?per_page=100&page=2.1"
+serve "$dir/served"
 poll
-check "a listing that shifts between pages does not pass as complete" \
-    grep -q "release-watch gap: w.*listing changed between pages 1 and 2" "$STUB_STATE/notify.log"
-check "and reads it again before giving up" \
-    is "$(grep -c "reading the listing again" <<<"$out" || true)" 1
+stop_serving
+check "a release shifted past a page boundary mid-read is still started" \
+    grep -q "^enqueue h $(release-watch run-id w v2)$" "$STUB_STATE/dagu.log"
+check "once the listing holds still for two reads" has "$out" "the listing changed between two reads"
+check "with no gap alert" bash -c "! grep -q gap '$STUB_STATE/notify.log'"
+
+new_case gap-unsettled
+watches <<'EOF2'
+watches:
+  - {name: w, repo: a/b, match: {tag: '^v\d+$'}, run: h}
+EOF2
+feed a/b releases n1 v1
+poll
+feed a/b releases n10 n9 n8 n7 n6 n5 n4 n3 n2 n0
+api="$dir/served/repos/a/b"
+mkdir -p "$api"
+for k in 1 2 3; do releases "x$k" n2 n1 v1 >"$api/releases?per_page=100&page=1.$k"; done
+serve "$dir/served"
+poll
+stop_serving
+check "a listing that changes on every read alerts" \
+    grep -q "release-watch gap: w.*changed on each of 3 reads" "$STUB_STATE/notify.log"
 
 new_case gap-tags
 watches <<'EOF2'
