@@ -308,14 +308,15 @@ api_page() {
     local page=$1; shift
     releases "$@" >"$dir/api/repos/a/b/releases?per_page=100&page=$page.json"
 }
-# releases TAG[@PUBLISHED]...: a releases listing; PUBLISHED is a day, 2026-11-DD
+# releases TAG[@PUBLISHED]...: a releases listing; PUBLISHED is a day, 2026-11-DD, or a
+# day and time, DDTHH:MM:SS
 releases() {
     python3 -I -c '
 import json, sys
 def one(a):
     t, _, day = a.partition("@")
     return {"tag_name": t, "name": t, "html_url": "u/" + t, "prerelease": False, "draft": False,
-            "published_at": f"2026-11-{day}T00:00:00Z" if day else ""}
+            "published_at": ("2026-11-" + day + ("Z" if "T" in day else "T00:00:00Z")) if day else ""}
 print(json.dumps([one(a) for a in sys.argv[1:]]))
 ' "$@"
 }
@@ -488,6 +489,32 @@ jq 'del(.polled_at)' "$dir/before.json" >"$RELEASE_WATCH_STATE/w.json"
 poll
 check "with no time saved for the last poll, nothing is started from the API" is "$(enqueued h)" 0
 check "and the alert says why" grep -q "release-watch gap: w.*no date to start from" "$STUB_STATE/notify.log"
+cp "$dir/before.json" "$RELEASE_WATCH_STATE/w.json"
+: >"$STUB_STATE/dagu.log"
+: >"$STUB_STATE/notify.log"
+rm "$dir/api/repos/a/b/"*
+api_page 1 n3@25 x1@24 v6@23 v4@01
+poll
+check "a whole listing without the last poll's entries starts what matches since that poll" \
+    is "$(enqueued h)" 1
+check "and alerts with what it found, not what it started" \
+    grep -q "release-watch gap: w.*were they deleted? Found 3 published since 2026-11-20T00:00:00Z; those that match are started" "$STUB_STATE/notify.log"
+
+new_case gap-margin
+watches <<'EOF2'
+watches:
+  - {name: w, repo: a/b, match: {tag: '^v\d+$'}, run: h}
+EOF2
+# The watch begins at midnight with ten releases from 22:00; v99, from 21:00, is older
+feed a/b releases c9 c8 c7 c6 c5 c4 c3 c2 c1 c0
+poll
+feed a/b releases n10 n9 n8 n7 n6 n5 n4 n3 n2 n1
+mkdir -p "$dir/api/repos/a/b"
+api_page 1 $(for i in $(seq 10 -1 1); do printf 'n%d@21T00:%02d:00 ' "$i" "$i"; done) v100@21T00:00:30 \
+    $(for i in $(seq 9 -1 0); do printf 'c%d@20T22:%02d:00 ' "$i" "$i"; done) v99@20T21:00:00
+RELEASE_WATCH_NOW=2026-11-21T01:00:00Z poll
+check "a release missed since the last poll starts" grep -q "^enqueue h $(release-watch run-id w v100)$" "$STUB_STATE/dagu.log"
+check "and one from before the watch began does not, though within a day of its last poll" is "$(enqueued h)" 1
 
 new_case gap-tags
 watches <<'EOF2'

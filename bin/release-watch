@@ -321,16 +321,15 @@ def api_list(w, stop=frozenset(), since=None):
 
 
 def cutoff(events, stop, fallback=None):
-    """What a new release was published at or after: the earlier of the earliest of the
-    entries in stop that the listing holds and fallback, the last poll's time less a
-    margin. None when entries in stop are listed but undated: the caller then walks to
-    them instead."""
+    """What a new release was published at or after: the earliest of the entries in stop
+    that the listing holds, or, when it holds none of them, fallback, the last poll's
+    time less a margin. The margin would reach back past the checkpoint, to releases
+    from before the watch began, so it is only a fallback. None when entries in stop are
+    listed but undated: the caller then walks to them instead."""
     if not any(e["TAG"] in stop for e in events):
         return fallback
     times = [e["PUBLISHED_AT"] for e in events if e["TAG"] in stop and e["PUBLISHED_AT"]]
-    if not times:
-        return None
-    return min([min(times)] + ([fallback] if fallback else []))
+    return min(times) if times else None
 
 
 def api_pages(w, stop, fallback=None):
@@ -733,9 +732,9 @@ def backfill_gap(w, seen, candidates, polled_at=None):
     """Nothing the feed held at the last poll is in it now, so entries may have fallen off it.
     seen is that checkpoint, and polled_at when it was taken."""
     log(f"{w['name']}: no entry from the last poll is still in the feed; backfilling from the API")
-    # What was published since the last poll is new, whether or not the checkpoint's
-    # releases are still listed. A day's margin covers clock skew and feed lag; what the
-    # watch has seen is dropped later.
+    # When the checkpoint's releases are gone from the API too, what was published since
+    # the last poll is new. A day's margin covers clock skew and feed lag; what the watch
+    # has seen is dropped later.
     fallback = None
     if w["kind"] == "release" and polled_at:
         fallback = utc(calendar.timegm(time.strptime(polled_at, "%Y-%m-%dT%H:%M:%SZ")) - GAP_MARGIN)
@@ -769,7 +768,7 @@ def backfill_gap(w, seen, candidates, polled_at=None):
         # the whole listing without them is not
         notify(f"release-watch gap: {w['name']}",
                f"{w['repo']}: none of the last poll's entries is in the API's {len(listed)} either; were they "
-               "deleted? " + (f"Started {len(older)} published since {since}." if since else
+               "deleted? " + (f"Found {len(older)} published since {since}; those that match are started." if since else
                               "Nothing was started from the API, as there is no date to start from."))
     elif not complete:
         notify(f"release-watch gap: {w['name']}",
