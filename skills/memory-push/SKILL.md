@@ -27,7 +27,7 @@ Stores are found on every run, never listed: the vault clone (`$VAULT_PATH`, els
 | Commits ahead of its upstream | Pushes them to the upstream branch. Never forced |
 | A rebase conflict | Aborts and leaves the store exactly as it was. The line is `FAILED` and names the files |
 | A merge commit among the commits to replay | The result is compared with a three-way merge of the same commits, because a rebase drops a merge commit's own edits. A difference is `FAILED`, store unchanged: rebase or merge it by hand. Linear commits are not compared |
-| A commit made in the store while the run was updating it | `FAILED` and nothing pushed. The commit stays on the branch, incoming files may show as staged, and the next run replays the commit onto the upstream |
+| A commit made in the store while the run was updating it | `FAILED` and nothing pushed. The commit stays on the branch and incoming files may show as staged: nothing is rolled back, because a rollback races the same writers and can stage the deletion of a note just fetched. The next run replays the commit onto the upstream. If a writer's commit captured a staged incoming file that the upstream has since edited, that retry conflicts and needs a hand |
 | A push the remote refuses, a fetch that fails or hangs | `FAILED` with git's reason. Each network call is bounded (`MEMORY_PUSH_GIT_TIMEOUT`, 120 seconds) |
 | Staged, modified or untracked files | Leaves them alone and counts them in the store's line |
 

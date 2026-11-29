@@ -156,7 +156,7 @@ dirty_note() {
 # there. Nothing in the store changes unless the whole move can be made. Sets tip
 # to the commit the store now holds, which is the one to push.
 rebase_store() {
-    local old target tree conflicts err base expected actual rollback
+    local old target tree conflicts err base expected actual merges
     old=$head_oid target=$upstream_oid
     if [ "$ahead" -eq 0 ]; then
         tip=$target
@@ -187,7 +187,9 @@ rebase_store() {
         # lost by a rebase. Compare with a three-way merge of the same two commits.
         # Only where a merge commit is replayed: a linear replay keeps every change, and
         # the endpoint merge would reject one that skipped a commit already upstream.
-        if [ -n "$(git -C "$store" rev-list --merges --max-count=1 "$target..$old")" ]; then
+        merges=$(git -C "$store" rev-list --merges --max-count=1 "$target..$old" 2>&1) \
+            || { fail "cannot check the commits to replay for merges: $(first_line "$merges"); store unchanged"; return 1; }
+        if [ -n "$merges" ]; then
             base=$(git -C "$store" merge-base "$old" "$target") \
                 && expected=$(git -C "$store" merge-tree --write-tree --merge-base="$base" "$old" "$target" 2>/dev/null | head -n 1) \
                 && actual=$(git -C "$store" rev-parse "$tip^{tree}") \
@@ -207,13 +209,10 @@ rebase_store() {
     # which reads as deleting what was just fetched.
     if ! err=$(git -C "$store" update-ref -m "memory-push: rebase onto $upstream" \
         "refs/heads/$branch" "$tip" "$old" 2>&1); then
-        if [ "$(git -C "$store" rev-parse "refs/heads/$branch" 2>/dev/null)" != "$old" ]; then
-            fail "$branch got a commit during the rebase and was left as it is; nothing was pushed. Incoming files may show as staged until the next run replays that commit"
-        elif rollback=$(git -C "$store" read-tree -m -u "$tip" "$old" 2>&1); then
-            fail "$branch could not be updated, and the work tree was put back: $(first_line "$err")"
-        else
-            fail "$branch could not be updated and the work tree could not be put back ($(first_line "$rollback")); incoming files show as staged until the next run settles them: $(first_line "$err")"
-        fi
+        # Left as it is, not rolled back: putting the work tree back would race the same
+        # writers, and a deletion staged by a blind rollback is worse than the incoming
+        # files that stay staged. The next run settles them.
+        fail "$branch was not updated ($(first_line "$err")); a commit made during the run stays on the branch, nothing was pushed, and incoming files may show as staged until the next run"
         return 1
     fi
 }
@@ -276,7 +275,8 @@ process_store() {
         else
             rebase_store || return
             rebased_note="rebased onto $behind new"
-            ahead=$(git -C "$store" rev-list --count "$upstream..$tip")
+            ahead=$(git -C "$store" rev-list --count "$upstream_oid..$tip") \
+                || { fail "cannot count the commits to push after the rebase"; return; }
         fi
     fi
     if [ "$ahead" -gt 0 ]; then

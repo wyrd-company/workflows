@@ -29,6 +29,11 @@ if [ -n "\${RACE_STORE:-}" ] && [ -e "\${RACE_FLAG:-/nonexistent}" ] && [[ "\$*"
     "$real_git" -C "\$RACE_STORE" add .mnemonic/notes/meanwhile.md
     "$real_git" -C "\$RACE_STORE" commit --quiet -m "remember: written meanwhile"
 fi
+# A git command that fails, to prove the script stops instead of reading its empty output
+if [ -n "\${FAIL_GIT_MATCH:-}" ] && [[ "\$*" == *"\$FAIL_GIT_MATCH"* ]]; then
+    echo "fatal: injected failure" >&2
+    exit 128
+fi
 exec "$real_git" "\$@"
 WRAP
 chmod +x "$stubs/git"
@@ -322,9 +327,10 @@ export RACE_STORE="$w" RACE_FLAG="$dir/race.flag"
 run
 unset RACE_STORE RACE_FLAG
 check "the run fails rather than moving past the new commit" is "$rc" 1
-check "says the branch got a commit" has "got a commit during the rebase"
+check "says the branch was not updated" has "was not updated"
 check "the commit is still on the branch" bash -c "git -C '$w' log --format=%s | grep -Fq 'written meanwhile'"
 check "nothing was pushed" is "$(head_of "$remote" alpha)" "$(git -C "$w" rev-parse origin/alpha)"
+check "no deletion is staged" bash -c "! git -C '$w' status --porcelain | grep -Eq '^(D| D|.D)'"
 run
 check "the next run succeeds" is "$rc" 0
 check "and the commit reaches the remote with the upstream's note" bash -c "git --git-dir='$remote' log alpha --format=%s | grep -Fq 'written meanwhile' && git --git-dir='$remote' ls-tree -r --name-only alpha | grep -Fq remote.md"
@@ -335,7 +341,7 @@ new_case already-upstream alpha
 w="$dir/alpha/memory"
 commit "$w" .mnemonic/notes/shared.md "shared" "remember: shared"
 commit "$w" .mnemonic/notes/local.md local "remember: local"
-upstream_commit alpha .mnemonic/notes/shared.md "shared" "remember: shared"
+upstream_commit alpha .mnemonic/notes/shared.md "shared" "remember: shared, as upstream wrote it"
 git -C "$dir/other" pull --quiet --rebase origin alpha 2>/dev/null || true
 commit "$dir/other" .mnemonic/notes/shared.md "shared, edited" "update: shared edited" alpha
 run
@@ -356,7 +362,24 @@ commit "$w" .mnemonic/notes/unrelated.md unrelated "remember: unrelated clone"
 run
 check "the folder is skipped as not a worktree of the bare clone" line_has "$dir/alpha/memory" "is not a worktree of"
 check "the unrelated clone's commit was not pushed" bash -c "! git --git-dir='$remote' log alpha --format=%s | grep -Fq 'unrelated clone'"
-check "the help does not claim a dry run changes nothing" bash -c "! memory-push --help | grep -Fq 'changes nothing'"
+check "the help says the fetch updates remote-tracking refs, not that nothing changes" \
+    bash -c "h=\$(memory-push --help) && grep -Fq 'remote-tracking refs' <<<\"\$h\" && ! grep -Fq 'changes nothing' <<<\"\$h\""
+
+# --- a git command that fails mid-update stops the store, never reads as success
+new_case injected alpha
+w="$dir/alpha/memory"
+commit "$w" .mnemonic/notes/local.md local "remember: local"
+upstream_commit alpha .mnemonic/notes/remote.md remote "remember: remote"
+before=$(store_head "$w")
+FAIL_GIT_MATCH="rev-list --merges" run
+check "a failed merge query fails the store" has "cannot check the commits to replay for merges"
+check "exit 1" is "$rc" 1
+check "the store is unchanged" is "$(store_head "$w")" "$before"
+check "nothing was pushed" bash -c "! git --git-dir='$remote' log alpha --format=%s | grep -Fq 'remember: local'"
+FAIL_GIT_MATCH="rev-list --count" run
+check "a failed count after the rebase fails the store" has "cannot count the commits to push after the rebase"
+check "and exits 1" is "$rc" 1
+check "without pushing" bash -c "! git --git-dir='$remote' log alpha --format=%s | grep -Fq 'remember: local'"
 
 # --- a merge commit's own changes are not lost --------------------------------
 new_case merge alpha
