@@ -433,7 +433,10 @@ check("the token is minted for $GH_LOGIN in the workspace's organisation",
 e.pop("GH_LOGIN")
 r = subprocess.run([BIN, "add", "https://github.com/acme/tool/issues/8", "--project", "/x", "--operator", OP],
                    capture_output=True, text=True, env=e)
-check("without $GH_LOGIN no token is minted", r.returncode == 1 and "GH_LOGIN" in r.stderr)
+with open(f"{c.dir}/gh-args") as f:
+    args = f.read().splitlines()[-1].split()
+check("without $GH_LOGIN the identity is left to gh to infer",
+      args == ["vault-agent-app-token", "--repo", "acme-fork/workflows"])
 r = c.run("add", "https://example.com/a/b/issues/1", "--project", "/x", "--operator", OP)
 check("other URLs are refused", r.returncode == 1)
 with open(c.env["UPSTREAM_WATCHES"], "w") as f:

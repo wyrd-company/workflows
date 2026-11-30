@@ -209,17 +209,16 @@ _token = None
 
 def token():
     """An installation token for $GH_LOGIN, the app identity gh mints for: in Dagu, the
-    automation app the base env names. It reads public repositories outside our
+    automation app the base env names, and in an agent's shell, the one gh infers. It reads public repositories outside our
     installations, so no call is anonymous."""
     global _token
     if _token is None:
         cmd = os.environ.get("UPSTREAM_WATCH_TOKEN_CMD", "").split()
         if not cmd:
+            # Without $GH_LOGIN the extension infers the identity, as in an agent's shell
             login = os.environ.get("GH_LOGIN", "")
-            if not login:
-                raise Fail("cannot mint a GitHub token: $GH_LOGIN names no app identity")
-            cmd = ["gh", "vault-agent-app-token", "--login", login,
-                   "--repo", f"{workspace_orgs()[0]}/workflows"]
+            cmd = ["gh", "vault-agent-app-token"] + (["--login", login] if login else []) + [
+                "--repo", f"{workspace_orgs()[0]}/workflows"]
         out = subprocess.run(cmd, capture_output=True, text=True)
         if out.returncode != 0 or not out.stdout.strip():
             raise Fail(f"cannot mint a GitHub token: {out.stderr.strip() or out.returncode}")
