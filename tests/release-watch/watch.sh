@@ -99,6 +99,37 @@ t3_watch='watches:
 
 # --- the watch list -----------------------------------------------------------
 
+new_case missing-watches
+export RELEASE_WATCH_TROWEL_CONFIG="$dir/trowel/config.yml"
+mkdir -p "$dir/trowel/conf.d"
+snippet="$dir/trowel/conf.d/50-release-watch.yml"
+printf 'subjects: []\n' >"$dir/before"
+cp "$dir/before" "$snippet"
+for cmd in poll trowel; do
+    rc=0; out=$(release-watch "$cmd" 2>&1) || rc=$?
+    check "$cmd succeeds without a watch list" is "$rc" 0
+    check "$cmd produces no output without a watch list" is "$out" ""
+done
+check "no watch list leaves poll state absent" test ! -e "$RELEASE_WATCH_STATE"
+check "no watch list enqueues nothing" test ! -s "$STUB_STATE/dagu.log"
+check "no watch list leaves the Trowel snippet intact" cmp -s "$snippet" "$dir/before"
+rc=0; out=$(release-watch check 2>&1) || rc=$?
+check "check still reports a missing watch list" is "$rc" 1
+check "check names the missing list" has "$out" "no watch list at $RELEASE_WATCHES"
+
+case_name=malformed-watches
+for malformed in 'watches: [' 'watches: {}' '[]'; do
+    printf '%s\n' "$malformed" >"$RELEASE_WATCHES"
+    for cmd in poll trowel; do
+        rc=0; out=$(release-watch "$cmd" 2>&1) || rc=$?
+        check "$cmd rejects $malformed" is "$rc" 1
+        check "$cmd names the malformed list" has "$out" "$RELEASE_WATCHES"
+    done
+done
+check "a malformed list leaves poll state absent" test ! -e "$RELEASE_WATCH_STATE"
+check "a malformed list enqueues nothing" test ! -s "$STUB_STATE/dagu.log"
+check "a malformed list leaves the Trowel snippet intact" cmp -s "$snippet" "$dir/before"
+
 new_case check
 echo "$t3_watch" | watches
 check "a valid list passes" release-watch check
