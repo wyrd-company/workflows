@@ -322,6 +322,19 @@ check("a change on a later timeline page alone is noticed", len(q) == 1 and "oth
 c.run("poll")
 check("and is reported once", len(c.enqueued()) == 1)
 
+c = Case("full-timeline-page")
+c.timeline = [comment(200 + i, "maintainer", f"old {i}", "MEMBER") for i in range(100)]
+c.publish()
+c.add()
+c.timeline.append({"event": "cross-referenced", "actor": {"login": "someone"}, "created_at": "2026-11-21T00:00:00Z",
+                   "source": {"issue": {"html_url": "https://github.com/other/repo/issues/5"}}})
+c.publish()  # entry 101 starts page 2; page 1 is unchanged
+c.run("poll")
+q = c.enqueued()
+check("an entry that starts a new timeline page is noticed", len(q) == 1 and "other/repo/issues/5" in q[0]["CHANGES"])
+c.run("poll")
+check("and is reported once", len(c.enqueued()) == 1)
+
 c = Case("revert")
 c.add()
 Fake.editor = {"login": "maintainer"}

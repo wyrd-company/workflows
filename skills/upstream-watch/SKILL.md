@@ -47,7 +47,7 @@ An open item is read every 15 minutes, and a closed one once a day. After an ite
 
 ## Cost and identity
 
-Requests use the `wyrd-automation[bot]` installation token from `gh vault-agent-app-token`. It reads public repositories outside our installations, with 12,500 requests an hour. Each poll of an unchanged item makes two conditional requests: the item, and the last page of its timeline, where a cross-reference shows without changing the item. A pull request adds three more: the pull request, and its head's check runs and commit statuses. GitHub does not count an unchanged answer against the limit. When something changed, the poll reads the item's whole timeline once.
+Requests use the `wyrd-automation[bot]` installation token from `gh vault-agent-app-token`. It reads public repositories outside our installations, with 12,500 requests an hour. Each poll of an unchanged item makes two conditional requests: the item, and the page of its timeline where the next entry would land, where a cross-reference shows without changing the item. After a full page of 100, that is the empty page after it. A pull request adds three more: the pull request, and its head's check runs and commit statuses. GitHub does not count an unchanged answer against the limit. When something changed, the poll reads the item's whole timeline once.
 
 ## Running and fixing
 
@@ -65,4 +65,4 @@ Requests use the `wyrd-automation[bot]` installation token from `gh vault-agent-
 
 ## Tests
 
-`tests/upstream-watch/watch.py` runs `upstream-watch` against a fake GitHub API on localhost, with Dagu stubbed. It covers each kind of change, each request changing on its own, the commenter filter and quotes, own activity and pushes, unsafe text, a repeat poll with no change, an edit back to an earlier text, more than 30 changes, including a push and an edit, a change on a later timeline page, failed enqueues and a crash after Dagu accepts a run, the daily poll of closed items, a watch ending and an item reopening, and pull request reviews, checks, statuses and conflicts. `UPSTREAM_WATCH_BIN` runs the tests against another copy of the script.
+`tests/upstream-watch/watch.py` runs `upstream-watch` against a fake GitHub API on localhost, with Dagu stubbed. It covers each kind of change, each request changing on its own, the commenter filter and quotes, own activity and pushes, unsafe text, a repeat poll with no change, an edit back to an earlier text, more than 30 changes, including a push and an edit, a change on a later timeline page and one that starts a new page, failed enqueues and a crash after Dagu accepts a run, the daily poll of closed items, a watch ending and an item reopening, and pull request reviews, checks, statuses and conflicts. `UPSTREAM_WATCH_BIN` runs the tests against another copy of the script.

@@ -448,7 +448,9 @@ def observe(w, st):
                      "kind": "pull" if issue.get("pull_request") else "issue",
                      "author": (issue.get("user") or {}).get("login", ""),
                      "body_hash": hashlib.sha256((issue.get("body") or "").encode()).hexdigest()})
-    # The timeline lists oldest first, so its last page is where anything new appears
+    # The timeline lists oldest first, so the page where the next entry would land is where
+    # anything new appears: past a full last page, that is the empty page after it. A 304
+    # carries no Link header, so a full last page asked again would not show a new page.
     page = int(old.get("timeline_page") or 1)
     _, nxt = ask(f"timeline:{page}", f"/repos/{o}/{r}/issues/{n}/timeline?per_page=100&page={page}")
     changed = changed or bool(nxt)
@@ -466,7 +468,7 @@ def observe(w, st):
         return info, None
     url = info["url"]
     timeline = api_all(f"/repos/{o}/{r}/issues/{n}/timeline")
-    info["timeline_page"] = max(1, -(-len(timeline) // 100))
+    info["timeline_page"] = len(timeline) // 100 + 1
     review_comments = api_all(f"/repos/{o}/{r}/pulls/{n}/comments") if info["kind"] == "pull" else []
     changes = candidates(w, url, timeline, review_comments)
     if info["kind"] == "pull":
