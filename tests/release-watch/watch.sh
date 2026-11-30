@@ -110,8 +110,12 @@ for cmd in poll trowel; do
     check "$cmd succeeds without a watch list" is "$rc" 0
     check "$cmd produces no output without a watch list" is "$out" ""
 done
+rc=0; out=$(REPO=wyrd-company/trowel TAG=v1 DRAFT=false release-watch route 2>&1) || rc=$?
+check "route succeeds without a watch list" is "$rc" 0
+check "route produces no output without a watch list" is "$out" ""
 check "no watch list leaves poll state absent" test ! -e "$RELEASE_WATCH_STATE"
 check "no watch list enqueues nothing" test ! -s "$STUB_STATE/dagu.log"
+check "no watch list sends no notifications" test ! -s "$STUB_STATE/notify.log"
 check "no watch list leaves the Trowel snippet intact" cmp -s "$snippet" "$dir/before"
 rc=0; out=$(release-watch check 2>&1) || rc=$?
 check "check still reports a missing watch list" is "$rc" 1
@@ -129,6 +133,16 @@ done
 check "a malformed list leaves poll state absent" test ! -e "$RELEASE_WATCH_STATE"
 check "a malformed list enqueues nothing" test ! -s "$STUB_STATE/dagu.log"
 check "a malformed list leaves the Trowel snippet intact" cmp -s "$snippet" "$dir/before"
+
+case_name=empty-watches
+for empty in 'watches:' 'watches: null'; do
+    printf '%s\n' "$empty" >"$RELEASE_WATCHES"
+    cp "$dir/before" "$snippet"
+    check "poll succeeds with $empty" release-watch poll
+    check "trowel succeeds with $empty" release-watch trowel
+    check "trowel removes the snippet with $empty" test ! -e "$snippet"
+done
+check "an empty list enqueues nothing" test ! -s "$STUB_STATE/dagu.log"
 
 new_case check
 echo "$t3_watch" | watches

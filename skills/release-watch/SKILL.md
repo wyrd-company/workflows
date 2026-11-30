@@ -28,9 +28,10 @@ toha apply /workflows/main/skills/release-watch <worktree> --trust
 ```
 
 The template adds an empty `release-watches.yml` and `wiki/release-watch.md`.
-Merge them like any local workflow change. The standard scheduler skips polling
-and Trowel updates when the watch list is absent. A malformed watch list fails
-the run. To remove an existing Trowel relay, keep the file and set `watches: []`.
+Merge them like any local workflow change. When the watch list is absent, the
+standard scheduler skips polling and Trowel updates, and webhook routing does
+nothing. A malformed watch list fails the run. To remove an existing Trowel
+relay, keep the file and set `watches: []`.
 
 ## Add a watch
 

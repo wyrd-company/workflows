@@ -12,7 +12,7 @@ Usage:
 
 The watch list is YAML, by default /workflows/local/release-watches.yml; the
 skill skills/release-watch/SKILL.md documents its fields. With no watch list,
-poll and trowel exit successfully without doing any work. Each match enqueues
+poll, route and trowel exit successfully without doing any work. Each match enqueues
 the watch's handler DAG with a fixed run ID, rw-<watch>-<tag>-<hash>. Dagu refuses
 an ID it already has, so a tag reaches a handler once, whichever source saw it
 first. A tag is recorded as delivered only after Dagu accepts or refuses the ID.
@@ -106,7 +106,9 @@ def load_watches(*, allow_missing=False):
         return []
     if not isinstance(doc, dict):
         raise Fail(f"{path}: watch list must be a mapping")
-    watches = doc.get("watches", [])
+    watches = doc.get("watches")
+    if watches is None:
+        return []
     if not isinstance(watches, list):
         raise Fail(f"{path}: watches must be a list")
     seen, result, errors = set(), [], []
@@ -811,8 +813,11 @@ def cmd_route(dry_run):
     if os.environ.get("DRAFT") == "true":
         print(f"{repo} {tag}: draft, ignored")
         return
+    watch_list = load_watches(allow_missing=True)
+    if watch_list is None:
+        return
     pre = os.environ.get("PRERELEASE", "")
-    watches = [w for w in load_watches()
+    watches = [w for w in watch_list
                if "webhook" in w["source"] and w["repo"].lower() == repo.lower()]
     if not watches:
         print(f"{repo} {tag}: no webhook watch")
