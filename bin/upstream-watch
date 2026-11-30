@@ -449,8 +449,8 @@ def observe(w, st):
                      "author": (issue.get("user") or {}).get("login", ""),
                      "body_hash": hashlib.sha256((issue.get("body") or "").encode()).hexdigest()})
     # The timeline lists oldest first, so its last page is where anything new appears
-    page = int(st.get("timeline_page") or 1)
-    _, nxt = ask("timeline", f"/repos/{o}/{r}/issues/{n}/timeline?per_page=100&page={page}")
+    page = int(old.get("timeline_page") or 1)
+    _, nxt = ask(f"timeline:{page}", f"/repos/{o}/{r}/issues/{n}/timeline?per_page=100&page={page}")
     changed = changed or bool(nxt)
     pull = None
     if info.get("kind") == "pull":
@@ -561,7 +561,7 @@ def poll_one(w, dry_run):
     at = now()
     if st and st.get("ended"):
         return None
-    if st and (st.get("info") or {}).get("state") == "closed" and not st.get("pending"):
+    if st and (st.get("info") or {}).get("state") == "closed" and not (st.get("pending") or st.get("overflow")):
         last = parse_time(st.get("last_poll"))
         every = int(env("UPSTREAM_WATCH_CLOSED_EVERY", str(DAY)))
         if last and (at - last).total_seconds() < every:
@@ -586,7 +586,7 @@ def poll_one(w, dry_run):
         error = enqueue(w, st["pending"], dry_run)
         if error:
             return failed(error)
-        seen.update(st.pop("pending")["keys"])
+        st.pop("pending")
         st.setdefault("info", {})["last_change"] = iso(at)
     info, changes = observe(w, st)
     tags = info.pop("etags")
@@ -598,26 +598,30 @@ def poll_one(w, dry_run):
             todo = []
         else:
             todo = [c for c in fresh if relevant(w, info["role"], c, own)]
-        keep = {c["key"] for c in todo[SUMMARY_LINES:]}
-        seen.update(c["key"] for c in fresh if c["key"] not in keep)
-        todo = todo[:SUMMARY_LINES]
-        if keep:
-            # Too many for one run: the rest go next poll, which must read the item again
-            tags = {}
-        if todo:
-            b = batch(w, info, todo)
-            seen.difference_update(b["keys"])
-            st["pending"] = b
-            st.update({"info": info, "etags": tags, "url": w["url"]})
-            save()
-            error = enqueue(w, b, dry_run)
-            if error:
-                return failed(error)
-            seen.update(st.pop("pending")["keys"])
-            info["last_change"] = iso(at)
+        seen.update(c["key"] for c in fresh)
+    else:
+        todo = []
+    # Changes beyond one run's worth wait in state for the next poll, saved with the
+    # baseline they were found against, since some (a push, an edit) are not found again
+    queued = {c["key"] for c in todo}
+    todo = [c for c in st.get("overflow") or [] if c["key"] not in queued] + todo
+    st["overflow"] = [dict(c, body="") for c in todo[SUMMARY_LINES:]]
+    todo = todo[:SUMMARY_LINES]
+    if not st["overflow"]:
+        st.pop("overflow")
+    if todo:
+        b = batch(w, info, todo)
+        st["pending"] = b
+        st.update({"info": info, "etags": tags, "url": w["url"]})
+        save()
+        error = enqueue(w, b, dry_run)
+        if error:
+            return failed(error)
+        st.pop("pending")
+        info["last_change"] = iso(at)
     st.update({"url": w["url"], "info": info, "etags": tags, "last_poll": iso(at)})
     st.pop("error", None)
-    if ended(info, at):
+    if not st.get("overflow") and ended(info, at):
         st["ended"] = iso(at)
         print(f"{w['key']}: closed and quiet; watch ended")
     save()

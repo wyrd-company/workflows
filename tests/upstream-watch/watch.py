@@ -25,19 +25,29 @@ class Fake(http.server.BaseHTTPRequestHandler):
     editor = None
 
     def do_GET(self):
-        path = self.path.split("?")[0]
+        path, _, query = self.path.partition("?")
         Fake.hits.append(path)
         if path not in Fake.routes:
             self.send_response(404)
             self.end_headers()
             return
-        body = json.dumps(Fake.routes[path]).encode()
+        data = Fake.routes[path]
+        link = None
+        if path.endswith("/timeline"):
+            q = dict(p.split("=") for p in query.split("&") if "=" in p)
+            page, size = int(q.get("page", 1)), int(q.get("per_page", 30))
+            if page * size < len(data):
+                link = f'<http://{self.headers["Host"]}{path}?per_page={size}&page={page + 1}>; rel="next"'
+            data = data[(page - 1) * size:page * size]
+        body = json.dumps(data).encode()
         etag = '"' + hashlib.sha256(body).hexdigest()[:16] + '"'
         if self.headers.get("If-None-Match") == etag:
             self.send_response(304)
             self.end_headers()
             return
         self.send_response(200)
+        if link:
+            self.send_header("Link", link)
         self.send_header("ETag", etag)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -298,6 +308,20 @@ c.run("poll")
 q = c.enqueued()
 check("a cross-reference alone is noticed", len(q) == 1 and "other/repo/issues/3" in q[0]["CHANGES"])
 
+c = Case("long-timeline")
+for i in range(100):
+    c.timeline.append(comment(200 + i, "maintainer", f"old {i}", "MEMBER"))
+c.publish()
+c.add()
+c.timeline.append({"event": "cross-referenced", "actor": {"login": "someone"}, "created_at": "2026-11-21T00:00:00Z",
+                   "source": {"issue": {"html_url": "https://github.com/other/repo/issues/4"}}})
+c.publish()  # only page 2 of the timeline changes
+c.run("poll")
+q = c.enqueued()
+check("a change on a later timeline page alone is noticed", len(q) == 1 and "other/repo/issues/4" in q[0]["CHANGES"])
+c.run("poll")
+check("and is reported once", len(c.enqueued()) == 1)
+
 c = Case("revert")
 c.add()
 Fake.editor = {"login": "maintainer"}
@@ -452,6 +476,23 @@ q = c.enqueued()
 check("a merge is a change", len(q) == 6 and "merged by @maintainer" in q[5]["CHANGES"])
 r = c.run("poll", now="2026-12-06T00:00:00Z")
 check("a merged pull request quiet for 14 days ends", c.state().get("ended"))
+
+c = Case("mixed-overflow", kind="pull")
+c.add()
+for i in range(30):
+    c.timeline.append(comment(300 + i, "maintainer", f"note {i}", "MEMBER", "2026-11-21T00:00:00Z"))
+c.pull["head"]["sha"] = "e" * 40
+c.commits["e" * 40] = {"author": {"login": "maintainer"}, "committer": {"login": "maintainer"}}
+c.issue["body"] = "edited by them"
+Fake.editor = {"login": "maintainer"}
+c.touch()
+c.run("poll")
+c.run("poll")
+c.run("poll")
+q = c.enqueued()
+rest = q[1]["CHANGES"] if len(q) > 1 else ""
+check("a push and an edit beyond one run are delivered in the next", len(q) == 2 and q[0]["COUNT"] == "30"
+      and "new commits on the head branch" in rest and "description edited" in rest)
 
 server.shutdown()
 print(f"{checks - failures}/{checks} checks passed")

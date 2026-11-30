@@ -70,7 +70,9 @@ proposed-design:
     event ID, review ID, head commit, the set of check results, or the
     description's hash and update time. Up to 30 keys not yet seen that pass
     the role filter go into one `dagu enqueue` of
-    `sub-dags/upstream-watch-handle.yml`. The batch is saved as pending
+    `sub-dags/upstream-watch-handle.yml`. Any more are saved in state with
+    the baseline they were found against, and go first in the next poll's
+    run. The batch is saved as pending
     first, and replayed under the same run ID until Dagu has it. Once it
     does, its keys are recorded as seen.
   layout: |
