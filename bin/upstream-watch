@@ -31,7 +31,6 @@ URL_RE = re.compile(
     r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(issues|pull)/(\d+)(?:[/?#].*)?$")
 LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 MEMBERS = {"OWNER", "MEMBER", "COLLABORATOR"}
-OWN_ORGS = {"wyrd-company"}
 HANDLER_DAG = "/workflows/main/sub-dags/upstream-watch-handle.yml"
 USER_AGENT = "upstream-watch (workflows)"
 DAY = 86400
@@ -106,12 +105,32 @@ def list_path():
     return env("UPSTREAM_WATCHES", "/workflows/local/upstream-watches.yml")
 
 
+def workspace_orgs():
+    """(org, upstream org): the workspace's own organisation and, on a fork, the one it
+    forks. From the workspace config, with $ORG for a container that has none."""
+    path = env("UPSTREAM_WATCH_WORKSPACE_CONFIG", "/etc/workspace/config.yml")
+    org = upstream = ""
+    if os.path.exists(path):
+        out = subprocess.run(["yq", "-o=json", "[.org, .upstream_org]", path], capture_output=True, text=True)
+        if out.returncode != 0:
+            raise Fail(f"cannot read {path}: {out.stderr.strip()}")
+        org, upstream = [v.strip() if isinstance(v, str) else "" for v in json.loads(out.stdout)]
+    org = org or os.environ.get("ORG", "").strip()
+    if not org:
+        raise Fail(f"cannot tell which organisation is ours: no org in {path} and no $ORG")
+    return org, upstream
+
+
+def own_orgs():
+    return {o.lower() for o in workspace_orgs() if o}
+
+
 def parse_url(url):
     m = URL_RE.match(url.strip())
     if not m:
         raise Fail(f"not a GitHub issue or pull request URL: {url}")
     owner, repo, _, number = m.groups()
-    if owner.lower() in OWN_ORGS:
+    if owner.lower() in own_orgs():
         raise Fail(f"{owner} is ours: T3's pull request watcher and our webhooks cover it")
     return owner, repo, int(number)
 
@@ -189,13 +208,19 @@ _token = None
 
 
 def token():
-    """An installation token for the automation app. It reads public repositories
-    outside our installations, so no call is anonymous."""
+    """An installation token for $GH_LOGIN, the app identity gh mints for: in Dagu, the
+    automation app the base env names. It reads public repositories outside our
+    installations, so no call is anonymous."""
     global _token
     if _token is None:
-        cmd = env("UPSTREAM_WATCH_TOKEN_CMD",
-                  "gh vault-agent-app-token --login wyrd-automation[bot] --repo wyrd-company/workflows")
-        out = subprocess.run(cmd.split(), capture_output=True, text=True)
+        cmd = os.environ.get("UPSTREAM_WATCH_TOKEN_CMD", "").split()
+        if not cmd:
+            login = os.environ.get("GH_LOGIN", "")
+            if not login:
+                raise Fail("cannot mint a GitHub token: $GH_LOGIN names no app identity")
+            cmd = ["gh", "vault-agent-app-token", "--login", login,
+                   "--repo", f"{workspace_orgs()[0]}/workflows"]
+        out = subprocess.run(cmd, capture_output=True, text=True)
         if out.returncode != 0 or not out.stdout.strip():
             raise Fail(f"cannot mint a GitHub token: {out.stderr.strip() or out.returncode}")
         _token = out.stdout.strip()

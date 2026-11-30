@@ -24,8 +24,9 @@ background:
 design-challenges:
   Q01: >-
     How the watcher authenticates. Settled by test: an installation token of
-    our automation app (`wyrd-automation[bot]`, minted by
-    `gh vault-agent-app-token`) reads public repositories outside our
+    our automation app (`wyrd-automation[bot]` in Wyrd Company, minted by
+    `gh vault-agent-app-token` for `$GH_LOGIN`, which the Dagu base env sets,
+    against the workspace organisation) reads public repositories outside our
     installations at 12,500 requests an hour, and conditional requests work.
     No new credential is needed and no call is anonymous.
   Q02: >-

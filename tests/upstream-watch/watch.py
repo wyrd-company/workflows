@@ -112,7 +112,10 @@ class Case:
         self.statuses = []
         self.commits = {}
         self.publish()
+        with open(f"{self.dir}/workspace.yml", "w") as f:
+            f.write("org: acme-fork\nupstream_org: acme-up\n")
         self.env = dict(os.environ, UPSTREAM_WATCH_API=API, UPSTREAM_WATCH_TOKEN_CMD="echo test-token",
+                        UPSTREAM_WATCH_WORKSPACE_CONFIG=f"{self.dir}/workspace.yml",
                         UPSTREAM_WATCHES=f"{self.dir}/upstream-watches.yml",
                         UPSTREAM_WATCH_STATE=f"{self.dir}/state",
                         UPSTREAM_WATCH_DAGU=f"{self.dir}/dagu", UPSTREAM_WATCH_DAGU_CONFIG="/dev/null",
@@ -403,8 +406,34 @@ check("remove drops the entry and state", r.returncode == 0 and json.loads(liste
       and not os.path.exists(f"{c.dir}/state/acme_tool_7.json"))
 
 c = Case("validation")
-r = c.run("add", "https://github.com/wyrd-company/workflows/issues/30", "--project", "/x", "--operator", OP)
-check("our own repositories are refused", r.returncode == 1 and "ours" in r.stderr)
+r = c.run("add", "https://github.com/acme-fork/workflows/issues/30", "--project", "/x", "--operator", OP)
+check("the workspace's own organisation is refused", r.returncode == 1 and "ours" in r.stderr)
+r = c.run("add", "https://github.com/Acme-Up/workflows/pull/3", "--project", "/x", "--operator", OP)
+check("the organisation a fork forks is refused", r.returncode == 1 and "ours" in r.stderr)
+e = dict(c.env, UPSTREAM_WATCH_WORKSPACE_CONFIG=f"{c.dir}/none.yml", ORG="acme-env")
+r = subprocess.run([BIN, "add", "https://github.com/acme-env/x/issues/1", "--project", "/x", "--operator", OP],
+                   capture_output=True, text=True, env=e)
+check("without a workspace config, $ORG is ours", r.returncode == 1 and "ours" in r.stderr)
+e.pop("ORG")
+r = subprocess.run([BIN, "add", "https://github.com/acme/tool/issues/7", "--project", "/x", "--operator", OP],
+                   capture_output=True, text=True, env=e)
+check("with neither, nothing is added", r.returncode == 1 and "organisation" in r.stderr)
+
+c = Case("token")
+with open(f"{c.dir}/gh", "w") as f:
+    f.write(f"#!/bin/sh\necho \"$*\" >> {c.dir}/gh-args\necho test-token\n")
+os.chmod(f"{c.dir}/gh", 0o755)
+e = dict(c.env, UPSTREAM_WATCH_TOKEN_CMD="", GH_LOGIN="acme-bot[bot]", PATH=f"{c.dir}:" + os.environ["PATH"])
+r = subprocess.run([BIN, "add", c.issue["html_url"], "--project", "/x", "--operator", OP],
+                   capture_output=True, text=True, env=e)
+with open(f"{c.dir}/gh-args") as f:
+    args = f.read().split()
+check("the token is minted for $GH_LOGIN in the workspace's organisation",
+      r.returncode == 0 and args == ["vault-agent-app-token", "--login", "acme-bot[bot]", "--repo", "acme-fork/workflows"])
+e.pop("GH_LOGIN")
+r = subprocess.run([BIN, "add", "https://github.com/acme/tool/issues/8", "--project", "/x", "--operator", OP],
+                   capture_output=True, text=True, env=e)
+check("without $GH_LOGIN no token is minted", r.returncode == 1 and "GH_LOGIN" in r.stderr)
 r = c.run("add", "https://example.com/a/b/issues/1", "--project", "/x", "--operator", OP)
 check("other URLs are refused", r.returncode == 1)
 with open(c.env["UPSTREAM_WATCHES"], "w") as f:
