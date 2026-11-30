@@ -1,0 +1,41 @@
+# Issues and pull requests this workspace raised outside Wyrd Company. upstream-watch
+# polls them (standard-upstream-watch, every 15 minutes) and starts a thread in `project`
+# when one changes. Add and remove entries with `upstream-watch add|remove`, then commit.
+# See /workflows/main/skills/upstream-watch/SKILL.md.
+watches:
+  - url: https://github.com/agynio/gh-pr-review/issues/30
+    project: /workspace/kaizen
+    operator: boblangley
+    added: "2026-11-30"
+  - url: https://github.com/agynio/gh-pr-review/issues/31
+    project: /workspace/kaizen
+    operator: boblangley
+    added: "2026-11-30"
+  - url: https://github.com/agynio/gh-pr-review/issues/32
+    project: /workspace/kaizen
+    operator: boblangley
+    added: "2026-11-30"
+  - url: https://github.com/antopolskiy/kanban-md/issues/42
+    project: /workspace/kaizen
+    operator: boblangley
+    added: "2026-11-30"
+  - url: https://github.com/danielmarbach/mnemonic/issues/417
+    project: /workspace/kaizen
+    operator: boblangley
+    added: "2026-11-30"
+  - url: https://github.com/danielmarbach/mnemonic/issues/418
+    project: /workspace/kaizen
+    operator: boblangley
+    added: "2026-11-30"
+  - url: https://github.com/npm/cli/issues/10386
+    project: /workspace/kaizen
+    operator: boblangley
+    added: "2026-11-30"
+  - url: https://github.com/anthropics/claude-code/issues/96852
+    project: /workspace/kaizen
+    operator: boblangley
+    added: "2026-11-30"
+  - url: https://github.com/charmbracelet/ssh/issues/61
+    project: /workspace/kaizen
+    operator: boblangley
+    added: "2026-11-30"
