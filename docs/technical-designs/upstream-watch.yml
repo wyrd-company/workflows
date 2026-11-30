@@ -60,15 +60,19 @@ design-challenges:
 proposed-design:
   high-level-overview: >-
     `standard/standard-upstream-watch.yml` runs `upstream-watch poll` every 15
-    minutes. For each watch it makes a conditional request for the issue,
-    and for a pull request also for the pull request and the check runs of
-    its head. When all of them are unchanged, it does nothing more. Otherwise
+    minutes. For each watch it makes a conditional request, with its own
+    ETag, to each source that can change on its own: the issue, the last
+    page of its timeline, and for a pull request also the pull request and
+    the check runs and commit statuses of its head. When all of them are
+    unchanged, it does nothing more. Otherwise
     it reads the timeline, and the review comments of a pull request, and
     turns them into changes with stable keys: comment ID and edit time,
     event ID, review ID, head commit, the set of check results, or the
-    description's hash. Keys not yet seen and that pass the role filter go
-    into one `dagu enqueue` of `sub-dags/upstream-watch-handle.yml`. Once
-    Dagu accepts it, the keys are recorded as seen.
+    description's hash and update time. Up to 30 keys not yet seen that pass
+    the role filter go into one `dagu enqueue` of
+    `sub-dags/upstream-watch-handle.yml`. The batch is saved as pending
+    first, and replayed under the same run ID until Dagu has it. Once it
+    does, its keys are recorded as seen.
   layout: |
     ```text
     /workflows/main/
@@ -91,8 +95,8 @@ proposed-design:
     its turn. The operator approves in the thread.
   failures: >-
     A failed request or enqueue fails that watch, and the poll exits 1, which
-    notifies. The changes stay unseen and the cached ETags are dropped, so
-    the next poll retries. The same failure again is only logged, so a
+    notifies. A failed enqueue leaves its batch pending, and the next poll
+    starts it again before reading anything new. The same failure again is only logged, so a
     broken handler alerts once. A failed thread fails the handler run, which
     notifies.
   lost-state: >-
@@ -102,5 +106,5 @@ proposed-design:
     rebuilding a container is rare, and the item can be read by hand.
   assumptions:
     - The workspace runs the standard workflows from `dags/_standard/`. Until workspace-ansible installs the sync job, a workspace installs them by hand with `workspace-standard sync`.
-    - A cross-reference from another repository may not change the issue's `updated_at`. If it does not, it is noticed with the next change that does, not on its own.
+    - GitHub does not say who pushed to a pull request's head. The head commit's committer stands in, so a maintainer who pushes the operator's commit unchanged is taken for the operator.
     - Editing an issue's description changes its `updated_at`, so the issue's conditional request sees it. Who edited it comes from GraphQL's `editor`, which REST does not return.

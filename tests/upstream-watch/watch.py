@@ -15,7 +15,7 @@ import tempfile
 import threading
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-BIN = os.path.join(ROOT, "bin", "upstream-watch")
+BIN = os.environ.get("UPSTREAM_WATCH_BIN") or os.path.join(ROOT, "bin", "upstream-watch")
 OP = "boblangley"
 
 
@@ -110,8 +110,12 @@ class Case:
         with open(f"{self.dir}/dagu", "w") as f:
             f.write(f"""#!/usr/bin/env bash
 [ -f {self.dir}/dagu-fail ] && {{ echo "Error: queue is down" >&2; exit 1; }}
-for a; do last="$a"; done
+while [ $# -gt 0 ]; do [ "$1" = --run-id ] && rid="$2"; shift; done
+if grep -qx "$rid" {self.dir}/rids 2>/dev/null; then echo "Error: dag-run $rid already exists" >&2; exit 1; fi
+echo "$rid" >> {self.dir}/rids
 cat >> {self.dir}/enqueued.jsonl; echo >> {self.dir}/enqueued.jsonl
+[ -f {self.dir}/dagu-crash ] && {{ rm {self.dir}/dagu-crash; kill -9 $PPID; }}
+exit 0
 """)
         os.chmod(f"{self.dir}/dagu", 0o755)
 
@@ -169,7 +173,8 @@ check("add records the author role", c.state()["info"]["role"] == "author")
 check("check accepts the list", c.run("check").returncode == 0)
 r = c.run("poll")
 check("existing changes are not delivered", r.returncode == 0 and c.enqueued() == [])
-check("an unchanged item costs one conditional request", Fake.hits == ["/repos/acme/tool/issues/7"])
+check("an unchanged item costs two conditional requests",
+      Fake.hits == ["/repos/acme/tool/issues/7", "/repos/acme/tool/issues/7/timeline"])
 check("adding twice changes nothing", "already watched" in c.add().stdout)
 
 c = Case("reply")
@@ -265,9 +270,64 @@ r = c.run("poll")
 check("a failed enqueue fails the poll", r.returncode == 1 and "queue is down" in r.stderr)
 r = c.run("poll")
 check("the same failure again is only logged", r.returncode == 0)
+check("a failed run is kept to retry", c.state().get("pending"))
 os.remove(f"{c.dir}/dagu-fail")
 r = c.run("poll")
 check("the next poll delivers it", r.returncode == 0 and len(c.enqueued()) == 1)
+
+c = Case("interrupted")
+c.add()
+c.timeline.append(comment(3, "maintainer", "first", "MEMBER"))
+c.touch()
+open(f"{c.dir}/dagu-crash", "w").close()
+r = c.run("poll")
+check("a poll killed after Dagu accepts the run fails", r.returncode != 0 and len(c.enqueued()) == 1)
+c.timeline.append(comment(4, "maintainer", "second", "MEMBER", "2026-11-21T00:05:00Z"))
+c.touch("2026-11-21T00:05:00Z")
+c.run("poll")
+q = c.enqueued()
+check("the next poll does not start the accepted change again", len(q) == 2
+      and "issuecomment-3" not in q[1]["CHANGES"] and "issuecomment-4" in q[1]["CHANGES"])
+
+c = Case("timeline-only")
+c.add()
+c.timeline.append({"event": "cross-referenced", "actor": {"login": "someone"}, "created_at": "2026-11-21T00:00:00Z",
+                   "source": {"issue": {"html_url": "https://github.com/other/repo/issues/3"}}})
+c.publish()  # the issue itself is unchanged
+c.run("poll")
+q = c.enqueued()
+check("a cross-reference alone is noticed", len(q) == 1 and "other/repo/issues/3" in q[0]["CHANGES"])
+
+c = Case("revert")
+c.add()
+Fake.editor = {"login": "maintainer"}
+c.issue["body"] = "B"
+c.touch("2026-11-21T00:01:00Z")
+c.run("poll")
+c.issue["body"] = "the report"
+c.touch("2026-11-21T00:02:00Z")
+c.run("poll")
+check("an edit back to an earlier description is a change", len(c.enqueued()) == 2)
+
+c = Case("short-quote", author="someone-else")
+c.timeline = [comment(1, "someone-else", "it crashes"), comment(2, OP, "Ubuntu 24.04")]
+c.publish()
+c.add()
+c.timeline.append(comment(3, "rando", "> Ubuntu 24.04\n\nDoes it happen on 26.04 too?", "NONE", "2026-11-21T00:00:00Z"))
+c.touch()
+c.run("poll")
+check("a quote of a whole short comment of ours is a reply", len(c.enqueued()) == 1)
+
+c = Case("many")
+c.add()
+for i in range(31):
+    c.timeline.append(comment(100 + i, "maintainer", f"note {i}", "MEMBER", "2026-11-21T00:00:00Z"))
+c.touch()
+c.run("poll")
+c.run("poll")
+q = c.enqueued()
+check("more changes than fit one run go in the next", len(q) == 2 and q[0]["COUNT"] == "30"
+      and q[1]["COUNT"] == "1" and "issuecomment-130" in q[1]["CHANGES"])
 
 c = Case("ending")
 c.add()
@@ -340,12 +400,15 @@ check("a review and its comment start one run", len(q) == 1 and "review (changes
 # Someone else pushes; checks run, one fails; then a conflict
 new = "c" * 40
 c.pull["head"]["sha"] = new
-c.commits[new] = {"author": {"login": "maintainer"}}
+c.commits[new] = {"author": {"login": OP}, "committer": {"login": "maintainer"}}
 c.runs = [{"name": "ci", "status": "in_progress", "conclusion": None}]
 c.touch("2026-11-21T01:00:00Z")
+open(f"{c.dir}/dagu-fail", "w").close()
+c.run("poll")
+os.remove(f"{c.dir}/dagu-fail")
 c.run("poll")
 q = c.enqueued()
-check("a push by someone else is a change, with checks still running", len(q) == 2
+check("a push by someone else is a change, with checks still running, even after a failed run", len(q) == 2
       and "new commits on the head branch (ccccccc) by @maintainer" in q[1]["CHANGES"] and "checks" not in q[1]["CHANGES"])
 c.runs = [{"name": "ci", "status": "completed", "conclusion": "failure"},
           {"name": "lint", "status": "completed", "conclusion": "success"}]
@@ -365,19 +428,28 @@ check("a merge conflict is a change", len(q) == 4 and "merge conflict" in q[3]["
 mine = "d" * 40
 c.pull["head"]["sha"] = mine
 c.pull["mergeable_state"] = "clean"
-c.commits[mine] = {"author": {"login": OP}}
+c.commits[mine] = {"author": {"login": "maintainer"}, "committer": {"login": OP}}
 c.runs = []
 c.statuses = []
 c.touch("2026-11-21T03:00:00Z")
 c.run("poll")
-check("our own push starts nothing", len(c.enqueued()) == 4)
+check("our own push, even of someone else's commit, starts nothing", len(c.enqueued()) == 4)
+c.statuses = [{"context": "deploy", "state": "pending"}]
+c.runs = [{"name": "ci", "status": "completed", "conclusion": "success"}]
+c.publish()
+c.run("poll")
+c.statuses = [{"context": "deploy", "state": "success"}]
+c.publish()  # only the commit status changes
+c.run("poll")
+q = c.enqueued()
+check("a commit status alone is noticed", len(q) == 5 and "checks finished (2 passed, 0 not)" in q[4]["CHANGES"])
 c.timeline.append(event(92, "merged", "maintainer", "2026-11-21T04:00:00Z"))
 c.timeline.append(event(93, "closed", "maintainer", "2026-11-21T04:00:00Z"))
 c.issue.update(state="closed", closed_at="2026-11-21T04:00:00Z")
 c.touch("2026-11-21T04:00:00Z")
 c.run("poll")
 q = c.enqueued()
-check("a merge is a change", len(q) == 5 and "merged by @maintainer" in q[4]["CHANGES"])
+check("a merge is a change", len(q) == 6 and "merged by @maintainer" in q[5]["CHANGES"])
 r = c.run("poll", now="2026-12-06T00:00:00Z")
 check("a merged pull request quiet for 14 days ends", c.state().get("ended"))
 

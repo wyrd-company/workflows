@@ -35,11 +35,11 @@ Then commit `/workflows/local/upstream-watches.yml` to the workspace branch. `--
 
 `add` records whether we opened the item (`author`) or only commented on it (`commenter`), and the role stays fixed.
 
-- **On an item we opened:** comments and their edits, description edits, closed, reopened or merged (with the close reason), labels, assignees, milestones, renames, locks, transfers, cross-references, duplicates. Pull requests add reviews, review comments and replies, reviewer requests, draft and ready, base branch changes, commits pushed to the head by someone else, a merge conflict, and one change when every check and status on the head commit has finished.
+- **On an item we opened:** comments and their edits, description edits, closed, reopened or merged (with the close reason), labels, assignees, milestones, renames, locks, transfers, cross-references, duplicates. Pull requests add reviews, review comments and replies, reviewer requests, draft and ready, base branch changes, new commits on the head, a merge conflict, and one change when every check and status on the head commit has finished. GitHub does not say who pushed, so the head commit's committer stands in. It is the operator's own push when they committed it, even as a cherry-pick of someone else's work. A commit made in the browser counts as its author's.
 - **On an item we only commented on:** comments that mention the operator, quote one of our comments, or come from a repository owner, member or collaborator, plus closed, reopened, merged and label changes. A busy issue's "+1"s start nothing.
 - **Never:** anything the operator did.
 
-All the changes one poll finds for an item start one run, with one line each: the kind, who did it, and a link. The run passes no text from GitHub, and label names are reduced to safe characters. The thread reads the change at its link.
+All the changes one poll finds for an item start one run, up to 30, with one line each: the kind, who did it, and a link. Any more go in the next poll's run. The run passes no text from GitHub, and label names are reduced to safe characters. The thread reads the change at its link.
 
 ## When a watch ends
 
@@ -47,7 +47,7 @@ An open item is read every 15 minutes, and a closed one once a day. After an ite
 
 ## Cost and identity
 
-Requests use the `wyrd-automation[bot]` installation token from `gh vault-agent-app-token`. It reads public repositories outside our installations, with 12,500 requests an hour. Each poll of an unchanged item is one conditional request (two more for a pull request: the pull request and its head's checks), and GitHub does not count an unchanged answer against the limit. When something changed, the poll reads the item's whole timeline once.
+Requests use the `wyrd-automation[bot]` installation token from `gh vault-agent-app-token`. It reads public repositories outside our installations, with 12,500 requests an hour. Each poll of an unchanged item makes two conditional requests: the item, and the last page of its timeline, where a cross-reference shows without changing the item. A pull request adds three more: the pull request, and its head's check runs and commit statuses. GitHub does not count an unchanged answer against the limit. When something changed, the poll reads the item's whole timeline once.
 
 ## Running and fixing
 
@@ -59,10 +59,10 @@ Requests use the `wyrd-automation[bot]` installation token from `gh vault-agent-
 | Read what a watch has seen | `~/.local/state/upstream-watch/<owner>_<repo>_<number>.json` |
 | Retry a failed thread | `dagu retry --config /etc/dagu/config.yml --run-id <uw-...> upstream-watch-handle` |
 
-- A change is recorded as seen only once Dagu accepts its run, so a failed enqueue is retried on every poll. A new failure fails the poll and notifies. The same failure again is only logged, and `list` shows it.
+- A run's changes are saved as `pending` before Dagu is asked to start it. Every poll starts `pending` again under the same run ID until Dagu has it, so a failed enqueue or a crash between the two neither loses the run nor starts it twice. A new failure fails the poll and notifies. The same failure again is only logged, and `list` shows it.
 - A watch whose state is lost, such as after a container rebuild, records what is on the item when it is next polled, and changes since the last poll are missed. Look at the item by hand when that happens.
 - The run ID is fixed by the item and its set of changes, so two polls never start the same run twice.
 
 ## Tests
 
-`tests/upstream-watch/watch.py` runs `upstream-watch` against a fake GitHub API on localhost, with Dagu stubbed. It covers each kind of change, the commenter filter, own activity, unsafe text, a repeat poll with no change, failed enqueues, the daily poll of closed items, a watch ending and an item reopening, and pull request reviews, pushes, checks and conflicts.
+`tests/upstream-watch/watch.py` runs `upstream-watch` against a fake GitHub API on localhost, with Dagu stubbed. It covers each kind of change, each request changing on its own, the commenter filter and quotes, own activity and pushes, unsafe text, a repeat poll with no change, an edit back to an earlier text, more than 30 changes, failed enqueues and a crash after Dagu accepts a run, the daily poll of closed items, a watch ending and an item reopening, and pull request reviews, checks, statuses and conflicts. `UPSTREAM_WATCH_BIN` runs the tests against another copy of the script.

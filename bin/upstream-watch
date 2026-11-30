@@ -274,10 +274,12 @@ def mentions(body, login):
 
 
 def quotes(body, own):
-    """Whether body quotes one of our comments: a quoted line long enough to be specific."""
+    """Whether body quotes one of our comments: a whole short comment, or a quoted line
+    long enough to be specific."""
     for line in (body or "").splitlines():
         q = line.lstrip().lstrip(">").strip()
-        if line.lstrip().startswith(">") and len(q) >= 20 and any(q in o for o in own):
+        if line.lstrip().startswith(">") and q and any(
+                q == o.strip() or (len(q) >= 20 and q in o) for o in own):
             return True
     return False
 
@@ -406,83 +408,102 @@ def lock():
 # --- observing one item ----------------------------------------------------
 
 
+def push_change(w, pull, commit):
+    """New commits on the head. REST does not say who pushed, so the committer stands in:
+    it is who made the commit as it is now, which a cherry-pick or rebase changes. GitHub's
+    own web-flow committer means the commit was made in the browser, by its author."""
+    sha = pull["head"]["sha"]
+    committer = ((commit or {}).get("committer") or {}).get("login", "")
+    who = actor_of({"author": (commit or {}).get("author")}) if committer in ("", "web-flow") else committer
+    return {"key": f"head:{sha}", "event": "push", "kind": "new commits on the head branch",
+            "actor": who, "when": "", "detail": sha[:7], "body": "", "association": "",
+            "url": f"{pull['html_url']}/commits/{sha}"}
+
+
 def observe(w, st):
-    """Reads the item. Returns (changed, info, changes) where info is what state keeps
-    and changes every candidate change. When nothing changed since st, changes is None."""
+    """Reads the item. Returns (info, changes): info is what state keeps, and changes every
+    candidate change, or None when no source changed since st.
+
+    Each source is asked with its own conditional request, since a change to one does not
+    always show in another: a cross-reference does not touch the issue, and a commit status
+    touches neither the pull request nor its check runs."""
     o, r, n = w["owner"], w["repo"], w["number"]
     st = st or {}
-    status, issue, etag, _ = api(f"/repos/{o}/{r}/issues/{n}", st.get("etag"))
-    info = dict(st.get("info") or {})
-    info["etag"] = etag
-    changed = status == 200
+    old = st.get("info") or {}
+    tags = dict(st.get("etags") or {})
+    info = dict(old)
+    changed = False
+
+    def ask(name, path, etag_ok=True):
+        nonlocal changed
+        status, body, etag, nxt = api(path, tags.get(name) if etag_ok else None)
+        tags[name] = etag
+        changed = changed or status == 200
+        return body, nxt
+
+    issue, _ = ask("issue", f"/repos/{o}/{r}/issues/{n}")
     if issue:
         info.update({"state": issue["state"], "updated_at": issue.get("updated_at") or "",
                      "closed_at": issue.get("closed_at") or "", "url": issue["html_url"],
                      "kind": "pull" if issue.get("pull_request") else "issue",
                      "author": (issue.get("user") or {}).get("login", ""),
                      "body_hash": hashlib.sha256((issue.get("body") or "").encode()).hexdigest()})
+    # The timeline lists oldest first, so its last page is where anything new appears
+    page = int(st.get("timeline_page") or 1)
+    _, nxt = ask("timeline", f"/repos/{o}/{r}/issues/{n}/timeline?per_page=100&page={page}")
+    changed = changed or bool(nxt)
     pull = None
     if info.get("kind") == "pull":
-        pstatus, pull, petag, _ = api(f"/repos/{o}/{r}/pulls/{n}", st.get("pull_etag"))
-        info["pull_etag"] = petag
-        changed = changed or pstatus == 200
+        pull, _ = ask("pull", f"/repos/{o}/{r}/pulls/{n}")
         if pull:
             info.update({"head": pull["head"]["sha"], "mergeable_state": pull.get("mergeable_state") or "",
                          "pull_url": pull["html_url"]})
-        head = info.get("head")
-        cetag = st.get("checks_etag") if head == (st.get("info") or {}).get("head") else None
-        cstatus, cbody, cetag, _ = api(f"/repos/{o}/{r}/commits/{head}/check-runs?per_page=100", cetag)
-        info["checks_etag"] = cetag
-        changed = changed or cstatus == 200
+        same = info.get("head") == old.get("head")
+        ask("checks", f"/repos/{o}/{r}/commits/{info['head']}/check-runs?per_page=100", same)
+        ask("status", f"/repos/{o}/{r}/commits/{info['head']}/status", same)
+    info["etags"] = tags
     if not changed:
-        return False, info, None
+        return info, None
     url = info["url"]
     timeline = api_all(f"/repos/{o}/{r}/issues/{n}/timeline")
+    info["timeline_page"] = max(1, -(-len(timeline) // 100))
     review_comments = api_all(f"/repos/{o}/{r}/pulls/{n}/comments") if info["kind"] == "pull" else []
     changes = candidates(w, url, timeline, review_comments)
     if info["kind"] == "pull":
         if pull is None:
             _, pull, _, _ = api(f"/repos/{o}/{r}/pulls/{n}")
-        _, cbody, _, _ = api(f"/repos/{o}/{r}/commits/{pull['head']['sha']}/check-runs?per_page=100")
-        _, cstat, _, _ = api(f"/repos/{o}/{r}/commits/{pull['head']['sha']}/status")
+        head = pull["head"]["sha"]
+        _, cbody, _, _ = api(f"/repos/{o}/{r}/commits/{head}/check-runs?per_page=100")
+        _, cstat, _, _ = api(f"/repos/{o}/{r}/commits/{head}/status")
         c = checks_change(pull, (cbody or {}).get("check_runs") or [], cstat)
         if c:
             changes.append(c)
-        prev = (st.get("info") or {}).get("head")
-        if prev and prev != pull["head"]["sha"]:
-            _, commit, _, _ = api(f"/repos/{o}/{r}/commits/{pull['head']['sha']}")
-            who = actor_of(commit or {}) or ((commit or {}).get("committer") or {}).get("login", "")
-            changes.append({"key": f"head:{pull['head']['sha']}", "event": "push",
-                            "kind": "new commits on the head branch", "actor": who, "when": "",
-                            "detail": pull["head"]["sha"][:7], "body": "", "association": "",
-                            "url": f"{pull['html_url']}/commits/{pull['head']['sha']}"})
+        if old.get("head") and old["head"] != head:
+            _, commit, _, _ = api(f"/repos/{o}/{r}/commits/{head}")
+            changes.append(push_change(w, pull, commit))
         if info.get("mergeable_state") == "dirty":
-            changes.append({"key": f"conflict:{pull['head']['sha']}:{pull['base']['sha']}",
+            changes.append({"key": f"conflict:{head}:{pull['base']['sha']}",
                             "event": "conflict", "kind": "merge conflict", "actor": "",
                             "when": "", "detail": "", "body": "", "association": "",
                             "url": url})
-    prev_hash = (st.get("info") or {}).get("body_hash")
-    if issue:
-        body_key = f"body:{info['body_hash']}"
-        who = editor(w) if prev_hash and prev_hash != info["body_hash"] and body_key not in (st.get("seen") or []) else ""
-        changes.append({"key": body_key, "event": "body", "kind": "description edited",
-                        "actor": who, "when": "", "detail": "", "body": "", "association": "",
-                        "url": url})
+    if issue and old.get("body_hash") and old["body_hash"] != info["body_hash"]:
+        # Keyed by when, so an edit back to an earlier text is still an edit
+        changes.append({"key": f"body:{info['body_hash']}:{info['updated_at']}", "event": "body",
+                        "kind": "description edited", "actor": editor(w), "when": "", "detail": "",
+                        "body": "", "association": "", "url": url})
     info["own"] = [c["body"] for c in changes if c["actor"].lower() == w["operator"].lower() and c["body"]]
     # The role is fixed when the watch is added: a transferred item keeps it
-    info["role"] = (st.get("info") or {}).get("role") or (
+    info["role"] = old.get("role") or (
         "author" if info.get("author", "").lower() == w["operator"].lower() else "commenter")
-    return True, info, changes
+    return info, changes
 
 
 def summary(changes):
     lines = []
-    for c in changes[:SUMMARY_LINES]:
+    for c in changes:
         detail = f" ({clean(c['detail'])})" if c["detail"] else ""
         by = f" by @{clean(c['actor'], 40)}" if c["actor"] else ""
         lines.append(f"- {c['kind']}{detail}{by}: {clean(c['url'], 200)}")
-    if len(changes) > SUMMARY_LINES:
-        lines.append(f"- and {len(changes) - SUMMARY_LINES} more")
     return "\n".join(lines)
 
 
@@ -492,24 +513,30 @@ def run_id(w, keys):
     return f"uw-{slug[:RUN_ID_MAX - 14]}-{digest}"
 
 
-def deliver(w, info, changes, dry_run):
-    rid = run_id(w, [c["key"] for c in changes])
+def batch(w, info, changes):
+    """The run for changes: its ID, its params and the keys it delivers."""
+    keys = [c["key"] for c in changes]
     params = {"URL": info["url"], "REPO": f"{w['owner']}/{w['repo']}", "NUMBER": str(w["number"]),
               "KIND": info["kind"], "ROLE": info["role"], "OPERATOR": w["operator"],
               "PROJECT": w["project"], "CHANGES": summary(changes), "COUNT": str(len(changes))}
+    return {"rid": run_id(w, keys), "params": params, "keys": keys}
+
+
+def enqueue(w, b, dry_run):
+    """Starts b's run. Returns an error, or None once Dagu has the run, now or before."""
     if dry_run:
-        print(f"would start {rid}: {json.dumps(params, sort_keys=True)}")
+        print(f"would start {b['rid']}: {json.dumps(b['params'], sort_keys=True)}")
         return None
     cmd = [env("UPSTREAM_WATCH_DAGU", "dagu"), "enqueue", "--config",
            env("UPSTREAM_WATCH_DAGU_CONFIG", "/etc/dagu/config.yml"),
-           "--run-id", rid, "--params-stdin", env("UPSTREAM_WATCH_HANDLER", HANDLER_DAG)]
+           "--run-id", b["rid"], "--params-stdin", env("UPSTREAM_WATCH_HANDLER", HANDLER_DAG)]
     try:
-        out = subprocess.run(cmd, input=json.dumps(params), capture_output=True, text=True)
+        out = subprocess.run(cmd, input=json.dumps(b["params"]), capture_output=True, text=True)
     except OSError as e:
         return f"cannot run Dagu: {e}"
     text = (out.stdout + out.stderr).strip()
     if out.returncode == 0 or "already exists" in text:
-        print(f"{w['key']}: {len(changes)} changes -> {rid}")
+        print(f"{w['key']}: {len(b['keys'])} changes -> {b['rid']}")
         return None
     return f"enqueue failed: {text.splitlines()[-1] if text else out.returncode}"
 
@@ -525,55 +552,76 @@ def ended(info, at):
 
 
 def poll_one(w, dry_run):
-    """Returns an error for the poll to report, or None."""
+    """Returns an error for the poll to report, or None.
+
+    A batch is saved as pending before Dagu is asked to run it, and replayed under the
+    same run ID until Dagu has it, so a crash or failure between the two neither loses
+    the batch nor starts it twice."""
     st = load_state(w["key"])
     at = now()
     if st and st.get("ended"):
         return None
-    if st and (st.get("info") or {}).get("state") == "closed":
+    if st and (st.get("info") or {}).get("state") == "closed" and not st.get("pending"):
         last = parse_time(st.get("last_poll"))
         every = int(env("UPSTREAM_WATCH_CLOSED_EVERY", str(DAY)))
         if last and (at - last).total_seconds() < every:
             return None
-    changed, info, changes = observe(w, st)
-    seen = set((st or {}).get("seen") or [])
-    new = st is not None
+    first = st is None
     st = st or {}
-    error = None
+    seen = set(st.get("seen") or [])
+
+    def save():
+        st["seen"] = sorted(seen)
+        if not dry_run:
+            save_state(w["key"], st)
+
+    def failed(error):
+        report = None if error == st.get("error") else error
+        st["error"] = error
+        st["last_poll"] = iso(at)
+        save()
+        return report
+
+    if st.get("pending"):
+        error = enqueue(w, st["pending"], dry_run)
+        if error:
+            return failed(error)
+        seen.update(st.pop("pending")["keys"])
+        st.setdefault("info", {})["last_change"] = iso(at)
+    info, changes = observe(w, st)
+    tags = info.pop("etags")
+    own = info.pop("own", [])
     if changes is not None:
         fresh = [c for c in changes if c["key"] not in seen]
-        if not new:
+        if first:
             log(f"{w['key']}: first look; recording {len(fresh)} existing changes as seen")
             todo = []
         else:
-            todo = [c for c in fresh if relevant(w, info["role"], c, info.get("own") or [])]
+            todo = [c for c in fresh if relevant(w, info["role"], c, own)]
+        keep = {c["key"] for c in todo[SUMMARY_LINES:]}
+        seen.update(c["key"] for c in fresh if c["key"] not in keep)
+        todo = todo[:SUMMARY_LINES]
+        if keep:
+            # Too many for one run: the rest go next poll, which must read the item again
+            tags = {}
         if todo:
-            error = deliver(w, info, todo, dry_run)
-            if not error:
-                info["last_change"] = iso(at)
-        if not error:
-            seen.update(c["key"] for c in fresh)
-        else:
-            seen.update(c["key"] for c in fresh if c not in todo)
-    st.update({"url": w["url"], "info": info, "seen": sorted(seen), "last_poll": iso(at)})
-    st["etag"], st["pull_etag"], st["checks_etag"] = (
-        info.pop("etag", ""), info.pop("pull_etag", ""), info.pop("checks_etag", ""))
-    info.pop("own", None)
-    if error:
-        # Keep the old ETags so the next poll reads the item again and retries
-        st["etag"] = st["pull_etag"] = st["checks_etag"] = ""
-    elif ended(info, at):
+            b = batch(w, info, todo)
+            seen.difference_update(b["keys"])
+            st["pending"] = b
+            st.update({"info": info, "etags": tags, "url": w["url"]})
+            save()
+            error = enqueue(w, b, dry_run)
+            if error:
+                return failed(error)
+            seen.update(st.pop("pending")["keys"])
+            info["last_change"] = iso(at)
+    st.update({"url": w["url"], "info": info, "etags": tags, "last_poll": iso(at)})
+    st.pop("error", None)
+    if ended(info, at):
         st["ended"] = iso(at)
         print(f"{w['key']}: closed and quiet; watch ended")
-    report = None
-    if error:
-        report = None if error == st.get("error") else error
-        st["error"] = error
-    else:
-        st.pop("error", None)
-    if not dry_run:
-        save_state(w["key"], st)
-    return report
+    save()
+    return None
 
 
 # --- commands --------------------------------------------------------------
@@ -634,12 +682,12 @@ def cmd_add(args):
     w = {"owner": owner, "repo": repo, "number": number, "key": k, "operator": operator,
          "url": url, "project": project}
     held = lock()
-    _, info, changes = observe(w, None)
+    info, changes = observe(w, None)
+    tags = info.pop("etags")
+    info.pop("own", None)
     canonical = info.get("pull_url") or info["url"]
-    st = {"url": canonical, "info": {x: v for x, v in info.items() if x not in ("etag", "pull_etag", "checks_etag", "own")},
-          "seen": sorted(c["key"] for c in changes or []), "last_poll": iso(now()),
-          "etag": info.get("etag", ""), "pull_etag": info.get("pull_etag", ""),
-          "checks_etag": info.get("checks_etag", "")}
+    st = {"url": canonical, "info": info, "seen": sorted(c["key"] for c in changes or []),
+          "last_poll": iso(now()), "etags": tags}
     entry = {"url": canonical, "project": project, "operator": operator,
              "added": now().date().isoformat()}
     if note:
@@ -647,7 +695,7 @@ def cmd_add(args):
     yq_edit(".watches += [env(ENTRY) | ... style=\"\"]", ENTRY=json.dumps(entry))
     save_state(k, st)
     held.close()
-    print(f"watching {canonical} ({info['kind']}, {st['info']['role']}) for {project}")
+    print(f"watching {canonical} ({info['kind']}, {info['role']}) for {project}")
     print(f"commit {list_path()} to the workspace branch")
 
 
