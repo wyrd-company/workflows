@@ -1,0 +1,10 @@
+# Issues and pull requests this workspace raised outside Wyrd Company. upstream-watch
+# polls them (standard-upstream-watch, every 15 minutes) and starts a thread in `project`
+# when one changes. Add and remove entries with `upstream-watch add|remove`, then commit.
+# See /workflows/main/skills/upstream-watch/SKILL.md.
+watches:
+  - url: https://github.com/pingdotgg/t3code/issues/22369
+    project: /workspace/t3code/t3code
+    operator: boblangley
+    added: "2026-12-02"
+    note: Codex refuses gh when pull_request tools fail for a missing credential
