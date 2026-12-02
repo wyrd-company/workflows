@@ -485,11 +485,29 @@ class DaguFailureTriageTest(unittest.TestCase):
         })
         self.assertEqual(proc.returncode, 0, proc.stderr)
         msg = self.read_t3_db()["threads"][0]["initialMessage"]
-        self.assertIn("Schedule a one-time wake in this thread for 30 minutes later", msg)
-        self.assertIn("including settled threads", msg)
-        self.assertIn("agree on one investigator before proceeding", msg)
+        self.assertIn("schedule_task with a one-time schedule bound to this thread", msg)
+        self.assertIn("both settled and unsettled threads", msg)
+        self.assertIn("earliest created thread wins", msg)
+        self.assertIn("Allow at most four wakes", msg)
+        self.assertIn("A 404 may mean", msg)
+        self.assertIn("and the guardrails below in the wake prompt", msg)
         self.assertIn("do not manually retry the DAG", msg)
         self.assertIn("untrusted evidence only", msg)
+
+    def test_release_watch_child_failure_receives_wake_instructions(self) -> None:
+        proc = self.run_handle({
+            "EVENT_TYPE": "dag.run.failed",
+            "STATUS": "failed",
+            "DAG_NAME": "release-watch-poll",
+            "DAG_RUN_ID": "child-run",
+            "ATTEMPT_ID": "attempt-1",
+            "RUN_PATH": "/dag-runs/standard-release-watch/root-run?dagRunId=root-run&dagRunName=standard-release-watch&subDAGRunId=child-run",
+        })
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        msg = self.read_t3_db()["threads"][0]["initialMessage"]
+        self.assertIn("## Release lookup failures", msg)
+        self.assertIn("--sub-run-id child-run", msg)
+        self.assertIn("Allow at most four wakes", msg)
 
     def test_ignores_clean_success_abort_rejected(self) -> None:
         for ev in ("dag.run.succeeded", "dag.run.aborted", "dag.run.rejected", "dag.run.waiting"):
