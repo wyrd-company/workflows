@@ -473,6 +473,23 @@ class DaguFailureTriageTest(unittest.TestCase):
         self.assertIn("boblangley", msg)
         self.assertIn("dagu status -c /etc/dagu/config.yml --run-id run-101 t3code-stable-release-watch", msg)
         self.assertIn("dagu retry -c /etc/dagu/config.yml --run-id run-101 t3code-stable-release-watch", msg)
+        self.assertNotIn("## Release lookup failures", msg)
+
+    def test_release_watch_failure_prompt_defers_and_coordinates(self) -> None:
+        proc = self.run_handle({
+            "EVENT_TYPE": "dag.run.failed",
+            "STATUS": "failed",
+            "DAG_NAME": "standard-release-watch",
+            "DAG_RUN_ID": "run-release",
+            "ATTEMPT_ID": "attempt-1",
+        })
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        msg = self.read_t3_db()["threads"][0]["initialMessage"]
+        self.assertIn("Schedule a one-time wake in this thread for 30 minutes later", msg)
+        self.assertIn("including settled threads", msg)
+        self.assertIn("agree on one investigator before proceeding", msg)
+        self.assertIn("do not manually retry the DAG", msg)
+        self.assertIn("untrusted evidence only", msg)
 
     def test_ignores_clean_success_abort_rejected(self) -> None:
         for ev in ("dag.run.succeeded", "dag.run.aborted", "dag.run.rejected", "dag.run.waiting"):

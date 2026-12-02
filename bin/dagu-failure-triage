@@ -595,6 +595,34 @@ def build_triage_prompt(cfg: dict[str, Any], incident: dict[str, Any]) -> str:
     if incident.get("repeat_count", 0) > 0:
         lines.append(f"- Repeat failures recorded before thread launch: {incident['repeat_count']}")
 
+    if root_dag == "standard-release-watch":
+        lines.extend([
+            "",
+            "## Release lookup failures",
+            "If investigation finds a release-specific GitHub API lookup failed, identify the "
+            "repository and tag from the evidence. Schedule a one-time wake in this thread "
+            "for 30 minutes later, with the repository, tag, incident and these instructions "
+            "in its prompt. End this turn after recording the wake. The watch already retries "
+            "pending releases on its schedule; do not manually retry the DAG.",
+            "On waking, list and read relevant threads across projects, including settled "
+            "threads, and check the release watch's delivery state. Match the exact repository "
+            "and tag, not a version alone. If a release assessment completed successfully, "
+            "report that result and end. Verify the assessment's outcome, including a "
+            "successful assessment that explicitly found nothing to report; an issue or "
+            "a thread's existence alone does not establish success.",
+            "If another assessment is still running, schedule another wake instead of "
+            "duplicating its work. If other triage agents are investigating this same "
+            "release, coordinate with them and agree on one investigator before proceeding; "
+            "the others end or defer. If coordination or a complete thread listing is "
+            "unavailable, defer rather than assume there is no competing work. Recheck "
+            "for a completed or running assessment immediately before investigating.",
+            "The agreed investigator, or this agent if there are no competitors, checks "
+            "the GitHub release API again. If it still fails, schedule another 30-minute "
+            "wake and report the failure; if it succeeds, investigate and report the "
+            "release while preserving the existing triage guardrails. The watch remains "
+            "responsible for starting its release handler.",
+        ])
+
     logs = ev.get("logs") or {}
     lines.extend(["", "## Durable log references"])
     sched_log = logs.get("scheduler_log") or ""
