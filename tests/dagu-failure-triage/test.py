@@ -620,6 +620,26 @@ class DaguFailureTriageTest(unittest.TestCase):
         self.assertEqual(len(msgs), 1)
         self.assertIn("--sub-run-id child", msgs[0]["message"])
 
+    def test_unreadable_release_failure_batch_is_bounded_and_reports_overflow(self) -> None:
+        def event(index: int) -> dict:
+            root, child = f"root-{index}", f"child-{index}"
+            return {"EVENT_TYPE": "dag.run.failed", "STATUS": "failed", "DAG_NAME": "release-watch-poll",
+                    "DAG_RUN_ID": child, "ATTEMPT_ID": "a1",
+                    "RUN_PATH": f"/dag-runs/standard-release-watch/{root}?dagRunId={root}&dagRunName=standard-release-watch&subDAGRunId={child}"}
+        self.assertEqual(self.run_handle(event(0), now=1000).returncode, 0)
+        for index in range(1, 71):
+            self.assertEqual(self.run_handle(event(index), now=1000 + index).returncode, 0)
+        state = json.loads((self.triage_state / "state.json").read_text())
+        incident = state["incidents"]["toolchain::standard-release-watch"]
+        self.assertEqual(len(incident["unknown_release_children"]), 64)
+        self.assertEqual(incident["unknown_release_overflow"], 6)
+        self.assertEqual(self.run_recover(now=1001 + 21600).returncode, 0)
+        msgs = self.read_t3_db()["messages"]
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("--sub-run-id child-64", msgs[0]["message"])
+        self.assertNotIn("--sub-run-id child-65", msgs[0]["message"])
+        self.assertIn("Additional failures omitted: 6", msgs[0]["message"])
+
     def test_ignores_clean_success_abort_rejected(self) -> None:
         for ev in ("dag.run.succeeded", "dag.run.aborted", "dag.run.rejected", "dag.run.waiting"):
             proc = self.run_handle(
