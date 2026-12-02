@@ -33,7 +33,7 @@ watches:
       PROJECT: /workspace/workspaces/devcontainers
 
   # Agent-tool release digest: each stable release of a tool our agents run starts a
-  # kaizen thread that files an issue when the release changes how we could work.
+  # kaizen thread that captures each relevant idea as a memory for triage.
   # See wiki/agent-release-digest.md.
   - name: claude-code-digest
     repo: anthropics/claude-code

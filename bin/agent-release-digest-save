@@ -1,0 +1,91 @@
+#!/usr/bin/env -S uv run --quiet --locked --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["mcp==1.26.0"]
+# ///
+"""Save an assessment through Mnemonic under the Dagu step's Git identity."""
+
+import asyncio
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+
+def captured(repo, tag):
+    result = subprocess.check_output(
+        ["agent-release-digest-memories", repo, tag], text=True
+    ).strip()
+    return set() if result == "[]" else set(result.split())
+
+
+def assessment(path):
+    lines = Path(path).read_text().rstrip().splitlines()
+    if not lines or not lines[-1].startswith("DIGEST: "):
+        raise ValueError("thread ended without a DIGEST line")
+    ideas = json.loads(lines[-1].removeprefix("DIGEST: "))
+    if not isinstance(ideas, list):
+        raise ValueError("expected an array of release observations")
+    by_key = {}
+    for idea in ideas:
+        if not isinstance(idea, dict) or idea.keys() != {"key", "title", "content", "scope", "topics"}:
+            raise ValueError("each idea needs key, title, content, scope and topics")
+        key = idea["key"]
+        if not isinstance(key, str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", key) or key in by_key:
+            raise ValueError("expected a unique lowercase topic key per observation")
+        if idea["scope"] not in ("global", "project"):
+            raise ValueError(f"invalid memory scope for {key}")
+        if not all(isinstance(idea[k], str) and idea[k].strip() for k in ("title", "content")):
+            raise ValueError(f"missing title or content for {key}")
+        topics = idea["topics"]
+        if not isinstance(topics, list) or not all(
+            isinstance(t, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]*", t)
+            and not t.startswith("release-idea-") for t in topics
+        ):
+            raise ValueError(f"invalid topic tags for {key}")
+        by_key[key] = idea
+    return by_key
+
+
+async def save(repo, tag, ideas):
+    server = StdioServerParameters(
+        command="sh",
+        args=["/usr/local/share/agent-marketplace/plugins/mnemonic/scripts/mnemonic-mcp.sh"],
+        env=dict(os.environ),
+    )
+    cwd = os.environ.get("DIGEST_PROJECT_MEMORY", "/workspace/kaizen/memory")
+    async with stdio_client(server) as (reader, writer), ClientSession(reader, writer) as client:
+        await client.initialize()
+        for key, idea in ideas.items():
+            tags = ["observation", "release-digest", f"release-idea-{key}", *idea["topics"]]
+            if idea["scope"] == "global":
+                tags.append("project:kaizen")
+            source = f"[Release notes](https://github.com/{repo}/releases/tag/{tag})"
+            result = await client.call_tool("remember", {
+                "scope": idea["scope"], "cwd": cwd, "title": idea["title"],
+                "content": f"{idea['content'].strip()}\n\n{source}", "tags": tags,
+            })
+            receipt = result.structuredContent or {}
+            if result.isError or receipt.get("persistence", {}).get("durability") not in {"committed", "pushed"}:
+                raise RuntimeError(f"Mnemonic did not commit {key}: {result.content}")
+
+
+def main():
+    repo, tag, path = sys.argv[1:]
+    ideas = assessment(path)
+    previous = captured(repo, tag)
+    missing = {k: v for k, v in ideas.items() if k not in previous}
+    if missing:
+        asyncio.run(save(repo, tag, missing))
+    if captured(repo, tag) != previous.union(ideas):
+        raise RuntimeError("committed observations do not match the assessment")
+    print(f"Verified {len(previous.union(ideas))} release observations")
+
+
+if __name__ == "__main__":
+    main()

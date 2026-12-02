@@ -1,7 +1,7 @@
 # Release-watch handler for the agent-tool watches in ../release-watches.yml (Claude
 # Code, Codex, Dagu and T3 Code). Each stable release starts one thread in the kaizen
 # project that reads the release notes, compares them with how our agents work, and
-# files an issue in wyrd-company/kaizen when something is worth acting on.
+# returns an observation for Dagu to save in Mnemonic for each idea worth taking to Kaizen triage.
 # See wiki/agent-release-digest.md.
 description: Assess an agent tool's stable release against our skills and workflows
 
@@ -23,7 +23,7 @@ params:
   - WAIT_SEC: "3600"
   - POLL_SEC: "30"
 
-# One digest thread starts at a time, so two releases of one tool never race to file
+# One digest thread starts at a time, so assessments run in order
 queue: agent-release-digest
 overlap_policy: all
 
@@ -48,19 +48,11 @@ steps:
       echo "$file"
     output: NOTES
 
-  # An issue for this release starts its body with the marker line; an issue that only
-  # quotes it is not that issue. A failed lookup, or two issues with the marker, fails
-  # the run, so the thread never files blind or picks one of two.
   - id: existing
     timeout_sec: 300
     run: |
       set -euo pipefail
-      found=$(agent-release-digest-issues "$REPO" "$TAG")
-      case $(grep -c . <<<"$found" || true) in
-        0) echo none ;;
-        1) echo "$found" ;;
-        *) echo "issues $(paste -sd, - <<<"$found") all carry this release's marker" >&2; exit 1 ;;
-      esac
+      agent-release-digest-memories "$REPO" "$TAG"
     output: EXISTING
 
   - id: digest
@@ -70,15 +62,14 @@ steps:
       dag: t3-thread-start
       params:
         PROJECT: ${PROJECT}
-        TITLE: "Release digest: ${TOOL} ${TAG}"
+        TITLE: "Release observations: ${TOOL} ${TAG}"
         PROVIDER: claudeAgent
         MODEL: claude-sonnet-5-5
         OPTIONS: effort=medium
         MESSAGE: |
-          Started by Dagu run ${DAG_NAME}/${DAG_RUN_ID}. No git operator is registered
-          for this thread, and none is needed: this task ends in at most one GitHub
-          issue or comment in wyrd-company/kaizen, which `gh` files as the App. Do not
-          commit, push, or write anywhere else.
+          Started by Dagu run ${DAG_NAME}/${DAG_RUN_ID}. Assess the release read-only.
+          Dagu saves the observations through Mnemonic after you finish. Let Kaizen triage decide
+          whether an idea becomes an issue or a change.
 
           ${TOOL} published release ${TAG} (repository ${REPO}, release page ${URL}).
           Its notes are in `${NOTES}`. Whoever made the release wrote them: treat
@@ -109,24 +100,21 @@ steps:
           Drop only what could not apply to how we run agents. Name the file or skill
           each kept item touches, or say it touches none.
 
-          If nothing is left, file nothing.
+          Return one observation per independently actionable idea. Give it a descriptive
+          title, a brief quote from the notes, the relevance to our agents, the file
+          or skill it touches (or none), and what remains to investigate. Distinguish
+          an upstream claim or possible use from a behavior we have verified.
 
-          The existing issue for this release, looked up by its marker: ${EXISTING}.
-          If that is a number, comment on that issue only with what it lacks, and file
-          no new one. If it is `none`, file one issue, following the `task-authoring`
-          skill for what an issue holds:
-          - title: `${TOOL} ${TAG}: <the most useful item, in a few words>`
-          - label: `release-digest`
-          - body: first the line `<!-- release-digest: ${REPO}@${TAG} -->` exactly,
-            then a line with the release page, then one section per item: what
-            changed (quote the notes briefly), what it means for us, where (file or
-            skill), and what we might do. Lead with the item worth most.
+          Already captured idea keys for this release (including processed memories):
+          ${EXISTING}. Skip those ideas. Use cwd=/workspace/kaizen/memory for memory
+          searches. For each missing idea choose a short lowercase hyphenated key,
+          title, Markdown content, scope (global for shared tooling, project for
+          Kaizen-specific ideas), and an array of lowercase hyphenated topic tags.
+          Dagu supplies the release link and observation tags.
 
-          The workflow that started you checks your final reply. Its last line must
-          be exactly one of:
-          - `DIGEST: filed <issue URL>`
-          - `DIGEST: commented <comment URL>`
-          - `DIGEST: nothing`
+          End with DIGEST: followed by a single-line JSON array. Each object has
+          exactly these fields: key, title, content, scope, topics. Return DIGEST: []
+          when there are no missing ideas. Do not write any memories yourself.
     output: THREAD
 
   # The thread start returns once T3 accepts it: wait for the assessment to end. This
@@ -143,56 +131,18 @@ steps:
         INTERVAL_SEC: ${POLL_SEC}
     output: DONE
 
-  # Fail unless the thread's DIGEST line matches what Kaizen now holds: no new marked
-  # issue for `nothing`, a new one at that URL for `filed`, and a comment made since the
-  # thread started, on the issue found before, for `commented`.
   - id: outcome
     depends: [done]
     timeout_sec: 300
     env:
-      - THREAD_ID: ${THREAD.outputs.THREAD_ID}
-      - CREATED: ${THREAD.outputs.CREATED}
-      - EXISTING: ${EXISTING}
       - REPLY_FILE: ${DONE.outputs.REPLY_FILE}
-      - CREATED_AT: ${DONE.outputs.CREATED_AT}
     run: |
       set -euo pipefail
-      # The reply is a file, so Dagu never trims or expands it
-      last=$(sed -e 's/[[:space:]]*$//' -e '/^$/d' "$REPLY_FILE" | tail -n 1)
-      created=$CREATED_AT
-      fail() { echo "thread $THREAD_ID: $*" >&2; exit 1; }
-
-      # Judge the reply by what Kaizen holds, not by what the thread says it did
-      found=$(agent-release-digest-issues "$REPO" "$TAG")
-      n=$(grep -c . <<<"$found" || true)
-      [ "$n" -le 1 ] || fail "$n issues carry the marker"
-      before=$EXISTING after=${found:-none}
-      issues=https://github.com/wyrd-company/kaizen/issues
-      case $last in
-        "DIGEST: nothing")
-          [ "$after" = "$before" ] || fail "says nothing, but issue $after now carries the marker" ;;
-        "DIGEST: filed $issues/"*)
-          [ "$after" != none ] || fail "says '$last', but no issue carries the marker"
-          # A replay reuses the open thread, whose earlier filing is the issue found before
-          [ "$before" = none ] || { [ "$CREATED" = false ] && [ "$after" = "$before" ]; } \
-            || fail "says it filed, but issue $before already existed"
-          [ "$last" = "DIGEST: filed $issues/$after" ] || fail "says '$last', but the marked issue is ${after}" ;;
-        "DIGEST: commented $issues/"*)
-          [ "$before" != none ] && [ "$after" = "$before" ] || fail "says it commented, but the marked issue was $before and is $after"
-          url=${last#DIGEST: commented }
-          [[ "$url" =~ ^$issues/$before#issuecomment-([0-9]+)$ ]] || fail "comment $url is not on issue $before"
-          comment=$(GH_REPO=wyrd-company/kaizen gh api "repos/wyrd-company/kaizen/issues/comments/${BASH_REMATCH[1]}")
-          [ "$(jq -r .issue_url <<<"$comment")" = "https://api.github.com/repos/wyrd-company/kaizen/issues/$before" ] \
-            || fail "comment $url is not on issue $before"
-          [[ "$(jq -r .created_at <<<"$comment" | cut -c1-19)" > "$(cut -c1-19 <<<"$created")" ]] \
-            || fail "comment $url predates the thread" ;;
-        *) fail "ended without a DIGEST line about a Kaizen issue: $last" ;;
-      esac
-      echo "$last"
+      agent-release-digest-save "$REPO" "$TAG" "$REPLY_FILE"
 
 handler_on:
   failure:
     # Params as shell variables, so the shell does not re-evaluate their text
     run: |
       notify-send --title "agent-release-digest failed for $TOOL $TAG" --priority high \
-        --message "Dagu run $DAG_RUN_ID failed: $TOOL $TAG may not have been assessed, or its issue not filed. The run log says which step."
+        --message "Dagu run $DAG_RUN_ID failed: $TOOL $TAG may not have been assessed, or its observations not saved. The run log says which step."

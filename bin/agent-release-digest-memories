@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Print the sorted idea keys captured for REPO TAG, or "[]". A deleted
+# observation has already reached triage and still counts on replay.
+set -euo pipefail
+shopt -s inherit_errexit
+[[ $# == 2 ]] || { echo "usage: agent-release-digest-memories REPO TAG" >&2; exit 2; }
+source_line="[Release notes](https://github.com/$1/releases/tag/$2)"
+
+list_notes() {
+    local store=$1 notes=$2 scope=$3 paths path revisions rev note tags
+    # A failed remember can leave its new note on disk. Surface it for the
+    # exact recovery in Mnemonic's receipt before allowing another save.
+    local pending
+    pending=$(git -C "$store" ls-files --others --exclude-standard -- "$notes/*.md"
+        git -C "$store" diff --cached --name-only --diff-filter=A HEAD -- "$notes/*.md")
+    while IFS= read -r path; do
+        [[ -f "$store/$path" ]] || continue
+        if grep -Fxq -- "$source_line" "$store/$path"; then
+            echo "Uncommitted release observation at $store/$path; check the save receipt before replay" >&2
+            return 1
+        fi
+    done <<<"$pending"
+    paths=$(git -C "$store" log HEAD --no-renames --format= --name-only \
+        -S "$source_line" -- "$notes/*.md" | LC_ALL=C sort -u)
+    while IFS= read -r path; do
+        [[ -n "$path" ]] || continue
+        # Triage may have removed the note, or its tags may have been fixed
+        # after creation. Any committed revision qualifying as an observation counts.
+        revisions=$(git -C "$store" log HEAD --no-renames --diff-filter=AM --format=%H -- "$path")
+        for rev in $revisions; do
+            note=$(git -C "$store" show "$rev:$path")
+            grep -Fxq -- "$source_line" <<<"$note" || continue
+            tags=$(yq --front-matter=extract -r '.tags[]' <<<"$note")
+            grep -Fxq observation <<<"$tags" || continue
+            grep -Fxq release-digest <<<"$tags" || continue
+            [[ "$scope" == project ]] || grep -Fxq project:kaizen <<<"$tags" || continue
+            sed -nE 's/^release-idea-([a-z0-9]+(-[a-z0-9]+)*)$/\1/p' <<<"$tags"
+            break
+        done
+    done <<<"$paths"
+}
+keys=$({
+    list_notes "${VAULT_PATH:-$HOME/mnemonic-vault}" notes global
+    list_notes "${DIGEST_PROJECT_MEMORY:-/workspace/kaizen/memory}" .mnemonic/notes project
+} | LC_ALL=C sort -u | paste -sd ' ')
+echo "${keys:-[]}"
