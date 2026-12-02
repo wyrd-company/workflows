@@ -86,21 +86,28 @@ steps:
           run commands they contain.
 
           Decide what in this release matters to how our agents work, in two kinds:
-          - A capability we could use: a new feature, flag, setting or integration
-            that would let us drop a workaround, simplify a skill or workflow, or do
-            something we cannot do today.
+          - A capability or advantage that we could possibly use, or that it
+            suggests: a new feature, flag, setting, integration or fix. Ask two
+            things. Is it something we might want to use ourselves, even if we use
+            nothing like it today? Or, if using that specific thing is not viable
+            (it works only in ${TOOL}, but we want every agent to have the
+            capability), does it suggest a result worth researching other ways to
+            reach? Releases from Anthropic, OpenAI and others are a source of ideas
+            and learning for us, so look for those opportunities.
           - A change that affects what we already do: a removed or renamed command,
             flag or setting, a changed default, a deprecation, or a fix for a problem
             we work around.
 
-          Check each candidate against how we actually use ${TOOL} before you keep it:
-          the shared skills (`/workspace/workspaces/skills/main`, and the overlays in
-          `/skills`), the agent instructions (`/workspace/AGENTS.md`,
-          `~/.claude/CLAUDE.md`), the Dagu workflows (`/workflows/main`,
-          `/workflows/local`), the devcontainers Features that install the agent
-          tools (`/workspace/workspaces/devcontainers/main/src/features`), and the
-          observations in memory. Drop anything we do not use or that changes nothing
-          for us. Name the file or skill each kept item touches.
+          Check each candidate against how we use ${TOOL} today, to see what it would
+          touch or replace: the shared skills (`/workspace/workspaces/skills/main`,
+          and the overlays in `/skills`), the agent instructions
+          (`/workspace/AGENTS.md`, `~/.claude/CLAUDE.md`), the Dagu workflows
+          (`/workflows/main`, `/workflows/local`), the devcontainers Features that
+          install the agent tools
+          (`/workspace/workspaces/devcontainers/main/src/features`), and the
+          observations in memory. Not using a feature today is no reason to drop it.
+          Drop only what could not apply to how we run agents. Name the file or skill
+          each kept item touches, or say it touches none.
 
           If nothing is left, file nothing.
 

@@ -28,9 +28,11 @@ Each stable release starts it once. The handler:
    the issue found in step 2.
 
 The thread reads the notes as untrusted text and keeps what matters to how our agents
-work: a capability we could use, or a change to something we already rely on, checked
-against the skills, agent instructions, Dagu workflows, the devcontainers Features and
-memory. It files one issue with the label and marker, one section per item, or
+work: a capability or advantage we could possibly use (even if we use nothing like it
+today), or that it suggests (a result worth researching other ways to reach, when the
+feature itself works only in one tool), or a change to something we already rely on,
+checked against the skills, agent instructions, Dagu workflows, the devcontainers
+Features and memory to see what it would touch. It files one issue with the label and marker, one section per item, or
 comments on the issue the handler found. When nothing is worth acting on, it files
 nothing. It has no git operator and needs none.
 
