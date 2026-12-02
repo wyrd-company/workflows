@@ -636,9 +636,14 @@ class DaguFailureTriageTest(unittest.TestCase):
         self.assertEqual(self.run_recover(now=1001 + 21600).returncode, 0)
         msgs = self.read_t3_db()["messages"]
         self.assertEqual(len(msgs), 1)
-        self.assertIn("--sub-run-id child-64", msgs[0]["message"])
-        self.assertNotIn("--sub-run-id child-65", msgs[0]["message"])
+        listed_children = [line.split("--sub-run-id ")[1].split()[0]
+                           for line in msgs[0]["message"].splitlines() if "--sub-run-id " in line]
+        self.assertEqual(listed_children, [f"child-{i}" for i in range(1, 65)])
         self.assertIn("Additional failures omitted: 6", msgs[0]["message"])
+        state = json.loads((self.triage_state / "state.json").read_text())
+        incident = state["incidents"]["toolchain::standard-release-watch"]
+        self.assertEqual(incident["unknown_release_overflow"], 0)
+        self.assertEqual(incident["unknown_release_children"], [])
 
     def test_ignores_clean_success_abort_rejected(self) -> None:
         for ev in ("dag.run.succeeded", "dag.run.aborted", "dag.run.rejected", "dag.run.waiting"):
