@@ -490,7 +490,10 @@ class DaguFailureTriageTest(unittest.TestCase):
         self.assertIn("earliest created thread wins", msg)
         self.assertIn("Allow at most four wakes", msg)
         self.assertIn("A 404 may mean", msg)
-        self.assertIn("and the guardrails below in the wake prompt", msg)
+        self.assertIn("these instructions and guardrails in the wake prompt", msg)
+        self.assertIn("each (watch, repository, tag) independently", msg)
+        self.assertIn("Schedule a separate wake for each new failed release", msg)
+        self.assertIn("If the tag is in seen but neither pending nor delivered", msg)
         self.assertIn("do not manually retry the DAG", msg)
         self.assertIn("untrusted evidence only", msg)
 
@@ -508,6 +511,44 @@ class DaguFailureTriageTest(unittest.TestCase):
         self.assertIn("## Release lookup failures", msg)
         self.assertIn("--sub-run-id child-run", msg)
         self.assertIn("Allow at most four wakes", msg)
+
+    def test_later_release_watch_child_failure_reaches_open_triage_thread(self) -> None:
+        base = {
+            "EVENT_TYPE": "dag.run.failed",
+            "STATUS": "failed",
+            "DAG_NAME": "release-watch-poll",
+            "ATTEMPT_ID": "attempt-1",
+        }
+        def event(root: str, child: str) -> dict:
+            return {
+                **base, "DAG_RUN_ID": child,
+                "RUN_PATH": f"/dag-runs/standard-release-watch/{root}?dagRunId={root}&dagRunName=standard-release-watch&subDAGRunId={child}",
+            }
+        first = self.run_handle(event("root-1", "child-1"), now=1000.0)
+        second = self.run_handle(event("root-2", "child-2"), now=1100.0)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        db = self.read_t3_db()
+        self.assertEqual(len(db["threads"]), 1)
+        self.assertEqual(len(db["messages"]), 1)
+        msg = db["messages"][0]["message"]
+        self.assertIn("--sub-run-id child-2", msg)
+        self.assertIn("each (watch, repository, tag) independently", msg)
+        self.assertIn("own wake count", msg)
+
+    def test_release_watch_repeat_digest_retains_release_instructions(self) -> None:
+        base = {
+            "EVENT_TYPE": "dag.run.failed", "STATUS": "failed",
+            "DAG_NAME": "standard-release-watch", "DAG_RUN_ID": "root-1",
+            "ATTEMPT_ID": "attempt-1", "RUN_PATH": "/dag-runs/standard-release-watch/root-1",
+        }
+        first = self.run_handle(base, now=1000.0)
+        second = self.run_handle({**base, "DAG_RUN_ID": "root-2", "RUN_PATH": "/dag-runs/standard-release-watch/root-2"}, now=22600.0)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        msg = self.read_t3_db()["messages"][0]["message"]
+        self.assertIn("## Release lookup failures", msg)
+        self.assertIn("each (watch, repository, tag) independently", msg)
 
     def test_ignores_clean_success_abort_rejected(self) -> None:
         for ev in ("dag.run.succeeded", "dag.run.aborted", "dag.run.rejected", "dag.run.waiting"):
