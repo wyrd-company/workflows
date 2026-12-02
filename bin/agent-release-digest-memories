@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Print the sorted Mnemonic IDs captured for REPO TAG, or "none". A deleted
+# observation has already reached triage and still counts on replay.
+set -euo pipefail
+shopt -s inherit_errexit
+[[ $# == 2 ]] || { echo "usage: agent-release-digest-memories REPO TAG" >&2; exit 2; }
+source_line="Release: https://github.com/$1/releases/tag/$2"
+
+list_notes() {
+    local store=$1 notes=$2 scope=$3 paths path revisions rev note tags
+    paths=$(git -C "$store" log HEAD --no-renames --format= --name-only \
+        -S "$source_line" -- "$notes/*.md" | LC_ALL=C sort -u)
+    while IFS= read -r path; do
+        [[ -n "$path" ]] || continue
+        # Triage may have removed the note, or its tags may have been fixed
+        # after creation. Any committed revision qualifying as an observation counts.
+        revisions=$(git -C "$store" log HEAD --no-renames --diff-filter=AM --format=%H -- "$path")
+        for rev in $revisions; do
+            note=$(git -C "$store" show "$rev:$path")
+            grep -Fxq -- "$source_line" <<<"$note" || continue
+            tags=$(yq --front-matter=extract -r '.tags[]' <<<"$note")
+            grep -Fxq observation <<<"$tags" || continue
+            grep -Fxq release-digest <<<"$tags" || continue
+            [[ "$scope" == project ]] || grep -Fxq project:kaizen <<<"$tags" || continue
+            basename "$path" .md
+            break
+        done
+    done <<<"$paths"
+}
+ids=$({
+    list_notes "${VAULT_PATH:-$HOME/mnemonic-vault}" notes global
+    list_notes "${DIGEST_PROJECT_MEMORY:-/workspace/kaizen/memory}" .mnemonic/notes project
+} | LC_ALL=C sort -u | paste -sd ' ')
+echo "${ids:-none}"
