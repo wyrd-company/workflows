@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Keep the production Mnemonic launcher and server. Substitute only the
+# embedding and vault configuration provided by the workspace secret service.
+set -eu
+[[ "$1" == "-config=/etc/mnemonic/config.hcl" && "$2" == "-once" ]]
+[[ "$VAULT_PATH" == "$STUB_STATE/../vault" || "$VAULT_PATH" == "${STUB_STATE%/stub}/vault" ]]
+[[ "${STUB_MNEMONIC_FAIL:-0}" != 1 ]] || exit 1
+shift 2
+export EMBED_PROVIDER=ollama OLLAMA_URL=http://127.0.0.1:1
+exec "$@"

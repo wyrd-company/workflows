@@ -15,10 +15,7 @@ if [ "$1 $2" = "thread show" ]; then
     echo "$n" >"$count"
     status=${STUB_T3_STATUS:-completed}
     [ "$n" -gt "${STUB_T3_RUNNING_SHOWS:-0}" ] || status=running
-    if [[ "$status" == completed && -n "${STUB_MEMORY_COMMIT:-}" ]]; then
-        git -C "$VAULT_PATH" checkout -q "$STUB_MEMORY_COMMIT"
-    fi
-    jq -n --arg id "$3" --arg s "$status" --arg r "${STUB_T3_REPLY-DIGEST: nothing}" \
+    jq -n --arg id "$3" --arg s "$status" --arg r "${STUB_T3_REPLY-DIGEST: []}" \
         '{thread: {threadId: $id, status: $s, link: ("https://t3/" + $id), createdAt: "2026-11-29T01:00:00.000Z"}, error: null,
           messages: [{role: "assistant", text: ("Assessed.\n" + $r + "\n")}]}'
     exit 0

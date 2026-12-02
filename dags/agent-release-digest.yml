@@ -1,7 +1,7 @@
 # Release-watch handler for the agent-tool watches in ../release-watches.yml (Claude
 # Code, Codex, Dagu and T3 Code). Each stable release starts one thread in the kaizen
 # project that reads the release notes, compares them with how our agents work, and
-# saves a Mnemonic observation for each idea worth taking to Kaizen triage.
+# returns an observation for Dagu to save in Mnemonic for each idea worth taking to Kaizen triage.
 # See wiki/agent-release-digest.md.
 description: Assess an agent tool's stable release against our skills and workflows
 
@@ -67,8 +67,8 @@ steps:
         MODEL: claude-sonnet-5-5
         OPTIONS: effort=medium
         MESSAGE: |
-          Started by Dagu run ${DAG_NAME}/${DAG_RUN_ID}. Save release observations through
-          Mnemonic only. Leave GitHub and workspace files alone. Let Kaizen triage decide
+          Started by Dagu run ${DAG_NAME}/${DAG_RUN_ID}. Assess the release read-only.
+          Dagu saves the observations through Mnemonic after you finish. Let Kaizen triage decide
           whether an idea becomes an issue or a change.
 
           ${TOOL} published release ${TAG} (repository ${REPO}, release page ${URL}).
@@ -100,23 +100,21 @@ steps:
           Drop only what could not apply to how we run agents. Name the file or skill
           each kept item touches, or say it touches none.
 
-          Save one memory per independently actionable idea. Give it a descriptive
+          Return one observation per independently actionable idea. Give it a descriptive
           title, a brief quote from the notes, the relevance to our agents, the file
           or skill it touches (or none), and what remains to investigate. Distinguish
           an upstream claim or possible use from a behavior we have verified.
 
-          These memory IDs already cover ideas from this release, including ones
-          triage has processed: ${EXISTING}. Reuse those IDs for the same ideas.
-          If an ID is unclear, inspect the note or its committed history. Save only
-          missing ideas. For every Mnemonic call use cwd=/workspace/kaizen/memory.
-          On remember, set scope=global for shared tooling and add project:kaizen,
-          or scope=project for an idea specific to Kaizen. Tag each note observation,
-          release-digest and its topics. Include this exact line in the body:
-          Release: https://github.com/${REPO}/releases/tag/${TAG}
+          Already captured idea keys for this release (including processed memories):
+          ${EXISTING}. Skip those ideas. Use cwd=/workspace/kaizen/memory for memory
+          searches. For each missing idea choose a short lowercase hyphenated key,
+          title, Markdown content, scope (global for shared tooling, project for
+          Kaizen-specific ideas), and an array of lowercase hyphenated topic tags.
+          Dagu supplies the release link and observation tags.
 
-          Report all IDs for this release, including the ones already captured.
-          End with `DIGEST: memories <space-separated memory IDs>` or, when there
-          are no current or previous ideas to report, `DIGEST: nothing`.
+          End with DIGEST: followed by a single-line JSON array. Each object has
+          exactly these fields: key, title, content, scope, topics. Return DIGEST: []
+          when there are no missing ideas. Do not write any memories yourself.
     output: THREAD
 
   # The thread start returns once T3 accepts it: wait for the assessment to end. This
@@ -140,18 +138,7 @@ steps:
       - REPLY_FILE: ${DONE.outputs.REPLY_FILE}
     run: |
       set -euo pipefail
-      last=$(sed -e 's/[[:space:]]*$//' -e '/^$/d' "$REPLY_FILE" | tail -n 1)
-      captured=$(agent-release-digest-memories "$REPO" "$TAG")
-      if [[ "$last" == "DIGEST: memories "* ]]; then
-        read -ra ids <<<"${last#DIGEST: memories }"
-        reported=$(printf '%s\n' "${ids[@]}" | LC_ALL=C sort | paste -sd ' ')
-        [[ -n "$reported" && "$captured" != none && "$reported" == "$captured" ]]
-      elif [[ "$last" == "DIGEST: nothing" ]]; then
-        [[ "$captured" == none ]]
-      else
-        false
-      fi || { echo "Reply '$last' does not match captured memory IDs: $captured" >&2; exit 1; }
-      echo "$last"
+      agent-release-digest-save "$REPO" "$TAG" "$REPLY_FILE"
 
 handler_on:
   failure:
