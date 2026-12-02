@@ -20,6 +20,8 @@ Guarantees:
 - Enforces storm control: one open thread per DAG, 6-hour repeat digests, 6-hour
   reopen cooldown requiring a fresh failure after expiry, and 5 new threads/hour
   per workspace (counting reconciled creations exactly once).
+- For release-watch, forwards new release lookup failures to the open thread;
+  batches child failures with unreadable logs for the recovery runner.
 - Retries failed initial T3 turns on the existing thread, drains pending updates
   on open threads after T3 outages, falls back to rate-limited ntfy alerts, and
   excludes recovery/helper DAGs (and their children) to prevent recursion.
@@ -395,9 +397,11 @@ def helper_path(name: str) -> str:
     return name
 
 
-def release_lookup_keys(logs: dict[str, Any]) -> list[str]:
+def release_lookup_keys(logs: dict[str, Any]) -> tuple[list[str], bool]:
     """Identify lookup failures in bounded, validated step stderr; logs remain untrusted."""
     keys: list[str] = []
+    readable = False
+    incomplete = False
     pattern = re.compile(r"^release-watch: ([a-z0-9_-]+): cannot tell whether (\S+) is a prerelease, retrying next poll:")
     for entry in (logs.get("step_logs") or [])[:10]:
         if entry.get("step") != "poll" or not entry.get("stderr"):
@@ -407,15 +411,18 @@ def release_lookup_keys(logs: dict[str, Any]) -> list[str]:
                 fh.seek(0, os.SEEK_END)
                 fh.seek(max(0, fh.tell() - 65536))
                 lines = fh.read(65536).decode("utf-8", errors="replace").splitlines()
+                readable = True
         except OSError:
             continue
         for line in lines:
             match = pattern.match(line)
-            if match:
+            if match and len(match.group(2)) > 256:
+                incomplete = True
+            elif match:
                 key = json.dumps([match.group(1), match.group(2)], separators=(",", ":"))
                 if key not in keys:
                     keys.append(key)
-    return keys
+    return keys, readable and not incomplete
 
 
 def check_t3_thread_state(
@@ -1006,6 +1013,31 @@ def deliver_open_thread_updates(
             del delivered_sub_runs[:-512]
     incident["pending_child_updates"] = remaining_children
 
+    unknown = incident.get("unknown_release_children") or []
+    if unknown and now >= float(incident.get("unknown_release_due_at") or 0):
+        lines = [
+            "[automation update, not from a human operator]",
+            "These release-watch child failures had unreadable poll logs when received. "
+            "Inspect each run for new release lookup failures; the list is not evidence "
+            "that every failure was a release lookup.",
+            f"Additional failures recorded since opening: {int(incident.get('repeat_count') or 0)}",
+        ]
+        dagu_cfg = str(cfg.get("dagu_config") or "/etc/dagu/config.yml")
+        for ev in unknown:
+            cmd = ["dagu", "status", "-c", dagu_cfg, "--run-id", str(ev["root_run_id"]),
+                   "--sub-run-id", str(ev["sub_run_id"]), str(ev["root_dag"])]
+            lines.append("- " + shlex.join(cmd))
+        if incident.get("unknown_release_overflow"):
+            lines.append(f"- Additional failures omitted: {int(incident['unknown_release_overflow'])}; inspect Dagu history.")
+        lines.extend(release_lookup_instructions())
+        ok, err = send_t3_message(str(incident["thread_id"]), "\n".join(lines) + "\n", budget.t3_timeout())
+        if not ok:
+            return ("t3_error", err)
+        incident["unknown_release_children"] = []
+        incident["unknown_release_overflow"] = 0
+        incident["unknown_release_due_at"] = 0
+        incident["last_digest_at"] = now
+
     # 2. Send repeat digest if due (either scheduled on handle or retried via recover).
     digest_interval = float(cfg.get("digest_interval_sec", 21600))
     last_digest = float(incident.get("last_digest_at") or 0)
@@ -1159,7 +1191,9 @@ def cmd_handle(cfg: dict[str, Any]) -> int:
             "logs": logs,
             "observed_at": now,
         }
-        lookup_keys = release_lookup_keys(logs) if root_dag == "standard-release-watch" and is_child else []
+        lookup_keys, lookup_readable = (release_lookup_keys(logs)
+                                        if root_dag == "standard-release-watch" and is_child
+                                        else ([], True))
 
         # Persist event tuple BEFORE attempting any T3 call.
         state["seen_events"][event_tuple_key] = now
@@ -1242,6 +1276,19 @@ def cmd_handle(cfg: dict[str, Any]) -> int:
                 if not any(q.get("sub_run_id") == sub_run_id for q in queued):
                     queued.append(event_record)
                 incident["pending_update"] = True
+
+            # Missing child logs cannot establish whether this was a new release.
+            # Queue a bounded batch for the periodic recovery runner, so one isolated
+            # failure is not lost and an outage cannot send a message on every poll.
+            elif (root_dag == "standard-release-watch" and is_child and sub_run_id
+                  and not lookup_readable and incident.get("state") in {"open", "pending"}):
+                unknown = incident.setdefault("unknown_release_children", [])
+                if len(unknown) < 64:
+                    unknown.append(event_record)
+                else:
+                    incident["unknown_release_overflow"] = int(incident.get("unknown_release_overflow") or 0) + 1
+                if not incident.get("unknown_release_due_at"):
+                    incident["unknown_release_due_at"] = now + float(cfg.get("digest_interval_sec", 21600))
 
             save_state_atomic(state_file, state)
 
@@ -1388,7 +1435,8 @@ def cmd_recover(cfg: dict[str, Any]) -> int:
             for inc in state["incidents"].values()
             if inc.get("state") == "open"
             and inc.get("thread_id")
-            and (inc.get("pending_update") or inc.get("pending_child_updates"))
+            and (inc.get("pending_update") or inc.get("pending_child_updates")
+                 or (inc.get("unknown_release_children") and now >= float(inc.get("unknown_release_due_at") or 0)))
         ]
         open_updates.sort(key=lambda inc: float(inc.get("latest_event", {}).get("observed_at") or 0))
         for inc in open_updates:

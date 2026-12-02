@@ -588,6 +588,38 @@ class DaguFailureTriageTest(unittest.TestCase):
         self.assertIn("## Release lookup failures", msg)
         self.assertIn("each (watch, repository, tag) independently", msg)
 
+    def test_release_watch_missing_log_recovers_without_another_failure(self) -> None:
+        def event(index: int) -> dict:
+            root, child = f"root-{index}", f"child-{index}"
+            return {"EVENT_TYPE": "dag.run.failed", "STATUS": "failed", "DAG_NAME": "release-watch-poll",
+                    "DAG_RUN_ID": child, "ATTEMPT_ID": "a1",
+                    "RUN_PATH": f"/dag-runs/standard-release-watch/{root}?dagRunId={root}&dagRunName=standard-release-watch&subDAGRunId={child}"}
+        self.assertEqual(self.run_handle(event(0), now=1000).returncode, 0)
+        for i in range(1, 5):
+            self.assertEqual(self.run_handle(event(i), now=1000 + i * 900).returncode, 0)
+        self.assertEqual(len(self.read_t3_db()["messages"]), 0)
+        self.assertEqual(self.run_recover(now=1000 + 900 + 21600).returncode, 0)
+        msgs = self.read_t3_db()["messages"]
+        self.assertEqual(len(msgs), 1)
+        for i in range(1, 5):
+            self.assertIn(f"--sub-run-id child-{i}", msgs[0]["message"])
+        self.assertIn("unreadable poll logs", msgs[0]["message"])
+        self.assertIn("## Release lookup failures", msgs[0]["message"])
+        self.assertEqual(self.run_recover(now=1000 + 900 + 43200).returncode, 0)
+        self.assertEqual(len(self.read_t3_db()["messages"]), 1)
+
+    def test_initial_parent_first_delivers_unreadable_child_context(self) -> None:
+        parent = {"EVENT_TYPE": "dag.run.failed", "STATUS": "failed", "DAG_NAME": "standard-release-watch",
+                  "DAG_RUN_ID": "root", "ATTEMPT_ID": "parent", "RUN_PATH": "/dag-runs/standard-release-watch/root"}
+        child = {"EVENT_TYPE": "dag.run.failed", "STATUS": "failed", "DAG_NAME": "release-watch-poll",
+                 "DAG_RUN_ID": "child", "ATTEMPT_ID": "child",
+                 "RUN_PATH": "/dag-runs/standard-release-watch/root?dagRunId=root&dagRunName=standard-release-watch&subDAGRunId=child"}
+        self.assertEqual(self.run_handle(parent, now=1000).returncode, 0)
+        self.assertEqual(self.run_handle(child, now=1001).returncode, 0)
+        msgs = self.read_t3_db()["messages"]
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("--sub-run-id child", msgs[0]["message"])
+
     def test_ignores_clean_success_abort_rejected(self) -> None:
         for ev in ("dag.run.succeeded", "dag.run.aborted", "dag.run.rejected", "dag.run.waiting"):
             proc = self.run_handle(
