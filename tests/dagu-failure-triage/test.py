@@ -524,6 +524,13 @@ class DaguFailureTriageTest(unittest.TestCase):
                 **base, "DAG_RUN_ID": child,
                 "RUN_PATH": f"/dag-runs/standard-release-watch/{root}?dagRunId={root}&dagRunName=standard-release-watch&subDAGRunId={child}",
             }
+        err = self.dagu_logs / "second.err"
+        self.create_attempt_status(
+            root_dag="standard-release-watch", root_run_id="root-2", sub_run_id="child-2",
+            attempt_id="attempt-1", sched_log=self.dagu_logs / "sched.log",
+            step_out=self.dagu_logs / "second.out", step_err=err, step_name="poll",
+        )
+        err.write_text("release-watch: codex-digest: cannot tell whether rust-v1.0.0 is a prerelease, retrying next poll: HTTP 404\n")
         first = self.run_handle(event("root-1", "child-1"), now=1000.0)
         second = self.run_handle(event("root-2", "child-2"), now=1100.0)
         self.assertEqual(first.returncode, 0, first.stderr)
@@ -535,6 +542,37 @@ class DaguFailureTriageTest(unittest.TestCase):
         self.assertIn("--sub-run-id child-2", msg)
         self.assertIn("each (watch, repository, tag) independently", msg)
         self.assertIn("own wake count", msg)
+
+    def test_release_watch_repeats_do_not_flood_triage(self) -> None:
+        def event(index: int, log: str) -> dict:
+            root, child = f"root-{index}", f"child-{index}"
+            err = self.dagu_logs / f"{child}.err"
+            self.create_attempt_status(
+                root_dag="standard-release-watch", root_run_id=root, sub_run_id=child,
+                attempt_id="attempt-1", sched_log=self.dagu_logs / f"{child}.log",
+                step_out=self.dagu_logs / f"{child}.out", step_err=err, step_name="poll",
+            )
+            err.write_text(log)
+            return {
+                "EVENT_TYPE": "dag.run.failed", "STATUS": "failed", "DAG_NAME": "release-watch-poll",
+                "DAG_RUN_ID": child, "ATTEMPT_ID": "attempt-1",
+                "RUN_PATH": f"/dag-runs/standard-release-watch/{root}?dagRunId={root}&dagRunName=standard-release-watch&subDAGRunId={child}",
+            }
+
+        error = "release-watch: codex: cannot tell whether v1 is a prerelease, retrying next poll: HTTP 404\n"
+        self.assertEqual(self.run_handle(event(0, error), now=1000).returncode, 0)
+        for index in range(1, 9):
+            log = error if index % 2 else "release-watch: feed: HTTP 503\n"
+            if index % 2 == 0:  # parent arrives first for half of the later runs
+                parent = {"EVENT_TYPE": "dag.run.failed", "STATUS": "failed",
+                          "DAG_NAME": "standard-release-watch", "DAG_RUN_ID": f"root-{index}",
+                          "ATTEMPT_ID": "parent", "RUN_PATH": f"/dag-runs/standard-release-watch/root-{index}"}
+                self.assertEqual(self.run_handle(parent, now=1000 + index * 900).returncode, 0)
+            self.assertEqual(self.run_handle(event(index, log), now=1000 + index * 900).returncode, 0)
+        self.assertEqual(len(self.read_t3_db()["messages"]), 0)
+        fresh = "release-watch: codex: cannot tell whether v2 is a prerelease, retrying next poll: HTTP 404\n"
+        self.assertEqual(self.run_handle(event(9, fresh), now=1000 + 9 * 900).returncode, 0)
+        self.assertEqual(len(self.read_t3_db()["messages"]), 1)
 
     def test_release_watch_repeat_digest_retains_release_instructions(self) -> None:
         base = {
