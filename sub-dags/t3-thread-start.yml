@@ -11,6 +11,7 @@ params:
   - PROJECT: ""
   - TITLE: ""
   - MESSAGE: ""
+  - SEND_ON_REUSE: "false"
   - PROVIDER: ""
   - MODEL: ""
   - OPTIONS: ""
@@ -39,6 +40,7 @@ steps:
       [ -n "${BRANCH:-}" ] && args+=(--branch "${BRANCH}")
       [ -n "${THREAD_ID:-}" ] && args+=(--thread-id "${THREAD_ID}")
       [ -n "${BANNER:-}" ] && args+=(--banner "${BANNER}")
+      [ "${SEND_ON_REUSE}" = true ] && args+=(--send-if-exists "${MESSAGE}")
       printf '%s' "${MESSAGE}" | t3-thread-start "${args[@]}" --message -
   - name: thread_id
     depends: [start]

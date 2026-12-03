@@ -132,12 +132,27 @@ class Case:
                         UPSTREAM_WATCH_NOW="2026-11-21T00:00:00Z")
         with open(f"{self.dir}/dagu", "w") as f:
             f.write(f"""#!/usr/bin/env bash
-[ -f {self.dir}/dagu-fail ] && {{ echo "Error: queue is down" >&2; exit 1; }}
+action="$1"
 while [ $# -gt 0 ]; do [ "$1" = --run-id ] && rid="$2"; shift; done
-if grep -qx "$rid" {self.dir}/rids 2>/dev/null; then echo "Error: dag-run $rid already exists" >&2; exit 1; fi
-echo "$rid" >> {self.dir}/rids
-cat >> {self.dir}/enqueued.jsonl; echo >> {self.dir}/enqueued.jsonl
-[ -f {self.dir}/dagu-crash ] && {{ rm {self.dir}/dagu-crash; kill -9 $PPID; }}
+if [ "$action" = history ]; then
+    if [ -f "{self.dir}/$rid.status" ]; then
+        printf '[{{"dagRunId":"%s","status":"%s","finishedAt":"%s"}}]\n' "$rid" "$(cat "{self.dir}/$rid.status")" "$(cat "{self.dir}/$rid.time")"
+    else
+        echo '[]'
+    fi
+    exit 0
+fi
+[ "$action" = enqueue ] || exit 2
+[ -f "{self.dir}/dagu-fail" ] && {{ echo "Error: queue is down" >&2; exit 1; }}
+if [ -f "{self.dir}/$rid.status" ]; then echo "Error: dag-run $rid already exists" >&2; exit 1; fi
+cat >> "{self.dir}/enqueued.jsonl"; echo >> "{self.dir}/enqueued.jsonl"
+if [ -f "{self.dir}/hold-delivery" ]; then
+    echo queued > "{self.dir}/$rid.status"
+else
+    echo succeeded > "{self.dir}/$rid.status"
+fi
+echo "$UPSTREAM_WATCH_NOW" > "{self.dir}/$rid.time"
+[ -f "{self.dir}/dagu-crash" ] && {{ rm "{self.dir}/dagu-crash"; kill -9 $PPID; }}
 exit 0
 """)
         os.chmod(f"{self.dir}/dagu", 0o755)
@@ -179,6 +194,10 @@ exit 0
     def state(self):
         with open(f"{self.dir}/state/acme_tool_7.json") as f:
             return json.load(f)
+
+    def set_status(self, rid, status):
+        with open(f"{self.dir}/{rid}.status", "w") as f:
+            f.write(status)
 
 
 # --- issues ------------------------------------------------------------------
@@ -297,6 +316,40 @@ check("a failed run is kept to retry", c.state().get("pending"))
 os.remove(f"{c.dir}/dagu-fail")
 r = c.run("poll")
 check("the next poll delivers it", r.returncode == 0 and len(c.enqueued()) == 1)
+
+c = Case("thread-start-fails")
+c.add()
+c.timeline.append(comment(3, "maintainer", "reply", "MEMBER"))
+c.touch()
+open(f"{c.dir}/hold-delivery", "w").close()
+r = c.run("poll")
+first = c.state()["pending"]["rid"]
+check("enqueueing leaves the reply pending", r.returncode == 0 and len(c.enqueued()) == 1)
+r = c.run("poll")
+check("a queued run is left alone", r.returncode == 0 and len(c.enqueued()) == 1)
+c.set_status(first, "running")
+r = c.run("poll")
+check("a running handler is left alone", r.returncode == 0 and len(c.enqueued()) == 1)
+c.set_status(first, "failed")
+r = c.run("poll")
+second = c.state()["pending"]["rid"]
+check("a failed launch is retried with a new run ID",
+      r.returncode == 0 and first != second and len(c.enqueued()) == 2)
+c.set_status(second, "failed")
+r = c.run("poll")
+third = c.state()["pending"]["rid"]
+check("the second failure fails the poll so its handler alerts",
+      r.returncode == 1 and second in r.stderr and len(c.enqueued()) == 3 and third != second)
+check("every attempt carries the same reply", c.enqueued()[0] == c.enqueued()[1] == c.enqueued()[2])
+c.run("delivered", "acme/tool", "7", first)
+check("a stale acknowledgement cannot clear the new attempt", c.state()["pending"]["rid"] == third)
+c.set_status(third, "running")
+r = c.run("delivered", "acme/tool", "7", third)
+check("delivery clears pending before the handler's wait finishes",
+      r.returncode == 0 and not c.state().get("pending") and not c.state().get("error"))
+c.set_status(third, "failed")
+r = c.run("poll")
+check("a failed wait does not send the reply a second time", r.returncode == 0 and len(c.enqueued()) == 3)
 
 c = Case("interrupted")
 c.add()
