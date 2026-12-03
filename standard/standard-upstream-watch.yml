@@ -13,4 +13,4 @@ steps:
 
 handler_on:
   failure:
-    run: notify-send --title "upstream-watch failed" --priority high --message "An upstream watch in this workspace failed (Dagu run ${DAG_RUN_ID}); replies may be missed. Run upstream-watch list."
+    run: notify-send --title "upstream-watch failed" --priority high --message "An upstream watch in this workspace failed (Dagu run ${DAG_RUN_ID}); Replies may be delayed. Run upstream-watch list for pending changes and errors."

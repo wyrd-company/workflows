@@ -32,6 +32,9 @@ URL_RE = re.compile(
 LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 MEMBERS = {"OWNER", "MEMBER", "COLLABORATOR"}
 HANDLER_DAG = "/workflows/main/sub-dags/upstream-watch-handle.yml"
+HANDLER_NAME = "upstream-watch-handle"
+ACTIVE_RUN = {"not_started", "queued", "running", "waiting"}
+FAILED_RUN = {"failed", "aborted", "rejected", "partially_succeeded"}
 USER_AGENT = "upstream-watch (workflows)"
 DAY = 86400
 RUN_ID_MAX = 63  # Dagu rejects longer run IDs
@@ -533,8 +536,11 @@ def summary(changes):
     return "\n".join(lines)
 
 
-def run_id(w, keys):
-    digest = hashlib.sha256("\0".join([w["key"]] + sorted(keys)).encode()).hexdigest()[:10]
+def run_id(w, keys, attempt=1):
+    parts = [w["key"]] + sorted(keys)
+    if attempt > 1:
+        parts.append(f"attempt:{attempt}")
+    digest = hashlib.sha256("\0".join(parts).encode()).hexdigest()[:10]
     slug = re.sub(r"[^a-z0-9-]", "-", w["key"])
     return f"uw-{slug[:RUN_ID_MAX - 14]}-{digest}"
 
@@ -545,21 +551,41 @@ def batch(w, info, changes):
     params = {"URL": info["url"], "REPO": f"{w['owner']}/{w['repo']}", "NUMBER": str(w["number"]),
               "KIND": info["kind"], "ROLE": info["role"], "OPERATOR": w["operator"],
               "PROJECT": w["project"], "CHANGES": summary(changes), "COUNT": str(len(changes))}
-    return {"rid": run_id(w, keys), "params": params, "keys": keys}
+    return {"rid": run_id(w, keys), "params": params, "keys": keys, "attempt": 1}
+
+
+def dagu(action, *args, body=None):
+    cmd = [env("UPSTREAM_WATCH_DAGU", "dagu"), action, "--config",
+           env("UPSTREAM_WATCH_DAGU_CONFIG", "/etc/dagu/config.yml"), *args]
+    try:
+        return subprocess.run(cmd, input=body, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Fail(f"Dagu {action}: {e}")
+
+
+def handler_run(rid):
+    # Search by ID across DAG names. Older enqueues inherited standard-upstream-watch.
+    out = dagu("history", "--run-id", rid, "--format", "json")
+    if out.returncode != 0:
+        raise Fail(f"cannot read Dagu run {rid}: {out.stderr.strip() or out.returncode}")
+    try:
+        runs = json.loads(out.stdout)
+        return next((run for run in runs if run["dagRunId"] == rid), {})
+    except (ValueError, KeyError, TypeError):
+        raise Fail(f"invalid Dagu history for {rid}")
 
 
 def enqueue(w, b, dry_run):
-    """Starts b's run. Returns an error, or None once Dagu has the run, now or before."""
+    """Queues this attempt. Acceptance only confirms that Dagu has the run."""
     if dry_run:
         print(f"would start {b['rid']}: {json.dumps(b['params'], sort_keys=True)}")
         return None
-    cmd = [env("UPSTREAM_WATCH_DAGU", "dagu"), "enqueue", "--config",
-           env("UPSTREAM_WATCH_DAGU_CONFIG", "/etc/dagu/config.yml"),
-           "--run-id", b["rid"], "--params-stdin", env("UPSTREAM_WATCH_HANDLER", HANDLER_DAG)]
+    params = dict(b["params"], STATE_DIR=os.path.abspath(state_dir()))
     try:
-        out = subprocess.run(cmd, input=json.dumps(b["params"]), capture_output=True, text=True)
-    except OSError as e:
-        return f"cannot run Dagu: {e}"
+        out = dagu("enqueue", "--name", HANDLER_NAME, "--run-id", b["rid"], "--params-stdin",
+                   env("UPSTREAM_WATCH_HANDLER", HANDLER_DAG), body=json.dumps(params))
+    except Fail as e:
+        return str(e)
     text = (out.stdout + out.stderr).strip()
     if out.returncode == 0 or "already exists" in text:
         print(f"{w['key']}: {len(b['keys'])} changes -> {b['rid']}")
@@ -580,9 +606,8 @@ def ended(info, at):
 def poll_one(w, dry_run):
     """Returns an error for the poll to report, or None.
 
-    A batch is saved as pending before Dagu is asked to run it, and replayed under the
-    same run ID until Dagu has it, so a crash or failure between the two neither loses
-    the batch nor starts it twice."""
+    Save the batch before enqueueing. Keep it until the handler confirms delivery.
+    Persist each attempt's ID before enqueueing so a poll can resume after a crash."""
     st = load_state(w["key"])
     at = now()
     if st and st.get("ended"):
@@ -608,12 +633,38 @@ def poll_one(w, dry_run):
         save()
         return report
 
-    if st.get("pending"):
-        error = enqueue(w, st["pending"], dry_run)
-        if error:
-            return failed(error)
-        st.pop("pending")
-        st.setdefault("info", {})["last_change"] = iso(at)
+    if pending := st.get("pending"):
+        try:
+            run = handler_run(pending["rid"]) if not dry_run else {}
+        except Fail as e:
+            return failed(str(e))
+        status = run["status"] if run else None
+        if status in ACTIVE_RUN:
+            return None
+        if status == "succeeded":
+            # Compatibility with a pending batch queued before handlers acknowledged.
+            st.pop("pending")
+            st.setdefault("info", {})["last_change"] = run.get("finishedAt") or iso(at)
+            st.pop("error", None)
+            save()
+        else:
+            alert = None
+            if status in FAILED_RUN:
+                attempt = pending.get("attempt", 1)
+                error = f"Dagu run {pending['rid']} {status} before thread delivery"
+                log(f"{w['key']}: {error}; retrying")
+                st["error"] = error
+                pending["attempt"] = attempt + 1
+                pending["rid"] = run_id(w, pending["keys"], pending["attempt"])
+                save()
+                if attempt == 2:
+                    alert = error
+            elif status is not None:
+                return failed(f"unknown Dagu run status {status!r} for {pending['rid']}")
+            error = enqueue(w, pending, dry_run)
+            if error:
+                return failed(f"{alert}; {error}" if alert else error)
+            return alert
     info, changes = observe(w, st)
     tags = info.pop("etags")
     own = info.pop("own", [])
@@ -643,11 +694,9 @@ def poll_one(w, dry_run):
         error = enqueue(w, b, dry_run)
         if error:
             return failed(error)
-        st.pop("pending")
-        info["last_change"] = iso(at)
     st.update({"url": w["url"], "info": info, "etags": tags, "last_poll": iso(at)})
     st.pop("error", None)
-    if not st.get("overflow") and ended(info, at):
+    if not (st.get("pending") or st.get("overflow")) and ended(info, at):
         st["ended"] = iso(at)
         print(f"{w['key']}: closed and quiet; watch ended")
     save()
@@ -655,6 +704,19 @@ def poll_one(w, dry_run):
 
 
 # --- commands --------------------------------------------------------------
+
+
+def cmd_delivered(repo, number, rid):
+    """Acknowledge only the current attempt, before the DAG waits for the thread."""
+    owner, name = repo.split("/", 1)
+    k = key(owner, name, int(number))
+    with lock():
+        st = load_state(k) or {}
+        if (st.get("pending") or {}).get("rid") == rid:
+            st.pop("pending")
+            st.pop("error", None)
+            st["info"]["last_change"] = iso(now())
+            save_state(k, st)
 
 
 def cmd_poll(dry_run):
@@ -749,9 +811,11 @@ def cmd_list():
         st = load_state(w["key"]) or {}
         info = st.get("info") or {}
         status = ("ended " + st["ended"][:10]) if st.get("ended") else (info.get("state") or "not polled")
+        pending = (st.get("pending") or {}).get("rid")
+        delivery = f"  pending: {pending}" if pending else ""
         err = f"  error: {st['error']}" if st.get("error") else ""
         print(f"{w['url']}  {info.get('kind', '?')}  {status}  last poll {st.get('last_poll', '-')}"
-              f"  -> {w['project']}{err}")
+              f"  -> {w['project']}{delivery}{err}")
 
 
 def main(argv):
@@ -766,6 +830,8 @@ def main(argv):
             print(f"{len(load_watches(missing_ok=False))} watches ok")
         elif cmd == "poll":
             cmd_poll(dry)
+        elif cmd == "delivered" and len(rest) == 3:
+            cmd_delivered(*rest)
         elif cmd == "add":
             cmd_add(rest)
         elif cmd == "remove" and len(rest) == 1:
