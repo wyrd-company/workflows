@@ -55,8 +55,8 @@ Set `url` to the watched issue, pull request or comment URL and `thread_id` to t
 
 For a pull request we opened, the watch reports these CI and merge changes.
 
-- A check fails, times out, fails to start or is cancelled while another check, status or Actions run is pending. A commit status moving to failure or error also counts. Reposting a still-failing status is silent. The completion summary waits for all checks, statuses and Actions runs to finish and for any workflow approval holds to clear.
-- GitHub Actions reports that a workflow needs approval before it can run, or names required reviewers for a pending deployment.
+- A check fails, times out or is cancelled while another check, status or Actions run is pending. An Actions workflow that fails to start and a commit status moving to failure or error also count. Reposting a still-failing status is silent. The summary of registered checks and statuses waits for pending CI and workflow approvals to clear.
+- GitHub Actions reports that a workflow needs approval before it can run, or names required reviewers for a pending deployment. Each environment awaiting approval can trigger its own notification in the same workflow attempt.
 - Every check GitHub requires on the base branch has passed while optional checks are still pending. GitHub counts successful, neutral and skipped check runs as passing.
 - A fresh watch or new head has had no check runs, commit statuses or Actions runs after 15 minutes. This requires a ready PR and an explicit required status check on the base branch. The alert arrives on the first scheduled poll that can confirm it. A watch saved before the timer was introduced starts waiting on its next head or when a draft becomes ready.
 - GitHub removes the PR from its merge queue without merging it. The notification includes the reason when GitHub supplies one.

@@ -562,16 +562,18 @@ def required_passed(w, pull, expected):
     return sorted({name for name, _, _ in required})
 
 
-def workflow_approvals(w, repo, pull, workflows):
-    """Find explicit approvals for this PR, including fork runs missing PR associations."""
+def workflow_events(w, repo, pull, workflows, checks_url):
+    """Find approvals and startup failures for this PR, even before a workflow has jobs."""
     head = pull["head"]
     head_repo = (head.get("repo") or {}).get("full_name", "").lower()
     unique = None
+    approvals, failures = [], []
     for run in workflows:
         if run["event"] != "pull_request":
             continue
         action_required = "action_required" in (run["status"], run["conclusion"])
-        if not action_required and run["status"] != "waiting":
+        startup_failed = run["status"] == "completed" and run["conclusion"] == "startup_failure"
+        if not (action_required or startup_failed or run["status"] == "waiting"):
             continue
         associated = run["pull_requests"]
         if associated:
@@ -586,12 +588,24 @@ def workflow_approvals(w, repo, pull, workflows):
                 unique = [p["number"] for p in matches if p["head"]["sha"] == head["sha"]] == [w["number"]]
             if not unique:
                 continue
-        if action_required:
-            yield run
-        else:
+        run_key = f"{head['sha']}:{run['id']}:{run['attempt']}"
+        url = run["url"] or checks_url
+        if startup_failed:
+            failures.append(change(f"workflow-startup-failure:{run_key}", "check_failure",
+                                   "workflow failed to start", url, detail=run["name"]))
+            continue
+        environments = [{}]
+        if not action_required:
             _, deployments, _, _ = api(f"{repo}/actions/runs/{run['id']}/pending_deployments")
-            if any(d.get("reviewers") for d in deployments):
-                yield run
+            environments = [d.get("environment") or {} for d in deployments if d.get("reviewers")]
+        for environment in environments:
+            env_name = environment.get("name")
+            env_id = environment.get("id") or environment.get("node_id") or env_name
+            suffix = f":environment:{env_id}" if env_id else ""
+            detail = f"{run['name']} / {env_name}" if env_name else run["name"]
+            approvals.append(change(f"workflow-approval:{run_key}{suffix}", "workflow_approval",
+                                    "CI waiting for maintainer approval", url, detail=detail))
+    return approvals, failures
 
 
 def workflow_snapshot(run):
@@ -609,7 +623,7 @@ def check_changes(w, repo, pull, runs, statuses, workflows, info, old, at):
     baseline = same_head and not old.get("check_events_initialized")
     info["check_events_initialized"] = True
     pending_checks = any(r["status"] != "completed" for r in runs) or any(s["state"] == "pending" for s in statuses)
-    approvals = list(workflow_approvals(w, repo, pull, workflows))
+    approvals, startup_failures = workflow_events(w, repo, pull, workflows, url)
     pending_workflows = bool(approvals) or any(run["status"] != "completed" for run in workflows)
     failures = [
         change(f"check-failure:{head}:run:{r['id']}:{r.get('completed_at')}:{r['conclusion']}",
@@ -624,13 +638,12 @@ def check_changes(w, repo, pull, runs, statuses, workflows, info, old, at):
                detail=s["context"])
         for s in statuses if s.get("id") and s["state"] in STATUS_FAILURES and s["context"] not in already_failing
     )
+    failures.extend(startup_failures)
     # Mark terminal failures seen even when the completion summary is the only wake.
     for c in failures:
         c["baseline"] = baseline or not (pending_checks or pending_workflows)
     yield from failures
-    for run in approvals:
-        c = change(f"workflow-approval:{head}:{run['id']}:{run['attempt']}", "workflow_approval",
-                   "CI waiting for maintainer approval", run["url"] or url, detail=run["name"])
+    for c in approvals:
         c["baseline"] = baseline
         yield c
 

@@ -621,6 +621,11 @@ def workflow(number, sha, status="completed", conclusion="action_required", prs=
             "html_url": f"https://github.com/acme/tool/actions/runs/{number}"}
 
 
+def deployment(env_id, name):
+    return {"environment": {"id": env_id, "name": name},
+            "reviewers": [{"type": "User", "reviewer": {"login": "maintainer"}}]}
+
+
 def review(number, editor, edited="2026-11-21T00:00:00Z"):
     return {"id": f"review-{number}", "url": f"https://github.com/acme/tool/pull/7#pullrequestreview-{number}",
             "author": {"login": "reviewer"}, "editor": {"login": editor}, "lastEditedAt": edited,
@@ -713,14 +718,60 @@ c.statuses = [{"id": 5, "context": "cla", "state": "success"}]
 c.publish()
 c.run("poll")
 c.statuses = [{"id": 6, "context": "cla", "state": "failure"}]
-c.runs.extend([job(2, "timeout", "timed_out"), job(3, "startup", "startup_failure")])
+c.runs.append(job(2, "timeout", "timed_out"))
 c.publish()
 c.run("poll")
 c.run("poll")
 q = c.enqueued()
-check("a status can fail again after recovery, and timeout and startup failures wake early",
-      len(q) == 2 and q[1]["COUNT"] == "3" and "status failed (cla)" in q[1]["CHANGES"]
-      and "check failed (timeout)" in q[1]["CHANGES"] and "check failed (startup)" in q[1]["CHANGES"])
+check("a status can fail again after recovery and a check timeout wakes early",
+      len(q) == 2 and q[1]["COUNT"] == "2" and "status failed (cla)" in q[1]["CHANGES"]
+      and "check failed (timeout)" in q[1]["CHANGES"])
+new_head = "c" * 40
+c.pull["head"]["sha"] = new_head
+c.commits[new_head] = {"committer": {"login": "maintainer"}}
+c.statuses = [{"id": 7, "context": "cla", "state": "failure"}]
+c.runs = [job(3, "slow")]
+c.publish()
+c.run("poll")
+q = c.enqueued()
+check("the same status context can fail on a new head before another check finishes",
+      len(q) == 3 and q[-1]["COUNT"] == "2" and "status failed (cla)" in q[-1]["CHANGES"]
+      and "new commits on the head branch" in q[-1]["CHANGES"])
+
+c = Case("workflow-startup-failure", kind="pull")
+c.runs = [job(1, "slow")]
+c.publish()
+c.add()
+sha = c.pull["head"]["sha"]
+c.workflows = [workflow(20, sha, "completed", "startup_failure"),
+               workflow(21, sha, "completed", "startup_failure", prs=(8,))]
+c.publish()
+c.run("poll")
+c.run("poll")
+q = c.enqueued()
+check("a jobless startup failure for this PR wakes the watcher while another check runs",
+      len(q) == 1 and q[0]["COUNT"] == "1" and "workflow failed to start (workflow 20)" in q[0]["CHANGES"]
+      and "/actions/runs/20" in q[0]["CHANGES"])
+c.workflows[0]["run_attempt"] = 2
+c.publish()
+c.run("poll")
+c.run("poll")
+q = c.enqueued()
+check("a startup failure in a new attempt alerts once",
+      len(q) == 2 and q[1]["COUNT"] == "1" and "workflow failed to start (workflow 20)" in q[1]["CHANGES"])
+
+c = Case("full-check-page", kind="pull")
+c.runs = [job(i, f"job {i}", "success") for i in range(1, 101)]
+c.publish()
+c.add()
+c.run("poll")
+check("exactly 100 unchanged checks are silent", not c.enqueued())
+c.runs.append(job(101, "late check", "failure"))
+c.publish()
+c.run("poll")
+q = c.enqueued()
+check("a check added after a previously full last page reaches the completion summary",
+      len(q) == 1 and "checks finished (100 passed, 1 not (late check))" in q[0]["CHANGES"])
 
 c = Case("required-while-optional", kind="pull")
 c.branch_checks = [{"context": "required", "app_id": 42}]
@@ -788,7 +839,7 @@ check("an approval already pending at add is silent", not c.enqueued())
 c.workflows += [workflow(2, sha), workflow(3, sha, prs=(8,)),
                 workflow(4, sha, prs=(), head_repo="wrong/repo"), workflow(5, sha, status="waiting", conclusion=None),
                 workflow(6, sha, status="waiting", conclusion=None)]
-c.pending_deployments = {5: [{"reviewers": [{"type": "User", "reviewer": {"login": "maintainer"}}]}],
+c.pending_deployments = {5: [deployment(101, "staging")],
                          6: [{"reviewers": [], "wait_timer": 30}]}
 c.publish()
 c.run("poll")
@@ -796,7 +847,7 @@ c.run("poll")
 q = c.enqueued()
 check("only this PR's explicit workflow and deployment approvals are reported once",
       len(q) == 1 and q[0]["COUNT"] == "2" and "CI waiting for maintainer approval (workflow 2)" in q[0]["CHANGES"]
-      and "CI waiting for maintainer approval (workflow 5)" in q[0]["CHANGES"])
+      and "CI waiting for maintainer approval (workflow 5 / staging)" in q[0]["CHANGES"])
 c.workflows[1]["run_attempt"] = 2
 c.publish()
 c.run("poll")
@@ -814,6 +865,24 @@ c.publish()
 c.run("poll")
 check("only an exact fork, branch and commit identifies an unattributed workflow", len(c.enqueued()) == 3
       and c.enqueued()[-1]["COUNT"] == "1" and "workflow 7" in c.enqueued()[-1]["CHANGES"])
+
+c = Case("deployment-approvals", kind="pull")
+c.add()
+c.workflows = [workflow(1, c.pull["head"]["sha"], status="waiting", conclusion=None)]
+c.pending_deployments[1] = [deployment(101, "staging")]
+c.publish()
+c.run("poll")
+c.pending_deployments[1] = [deployment(102, "production"), deployment(101, "staging")]
+c.publish()
+c.run("poll")
+c.pending_deployments[1] = [deployment(102, "production")]
+c.publish()
+c.run("poll")
+q = c.enqueued()
+check("another environment in the same workflow attempt gets its own approval, once",
+      len(q) == 2 and all(b["COUNT"] == "1" for b in q)
+      and "CI waiting for maintainer approval (workflow 1 / staging)" in q[0]["CHANGES"]
+      and "CI waiting for maintainer approval (workflow 1 / production)" in q[1]["CHANGES"])
 
 c = Case("no-checks", kind="pull")
 c.branch_checks = [{"context": "ci"}]
