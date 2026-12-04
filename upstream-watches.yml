@@ -8,3 +8,7 @@ watches:
     operator: boblangley
     added: "2026-12-02"
     note: Codex refuses gh when pull_request tools fail for a missing credential
+  - url: https://github.com/danielmarbach/mnemonic/issues/419
+    project: /workspace/upstreams/mnemonic
+    operator: boblangley
+    added: "2026-12-04"
