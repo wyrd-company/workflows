@@ -1,0 +1,96 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "dependencies",
+    "flags",
+    "notes",
+    "unread"
+  ],
+  "properties": {
+    "dependencies": {
+      "description": "Each dependency the update changes, with the versions it moves between.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "from",
+          "to"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "from": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "flags": {
+      "description": "Each change the repository may have to act on. Empty when there is none.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "severity",
+          "kind",
+          "dependency",
+          "summary",
+          "evidence"
+        ],
+        "properties": {
+          "severity": {
+            "enum": [
+              "red",
+              "yellow"
+            ]
+          },
+          "kind": {
+            "enum": [
+              "breaking",
+              "migration",
+              "deprecation",
+              "behaviour",
+              "security",
+              "other"
+            ]
+          },
+          "dependency": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "evidence": {
+            "description": "Where it is said: a material file and line, and the repository file and line it affects when there is one.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "notes": {
+      "description": "Bug fixes and security fixes that concern how the repository uses the dependency, and changes checked and found not to reach it: everything that needs no action.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "unread": {
+      "description": "Each version in the range whose release notes or changelog were not in the material.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}
