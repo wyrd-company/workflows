@@ -21,7 +21,7 @@ You work from what the reader returns, the check results, and the pull request's
 
 ## Review an update
 
-1. **Copy the git operator** your prompt names, with `git operator set --from <thread>`. You commit nothing yourself, but the fixer copies its operator from you.
+1. **Check your git operator.** `git operator` shows the operator the workflow registered for this thread before it started you. You commit nothing yourself, but the fixer copies its operator from you. When none is registered, [escalate](#escalate): never register one yourself from a handle in your prompt.
 2. **Check the pull request.** `gh pr view <url> --json author,state,headRefOid,baseRefName,url`. Its author is the Renovate bot and it is open. When it is closed or merged, there is nothing to do: [finish](#finish). Review its current head, even when it differs from the head the workflow named: record that head, as every later step applies to it.
 3. **Wait for its checks.** `gh pr checks <url>`. When a check is still pending or queued, end your turn: the workflow messages you when the checks have finished. Note each failed check.
 4. **Gather the material** into a new scratch folder, recorded in your ledger, as the `ledger` skill says:
