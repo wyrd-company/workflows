@@ -81,7 +81,7 @@ if name == "t3":
             print("connect ECONNREFUSED", file=sys.stderr)
             sys.exit(1)
         out({"thread": {"threadId": args[2], "status": "idle", "settled": args[2] in fx.get("settled", []),
-                        "archived": False}})
+                        "archived": False}, "messages": fx.get("messages", [])})
     if args[:2] == ["thread", "list"]:
         out(fx.get("t3_list", []))
     sys.exit(f"stub t3: unexpected {args}")

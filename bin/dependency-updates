@@ -266,15 +266,58 @@ def t3_threads_titled(project, title):
     return [t.get("threadId") or t.get("id") for t in threads if t.get("title") == title]
 
 
+ESCALATED = "Escalated:"  # how the skill's escalation review begins
+
+
+def is_verdict(r, head):
+    """An approval, a request for changes, or an escalation, from a review App on this
+    head. Not any review: GitHub records each inline reply as a COMMENTED review."""
+    if r["user"]["login"] not in APPROVERS or r["commit_id"] != head:
+        return False
+    return r["state"] in ("APPROVED", "CHANGES_REQUESTED") or (
+        r["state"] == "COMMENTED" and (r.get("body") or "").lstrip().startswith(ESCALATED))
+
+
 def verdict_given(repo, number, head):
-    """Whether this head's review is over on GitHub: one of our review Apps submitted a
-    review on it, or the pull request moved on from it or closed. A finished turn is not
-    enough: a reviewer that waits for a check ends its turn and is woken later."""
+    """Whether this head's review is over on GitHub: it has a verdict, or the pull request
+    moved on from it or closed. A finished turn is not enough: a reviewer that waits for a
+    check ends its turn and is woken later."""
     pr = gh_json(["api", f"repos/{repo}/pulls/{number}"], repo)
     if pr["state"] != "open" or pr["head"]["sha"] != head:
         return True
     reviews = gh_json(["api", "--paginate", "--slurp", f"repos/{repo}/pulls/{number}/reviews"], repo)
-    return any(r["user"]["login"] in APPROVERS and r["commit_id"] == head for page in reviews for r in page)
+    return any(is_verdict(r, head) for page in reviews for r in page)
+
+
+def t3_received(thread_id, head):
+    """Whether the thread was sent a message naming this head: True, False, or None when
+    T3 cannot say. Every message the workflow sends names the full head."""
+    out = subprocess.run([env("DEPENDENCY_UPDATES_T3", "t3"), "thread", "show", thread_id, "--messages", "500", "--json"],
+                         capture_output=True, text=True)
+    if out.returncode != 0:
+        return False if GONE in out.stdout + out.stderr else None
+    messages = json.loads(out.stdout).get("messages") or []
+    return any(m.get("role") == "user" and head in (m.get("text") or "") for m in messages)
+
+
+def reconcile_send(repo, key, state_path, state):
+    """A new head sent to a saved thread whose answer was an error: when the thread did not
+    get it, put the entry back as it was, so the next run sends the head again."""
+    entry = state[key]
+    got = t3_received(entry["thread"], entry["sending"])
+    if got is None:
+        raise Fail(f"{repo}#{key}: cannot tell whether thread {entry['thread']} got head "
+                   f"{entry['sending'][:12]}; it keeps the slot")
+    if got:
+        entry.pop("sending")
+        entry.pop("prev_head", None)
+        save_state(state_path, state)
+        return True
+    log(f"{repo}#{key}: thread {entry['thread']} did not get head {entry['sending'][:12]}; it is sent again")
+    prev = entry.get("prev_head")
+    state[key] = {"thread": entry["thread"], "open": False, "repo": repo, **({"head": prev} if prev else {})}
+    save_state(state_path, state)
+    return False
 
 
 def release(state_path, state, key, forget_head, drop_thread=False):
@@ -316,6 +359,9 @@ def wait(cfg, repo, key, state_path, state):
         reconcile_launch(cfg, repo, key, state_path, state)
         if not entry.get("open"):
             return
+    if entry.get("sending") and not reconcile_send(repo, key, state_path, state):
+        return
+    entry = state[key]
     thread_id = entry["thread"]
     deadline = time.monotonic() + THREAD_WAIT
     registered = False
@@ -365,8 +411,11 @@ def review(cfg, repo, pr, state_path, state):
     # whose title is unique to this attempt, recorded before it is sent: when the answer
     # is lost, the next run finds the thread by that title instead of starting another.
     title = f"Renovate: {repo}#{pr['number']} at {pr['headRefOid'][:7]} ({uuid.uuid4().hex[:6]})"
+    # A new head for a saved thread is marked as being sent, with the head before it, so a
+    # send whose answer is lost is checked against the thread and not taken as delivered
+    sent = {"thread": thread, "sending": pr["headRefOid"], **({"prev_head": saved["head"]} if saved.get("head") else {})}
     state[key] = {"head": pr["headRefOid"], "open": True, "repo": repo,
-                  **({"thread": thread} if thread else {"launch": title})}
+                  **(sent if thread else {"launch": title})}
     save_state(state_path, state)
     cmd = [env("DEPENDENCY_UPDATES_T3_START", "t3-thread-start"), "--project", cfg["project"],
            "--title", title, "--provider", provider, "--model", model,
@@ -377,9 +426,12 @@ def review(cfg, repo, pr, state_path, state):
     fields = dict(line.split("=", 1) for line in out.stdout.splitlines() if "=" in line)
     thread_id = fields.get("THREAD_ID") or ""
     if out.returncode != 0 or not thread_id:
-        # The slot stays held: the next run adopts whatever this launch started
+        # The slot stays held: the next run adopts whatever this launch started, or checks
+        # whether the saved thread got the new head
         raise Fail(f"t3-thread-start: {(out.stdout + out.stderr).strip() or 'printed no thread'}")
     state[key].pop("launch", None)
+    state[key].pop("sending", None)
+    state[key].pop("prev_head", None)
     state[key]["thread"] = thread_id
     save_state(state_path, state)
     print(f"{repo}#{pr['number']} at {pr['headRefOid'][:12]}: thread {thread_id} {fields.get('LINK', '')}")

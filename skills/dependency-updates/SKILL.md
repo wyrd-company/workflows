@@ -63,7 +63,7 @@ The fixer reports one of: merged, escalated, or failed with the reason. Merged o
 
 ## Escalate
 
-Reach the operator the thread works for, as the `contact` skill says: the operator `git operator` names. Say which pull request, what holds it, what has been tried, and what you need: whether to go on, and how, or to stop. Link the pull request and its reviews. When the head you reviewed has no verdict of yours yet, submit a `COMMENT` review on it that says it is escalated and why: until it has one, the workflow starts no other review. Then end your turn, and do what the operator answers.
+Reach the operator the thread works for, as the `contact` skill says: the operator `git operator` names. Say which pull request, what holds it, what has been tried, and what you need: whether to go on, and how, or to stop. Link the pull request and its reviews. When the head you reviewed has no verdict of yours yet, submit a `COMMENT` review on it whose body begins `Escalated:` and says why: until the head has an approval, a request for changes or that review, the workflow starts no other review. An inline reply does not count. Then end your turn, and do what the operator answers.
 
 ## Finish
 

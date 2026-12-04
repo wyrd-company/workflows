@@ -249,6 +249,43 @@ check("a verdict on the head frees it", p.returncode == 0 and not saved().get("o
       and saved().get("head") == A, p.stderr)
 
 shutil.rmtree(os.path.join(tmp, "state"))
+one["reviews"] = [{"user": {"login": "wyrd-codex[bot]"}, "state": "COMMENTED", "commit_id": A, "body": "",
+                   "submitted_at": "2026-01-01T00:00:00Z"}]
+p, calls = run(["handle", REPO], one)
+check("an inline reply on the head is not a verdict", p.returncode == 1 and saved().get("open"), p.stderr)
+one["reviews"][0]["body"] = "Escalated: the reader failed twice"
+p, calls = run(["handle", REPO], one)
+check("an escalation review on the head frees the slot", p.returncode == 0 and not saved().get("open"), p.stderr)
+one["reviews"] = BASE["reviews"]
+
+shutil.rmtree(os.path.join(tmp, "state"))
+p, calls = run(["handle", REPO], one)
+newhead = copy.deepcopy(one)
+newhead["prs"][REPO][0]["headRefOid"] = C
+newhead["start_fails"] = True
+p, calls = run(["handle", REPO], newhead)
+check("a failed send of a new head keeps the slot, marked as being sent",
+      p.returncode == 1 and saved().get("open") and saved().get("sending") == C and saved().get("prev_head") == A,
+      saved())
+newhead["start_fails"] = False
+newhead["messages"] = [{"role": "user", "text": f"The pull request has a new head, {C}"}]
+p, calls = run(["handle", REPO], newhead)
+check("a send the thread got is waited on, not sent again",
+      p.returncode == 0 and not tools(calls, "t3-thread-start") and "sending" not in saved()
+      and saved().get("head") == C, p.stdout + p.stderr)
+shutil.rmtree(os.path.join(tmp, "state"))
+p, calls = run(["handle", REPO], one)
+newhead["start_fails"] = True
+p, calls = run(["handle", REPO], newhead)
+newhead["start_fails"] = False
+newhead["messages"] = []
+p, calls = run(["handle", REPO], newhead)
+start = tools(calls, "t3-thread-start")
+check("a send the thread did not get is sent again, to the same thread",
+      p.returncode == 0 and len(start) == 1 and start[0]["args"][start[0]["args"].index("--thread-id") + 1] == "thread-1"
+      and C in start[0]["stdin"] and saved().get("head") == C, p.stdout + p.stderr)
+
+shutil.rmtree(os.path.join(tmp, "state"))
 one["wait"] = "timeout"
 p, calls = run(["handle", REPO], one)
 one["t3_down"] = True
