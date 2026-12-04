@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import urllib.parse
 from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -160,6 +161,7 @@ class Case:
         self.rules = []
         self.rollup_contexts = None
         self.pending_deployments = {}
+        self.environments = {}
         self.open_pulls = []
         self.commits = {}
         self.publish()
@@ -199,6 +201,8 @@ exit 0
             r[f"{base}/pulls"] = self.open_pulls
             for run_id, deployments in self.pending_deployments.items():
                 r[f"{base}/actions/runs/{run_id}/pending_deployments"] = deployments
+            for name, rules in self.environments.items():
+                r[f"{base}/environments/{urllib.parse.quote(name, safe='')}"] = {"protection_rules": rules}
             for s, c in self.commits.items():
                 r[f"{base}/commits/{s}"] = c
             Fake.rollup = {"headRefOid": sha, "baseRefName": self.pull["base"]["ref"], "statusCheckRollup": None}
@@ -736,7 +740,7 @@ c.run("poll")
 q = c.enqueued()
 check("the same status context can fail on a new head before another check finishes",
       len(q) == 3 and q[-1]["COUNT"] == "2" and "status failed (cla)" in q[-1]["CHANGES"]
-      and "new commits on the head branch" in q[-1]["CHANGES"])
+      and "new commits on the head branch" in q[-1]["CHANGES"] and f"/checks?sha={new_head}" in q[-1]["CHANGES"])
 
 c = Case("workflow-startup-failure", kind="pull")
 c.runs = [job(1, "slow")]
@@ -759,6 +763,34 @@ c.run("poll")
 q = c.enqueued()
 check("a startup failure in a new attempt alerts once",
       len(q) == 2 and q[1]["COUNT"] == "1" and "workflow failed to start (workflow 20)" in q[1]["CHANGES"])
+
+c = Case("only-workflow-fails-to-start", kind="pull")
+sha = c.pull["head"]["sha"]
+c.workflows = [workflow(19, sha, "completed", "startup_failure")]
+c.publish()
+c.add()
+c.run("poll")
+check("a startup failure already present when the watch starts is silent", not c.enqueued())
+c.workflows.append(workflow(20, sha, "completed", "startup_failure"))
+c.publish()
+c.run("poll")
+c.run("poll", now="2026-11-21T01:00:00Z")
+q = c.enqueued()
+check("a new jobless startup failure alerts once with no other CI pending",
+      len(q) == 1 and q[0]["COUNT"] == "1" and "workflow failed to start (workflow 20)" in q[0]["CHANGES"])
+
+c = Case("startup-failure-at-completion", kind="pull")
+c.runs = [job(1, "build")]
+c.publish()
+c.add()
+c.runs = [job(1, "build", "success")]
+c.workflows = [workflow(20, c.pull["head"]["sha"], "completed", "startup_failure")]
+c.publish()
+c.run("poll")
+q = c.enqueued()
+check("a startup failure is reported when the other CI finishes between polls",
+      len(q) == 1 and q[0]["COUNT"] == "2" and "workflow failed to start (workflow 20)" in q[0]["CHANGES"]
+      and "checks finished (1 passed, 0 not)" in q[0]["CHANGES"])
 
 c = Case("full-check-page", kind="pull")
 c.runs = [job(i, f"job {i}", "success") for i in range(1, 101)]
@@ -884,6 +916,29 @@ check("another environment in the same workflow attempt gets its own approval, o
       and "CI waiting for maintainer approval (workflow 1 / staging)" in q[0]["CHANGES"]
       and "CI waiting for maintainer approval (workflow 1 / production)" in q[1]["CHANGES"])
 
+c = Case("team-approval", kind="pull")
+c.add()
+c.workflows = [workflow(1, c.pull["head"]["sha"], status="waiting", conclusion=None)]
+c.pending_deployments[1] = [
+    {"environment": {"id": 101, "name": "release/production", "url": "https://untrusted.invalid/"},
+     "reviewers": [], "wait_timer": 0},
+    {"environment": {"id": 102, "name": "timer-only"}, "reviewers": [], "wait_timer": 10},
+    {"environment": {"id": 103, "name": "unreadable"}, "reviewers": [], "wait_timer": 0},
+]
+c.environments = {
+    "release/production": [{"type": "branch_policy"}, {"type": "required_reviewers",
+                           "reviewers": [{"type": "Team", "reviewer": {"slug": "maintainers"}}]}],
+    "timer-only": [{"type": "wait_timer", "wait_timer": 10}],
+}
+c.publish()
+c.run("poll")
+c.run("poll")
+q = c.enqueued()
+check("only the environment with a confirmed reviewer rule wakes when GitHub omits reviewers",
+      len(q) == 1 and q[0]["COUNT"] == "1"
+      and "CI waiting for maintainer approval (workflow 1 / release/production)" in q[0]["CHANGES"]
+      and "/repos/acme/tool/environments/release%2Fproduction" in Fake.hits)
+
 c = Case("no-checks", kind="pull")
 c.branch_checks = [{"context": "ci"}]
 c.publish()
@@ -905,7 +960,7 @@ c.run("poll", now="2026-11-21T01:14:59Z")
 check("an operator's push starts a new 15-minute wait", len(c.enqueued()) == 1)
 c.run("poll", now="2026-11-21T01:15:00Z")
 check("missing checks on the new head get their own alert",
-      len(c.enqueued()) == 2 and f"sha={sha}" in c.enqueued()[1]["CHANGES"])
+      len(c.enqueued()) == 2 and f"/checks?sha={sha}" in c.enqueued()[1]["CHANGES"])
 
 c = Case("no-checks-evidence", kind="pull")
 c.add()
@@ -1124,12 +1179,14 @@ def delivered():
 
 url = c.issue["html_url"]
 check("add succeeds", c.add("--note", "preserve this note").returncode == 0)
+c.runs = [job(1, "build", "success")]
 reply(2)
 first = deliver(0)
 d = delivered()
-check("initial event opens a thread with the PR link, change and default instructions",
+check("initial event opens a thread with working PR and checks links, changes and default instructions",
       first.returncode == 0 and len(d) == 1 and d[0][:2] == ["start", "generated-thread"]
-      and all(piece in d[0][2] for piece in (url, "issuecomment-2", "Load the `upstream` skill")))
+      and all(piece in d[0][2] for piece in (url, "issuecomment-2", "Load the `upstream` skill",
+                                             f"{url}/checks?sha={c.pull['head']['sha']}")))
 reply(3)
 repeat = deliver(1)
 d = delivered()

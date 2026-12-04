@@ -351,8 +351,8 @@ def pr_data(w, query, cursor):
 
 
 def clean(text, limit=80):
-    """Text from GitHub as it may appear in params: no shell or Dagu expansion characters."""
-    text = re.sub(r"[^A-Za-z0-9 _.,:/#@()+=-]", "_", str(text or ""))
+    """Text from GitHub for JSON parameters and the handler's quoted message."""
+    text = re.sub(r"[^A-Za-z0-9 _.,:/#@()+=?-]", "_", str(text or ""))
     return text[:limit]
 
 
@@ -562,6 +562,29 @@ def required_passed(w, pull, expected):
     return sorted({name for name, _, _ in required})
 
 
+def deployment_approvals(repo, run_id):
+    _, deployments, _, _ = api(f"{repo}/actions/runs/{run_id}/pending_deployments")
+    for deployment in deployments:
+        environment = deployment.get("environment") or {}
+        if deployment.get("reviewers"):
+            yield environment
+            continue
+        name = environment.get("name")
+        if not name:
+            continue
+        # GitHub can omit team reviewers from the pending deployment list for outside callers.
+        try:
+            path = f"{repo}/environments/{urllib.parse.quote(name, safe='')}"
+            _, config, _, _ = api(path)
+        except HttpFail as e:
+            if e.status in (403, 404):
+                continue
+            raise
+        if any(rule.get("type") == "required_reviewers" and rule.get("reviewers")
+               for rule in config.get("protection_rules", [])):
+            yield environment
+
+
 def workflow_events(w, repo, pull, workflows, checks_url):
     """Find approvals and startup failures for this PR, even before a workflow has jobs."""
     head = pull["head"]
@@ -594,10 +617,7 @@ def workflow_events(w, repo, pull, workflows, checks_url):
             failures.append(change(f"workflow-startup-failure:{run_key}", "check_failure",
                                    "workflow failed to start", url, detail=run["name"]))
             continue
-        environments = [{}]
-        if not action_required:
-            _, deployments, _, _ = api(f"{repo}/actions/runs/{run['id']}/pending_deployments")
-            environments = [d.get("environment") or {} for d in deployments if d.get("reviewers")]
+        environments = [{}] if action_required else deployment_approvals(repo, run["id"])
         for environment in environments:
             env_name = environment.get("name")
             env_id = environment.get("id") or environment.get("node_id") or env_name
@@ -638,12 +658,12 @@ def check_changes(w, repo, pull, runs, statuses, workflows, info, old, at):
                detail=s["context"])
         for s in statuses if s.get("id") and s["state"] in STATUS_FAILURES and s["context"] not in already_failing
     )
-    failures.extend(startup_failures)
     # Mark terminal failures seen even when the completion summary is the only wake.
     for c in failures:
         c["baseline"] = baseline or not (pending_checks or pending_workflows)
     yield from failures
-    for c in approvals:
+    # Jobless failures and approval holds do not appear in the all-checks results.
+    for c in startup_failures + approvals:
         c["baseline"] = baseline
         yield c
 
