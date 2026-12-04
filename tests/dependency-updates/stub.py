@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""One stub for gh, dagu, t3-thread-start, t3-thread-wait and git-operator, chosen by the
-name it is called as. It answers from $DU_FIXTURE and logs each call to $DU_LOG."""
+"""One stub for gh, dagu, t3, t3-thread-start, t3-thread-wait and git-operator, chosen by
+the name it is called as. It answers from $DU_FIXTURE and logs each call to $DU_LOG."""
 import json
 import os
 import subprocess
@@ -41,14 +41,19 @@ if name == "gh":
             buckets = fx["checks"].get(sha) or []
             out([{"check_runs": [{"status": RUN[b][0], "conclusion": RUN[b][1]} for b in buckets]}])
         if path.split("?")[0].endswith("/status"):
-            state = fx.get("status")  # GitHub's aggregate; absent means no contexts
-            out({"total_count": 1 if state else 0, "state": state or "pending", "statuses": []})
+            states = fx.get("statuses", [])  # each context's latest state
+            agg = ("failure" if {"failure", "error"} & set(states) else
+                   "pending" if "pending" in states or not states else "success")
+            out([{"total_count": len(states), "state": fx.get("status_aggregate", agg),
+                  "statuses": [{"state": st} for st in fx.get("statuses_listed", states)]}])
         if "/commits/" in path:
             out(fx["commit_date"])
         if path.endswith("/reviews"):
             out([fx["reviews"]])
         if "/compare/" in path:
-            out({"status": fx["compare"]})
+            out({"status": fx.get("compare_map", {}).get(path.split("/compare/")[1], fx["compare"])})
+        if "/git/ref/" in path:
+            out({"object": {"sha": fx.get("base_tip", fx["base_sha"])}})
         if "/git/refs/" in path:
             if fx["patch"] == "ok":
                 out({"object": {"sha": args[-3][4:]}})
@@ -64,9 +69,26 @@ if name == "dagu":
         params = json.loads(stdin)
         run_id = args[args.index("--run-id") + 1]
         env = dict(os.environ, GIT_OPERATOR="automation", DAG_RUN_ID=run_id)
-        subprocess.run([os.environ["DU_BIN"], "merge-run", params["URL"], params["HEAD"]], env=env)
+        subprocess.run([os.environ["DU_BIN"], "merge-run", params["URL"], params["HEAD"], params["BASE"],
+                        params["BASE_SHA"]], env=env)
     sys.exit(0)
+if name == "t3":
+    if args[:2] == ["thread", "show"]:
+        if args[2] in fx.get("gone", []):
+            print(f"Thread {args[2]} is no longer available.", file=sys.stderr)
+            sys.exit(1)
+        if fx.get("t3_down"):
+            print("connect ECONNREFUSED", file=sys.stderr)
+            sys.exit(1)
+        out({"thread": {"threadId": args[2], "status": "idle", "settled": args[2] in fx.get("settled", []),
+                        "archived": False}})
+    if args[:2] == ["thread", "list"]:
+        out(fx.get("t3_list", []))
+    sys.exit(f"stub t3: unexpected {args}")
 if name == "t3-thread-start":
+    if fx.get("start_fails"):
+        print("t3-thread-start: t3 thread start timed out", file=sys.stderr)
+        sys.exit(1)
     tid = args[args.index("--thread-id") + 1] if "--thread-id" in args else fx["thread"]
     out(f"THREAD_ID={tid}\nLINK=t3://thread/{tid}\nCREATED=true")
 if name == "t3-thread-wait":
