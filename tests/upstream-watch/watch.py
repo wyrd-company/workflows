@@ -87,7 +87,15 @@ class Fake(http.server.BaseHTTPRequestHandler):
                 "pageInfo": {"hasNextPage": end < len(Fake.reviews), "endCursor": str(end)},
             }}}}
         elif "statusCheckRollup" in query:
-            data = {"repository": {"pullRequest": Fake.rollup}}
+            pr = copy.deepcopy(Fake.rollup)
+            if pr["statusCheckRollup"]:
+                contexts = pr["statusCheckRollup"]["contexts"]
+                start = int(variables.get("cursor") or 0)
+                end = start + 100
+                nodes = contexts["nodes"]
+                contexts.update(nodes=nodes[start:end], pageInfo={"hasNextPage": end < len(nodes),
+                                                                  "endCursor": str(end)})
+            data = {"repository": {"pullRequest": pr}}
         else:
             data = {"repository": {"issueOrPullRequest": {"editor": Fake.editor}}}
         body = json.dumps({"data": data}).encode()
@@ -606,9 +614,9 @@ def job(number, name, conclusion=None):
 
 
 def workflow(number, sha, status="completed", conclusion="action_required", prs=(7,), attempt=1,
-             head_repo="acme/tool"):
+             head_repo="acme/tool", head_branch="feature"):
     return {"id": number, "name": f"workflow {number}", "event": "pull_request", "run_attempt": attempt,
-            "status": status, "conclusion": conclusion, "head_sha": sha, "head_branch": "feature",
+            "status": status, "conclusion": conclusion, "head_sha": sha, "head_branch": head_branch,
             "head_repository": {"full_name": head_repo}, "pull_requests": [{"number": p} for p in prs],
             "html_url": f"https://github.com/acme/tool/actions/runs/{number}"}
 
@@ -653,6 +661,67 @@ q = c.enqueued()
 check("the existing completion summary is still delivered once", len(q) == 3
       and "checks finished" in q[2]["CHANGES"] and q[2]["COUNT"] == "1")
 
+for label, state, conclusion, expected_approval in (
+    ("failure-during-approval", "completed", "action_required", True),
+    ("failure-while-queued", "queued", None, False),
+):
+    c = Case(label, kind="pull")
+    c.runs = [job(1, "dco")]
+    c.publish()
+    c.add()
+    c.runs = [job(1, "dco", "failure")]
+    sha = c.pull["head"]["sha"]
+    c.workflows = [workflow(10, sha, state, conclusion)]
+    c.publish()
+    c.run("poll")
+    c.run("poll")
+    q = c.enqueued()
+    changes = q[0]["CHANGES"] if q else ""
+    check("a failure is reported once while a jobless workflow is blocked or queued", len(q) == 1
+          and "check failed (dco)" in changes and ("CI waiting for maintainer approval" in changes) == expected_approval)
+    check("a blocked or queued workflow defers the completion summary", len(q) == 1 and "checks finished" not in changes)
+    c.workflows = [workflow(10, sha, "completed", "success")]
+    c.publish()
+    c.run("poll")
+    q = c.enqueued()
+    check("the completion summary follows when the workflow ends",
+          len(q) == 2 and "checks finished (0 passed, 1 not (dco))" in q[1]["CHANGES"])
+
+c = Case("last-check-fails", kind="pull")
+c.runs = [job(1, "last job")]
+c.publish()
+c.add()
+c.runs = [job(1, "last job", "failure")]
+c.publish()
+c.run("poll")
+q = c.enqueued()
+check("a newly failed final check generates only the completion summary", len(q) == 1
+      and q[0]["COUNT"] == "1" and "checks finished (0 passed, 1 not (last job))" in q[0]["CHANGES"])
+
+c = Case("failure-episodes", kind="pull")
+c.runs = [job(1, "slow")]
+c.statuses = [{"id": 1, "context": "cla", "state": "pending"}]
+c.publish()
+c.add()
+for status_id, state in ((2, "failure"), (3, "failure"), (4, "error")):
+    c.statuses = [{"id": status_id, "context": "cla", "state": state}]
+    c.publish()
+    c.run("poll")
+q = c.enqueued()
+check("reposts of a still-failing status context are silent", len(q) == 1 and "status failed (cla)" in q[0]["CHANGES"])
+c.statuses = [{"id": 5, "context": "cla", "state": "success"}]
+c.publish()
+c.run("poll")
+c.statuses = [{"id": 6, "context": "cla", "state": "failure"}]
+c.runs.extend([job(2, "timeout", "timed_out"), job(3, "startup", "startup_failure")])
+c.publish()
+c.run("poll")
+c.run("poll")
+q = c.enqueued()
+check("a status can fail again after recovery, and timeout and startup failures wake early",
+      len(q) == 2 and q[1]["COUNT"] == "3" and "status failed (cla)" in q[1]["CHANGES"]
+      and "check failed (timeout)" in q[1]["CHANGES"] and "check failed (startup)" in q[1]["CHANGES"])
+
 c = Case("required-while-optional", kind="pull")
 c.branch_checks = [{"context": "required", "app_id": 42}]
 c.rules = [{"type": "required_status_checks", "parameters": {
@@ -677,13 +746,26 @@ c.publish()
 c.run("poll")
 check("a same-name check from the wrong app cannot satisfy a pinned requirement", not c.enqueued())
 req["checkSuite"]["app"]["databaseId"] = 42
+c.rollup_contexts = [req, external]
+c.publish()
+c.run("poll")
+check("the rollup must show an optional context still pending", not c.enqueued())
+c.rollup_contexts.append(optional)
+c.publish()
+Fake.rollup["statusCheckRollup"]["commit"]["oid"] = "d" * 40
+c.run("poll")
+check("a passing rollup for a different commit cannot satisfy the gate", not c.enqueued())
+c.rollup_contexts = [req, external, *[{"name": f"optional {i}", "status": "COMPLETED",
+                                     "conclusion": "SUCCESS", "isRequired": False} for i in range(98)], optional]
 c.runs.append(job(101, "optional later page"))
 c.publish()
 c.run("poll")
 c.run("poll")
 q = c.enqueued()
-check("required checks pass once while an optional job on the next page runs", len(q) == 1
+check("required checks pass once while an optional job on the next rollup page runs", len(q) == 1
       and "required checks passed (optional checks still running)" in q[0]["CHANGES"])
+check("unchanged paginated checks do not trigger full timeline and review-comment reads",
+      Fake.hits.count("/repos/acme/tool/issues/7/timeline") == 1 and "/repos/acme/tool/pulls/7/comments" not in Fake.hits)
 c.runs[-2] = job(2, "optional", "success")
 c.publish()
 c.run("poll")
@@ -725,11 +807,13 @@ c.open_pulls = [{"number": n, "head": {"sha": sha}} for n in (7, 8)]
 c.publish()
 c.run("poll")
 check("unattributed approval shared by multiple fork PRs is silent", len(c.enqueued()) == 2)
-c.open_pulls.pop()
+c.open_pulls[-1]["head"]["sha"] = "d" * 40
+c.workflows.extend([workflow(8, sha, prs=(), head_repo="wrong/repo"),
+                    workflow(9, sha, prs=(), head_repo="contributor/tool", head_branch="other-branch")])
 c.publish()
 c.run("poll")
-check("an exact, unique fork head can identify an unattributed workflow", len(c.enqueued()) == 3
-      and "workflow 7" in c.enqueued()[-1]["CHANGES"])
+check("only an exact fork, branch and commit identifies an unattributed workflow", len(c.enqueued()) == 3
+      and c.enqueued()[-1]["COUNT"] == "1" and "workflow 7" in c.enqueued()[-1]["CHANGES"])
 
 c = Case("no-checks", kind="pull")
 c.branch_checks = [{"context": "ci"}]
@@ -802,6 +886,16 @@ q = c.enqueued()
 check("queue removals include the host's reason when present and respect the baseline and operator filter",
       len(q) == 1 and q[0]["COUNT"] == "2" and "removed from merge queue (failed checks)" in q[0]["CHANGES"]
       and "#event-91" in q[0]["CHANGES"] and "removed from merge queue by @maintainer" in q[0]["CHANGES"])
+c.pull["merged_at"] = "2026-11-21T01:00:00Z"
+c.issue.update(state="closed", closed_at=c.pull["merged_at"])
+c.timeline.extend([event(95, "removed_from_merge_queue", "github-merge-queue", "2026-11-21T00:59:59Z",
+                         node_id="no-reason-at-merge"),
+                   event(96, "merged", "maintainer", c.pull["merged_at"])])
+c.publish()
+c.run("poll", now="2026-11-21T01:00:00Z")
+q = c.enqueued()
+check("a reasonless queue exit recorded immediately before the merge only reports the merge",
+      len(q) == 2 and q[-1]["COUNT"] == "1" and "merged by @maintainer" in q[-1]["CHANGES"])
 
 c = Case("conflict-recurrence", kind="pull")
 c.pull["mergeable_state"] = "dirty"
@@ -820,6 +914,17 @@ q = c.enqueued()
 check("known resolution rearms conflicts on the same commits with different delivery keys",
       len(q) == 2 and all("merge conflict" in b["CHANGES"] for b in q)
       and len([k for k in c.state()["seen"] if k.startswith("conflict:")]) == 3)
+c.pull["mergeable_state"] = "clean"
+c.publish()
+c.run("poll")
+c.issue.update(state="closed", closed_at="2026-11-21T01:00:00Z")
+c.pull["mergeable_state"] = "dirty"
+c.reviews = [review(100, "maintainer", "2026-11-21T01:00:00Z")]
+c.publish()
+c.run("poll", now="2026-11-21T01:00:00Z")
+q = c.enqueued()
+check("a closed PR reports review edits without a new conflict", len(q) == 3 and q[-1]["COUNT"] == "1"
+      and "review summary edited by @maintainer" in q[-1]["CHANGES"])
 
 c = Case("review-edit", kind="pull")
 c.reviews = [review(i, "reviewer") for i in range(101)]

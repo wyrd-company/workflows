@@ -46,6 +46,8 @@ NO_CHECKS_AFTER = datetime.timedelta(minutes=15)
 RUN_ID_MAX = 63  # Dagu rejects longer run IDs
 SUMMARY_LINES = 30
 PASSING = {"success", "neutral", "skipped"}
+CHECK_FAILURES = {"failure", "cancelled", "timed_out", "startup_failure"}
+STATUS_FAILURES = {"failure", "error"}
 
 # Timeline events that count as a change, and what to call them. Events not listed
 # (subscribed, mentioned, committed, head_ref_force_pushed and so on) are ignored: pushes
@@ -606,23 +608,26 @@ def check_changes(w, repo, pull, runs, statuses, workflows, info, old, at):
     same_head = old.get("head") == head
     baseline = same_head and not old.get("check_events_initialized")
     info["check_events_initialized"] = True
-    pending = any(r["status"] != "completed" for r in runs) or any(s["state"] == "pending" for s in statuses)
+    pending_checks = any(r["status"] != "completed" for r in runs) or any(s["state"] == "pending" for s in statuses)
+    approvals = list(workflow_approvals(w, repo, pull, workflows))
+    pending_workflows = bool(approvals) or any(run["status"] != "completed" for run in workflows)
     failures = [
         change(f"check-failure:{head}:run:{r['id']}:{r.get('completed_at')}:{r['conclusion']}",
                "check_failure", "check cancelled" if r["conclusion"] == "cancelled" else "check failed",
                url, detail=r["name"])
-        for r in runs if r.get("id") and r["status"] == "completed" and r.get("conclusion") in ("failure", "cancelled")
+        for r in runs if r.get("id") and r["status"] == "completed" and r.get("conclusion") in CHECK_FAILURES
     ]
+    last_statuses = old.get("status", []) if same_head else []
+    already_failing = {s["context"] for s in last_statuses if s["state"] in STATUS_FAILURES}
     failures.extend(
         change(f"check-failure:{head}:status:{s['id']}:{s['state']}", "check_failure", "status failed", url,
                detail=s["context"])
-        for s in statuses if s.get("id") and s["state"] in ("failure", "error")
+        for s in statuses if s.get("id") and s["state"] in STATUS_FAILURES and s["context"] not in already_failing
     )
     # Mark terminal failures seen even when the completion summary is the only wake.
     for c in failures:
-        c["baseline"] = baseline or not pending
+        c["baseline"] = baseline or not (pending_checks or pending_workflows)
     yield from failures
-    approvals = list(workflow_approvals(w, repo, pull, workflows))
     for run in approvals:
         c = change(f"workflow-approval:{head}:{run['id']}:{run['attempt']}", "workflow_approval",
                    "CI waiting for maintainer approval", run["url"] or url, detail=run["name"])
@@ -634,13 +639,13 @@ def check_changes(w, repo, pull, runs, statuses, workflows, info, old, at):
     if runs or statuses or workflows or pull.get("draft"):
         since = None
     expired = since and at - parse_time(since) >= NO_CHECKS_AFTER
-    if (expired or (pending and not approvals)) and pull["base"].get("ref"):
+    if (expired or (pending_checks and not approvals)) and pull["base"].get("ref"):
         expected = required_contexts(repo, pull["base"]["ref"])
         if expired and expected is not None:
             if expected:
                 yield change(f"checks-missing:{head}", "checks_missing", "no checks after 15 minutes", url)
             since = None
-        if pending and not approvals and expected:
+        if pending_checks and not approvals and expected:
             passed = required_passed(w, pull, expected)
             if passed:
                 digest = hashlib.sha256(json.dumps([sorted(expected), passed]).encode()).hexdigest()[:12]
@@ -650,7 +655,7 @@ def check_changes(w, repo, pull, runs, statuses, workflows, info, old, at):
                 yield c
     info["checks_empty_since"] = since
 
-    if not approvals and all(run["status"] == "completed" for run in workflows):
+    if not pending_workflows:
         finished = checks_change(pull, runs, {"statuses": statuses})
         if finished:
             yield finished
@@ -747,8 +752,11 @@ def observe(w, st, at):
         return body, nxt
 
     def snapshot(name, path, field, fields, etag_ok):
-        body, nxt = ask(name, path, etag_ok and name in old)
-        if body is None:
+        nonlocal changed
+        tag = tags.get(name) if etag_ok and name in old else None
+        status, body, etag, nxt = api(path, tag)
+        tags[name] = etag
+        if status == 304:
             return old[name]
         items = body[field]
         if nxt or len(items) == 100:
@@ -758,6 +766,7 @@ def observe(w, st, at):
             _, body, _, nxt = api(nxt)
             items.extend(body[field])
         info[name] = [fields(item) for item in items]
+        changed |= info[name] != old.get(name)
         return info[name]
 
     issue, _ = ask("issue", f"{repo}/issues/{n}")

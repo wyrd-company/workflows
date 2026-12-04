@@ -55,12 +55,14 @@ Set `url` to the watched issue, pull request or comment URL and `thread_id` to t
 
 For a pull request we opened, the watch reports these CI and merge changes.
 
-- A check fails or is cancelled, or a commit status reports failure or error, while another check or status is pending. The watch also reports the existing summary when checks and statuses finish.
+- A check fails, times out, fails to start or is cancelled while another check, status or Actions run is pending. A commit status moving to failure or error also counts. Reposting a still-failing status is silent. The completion summary waits for all checks, statuses and Actions runs to finish and for any workflow approval holds to clear.
 - GitHub Actions reports that a workflow needs approval before it can run, or names required reviewers for a pending deployment.
 - Every check GitHub requires on the base branch has passed while optional checks are still pending. GitHub counts successful, neutral and skipped check runs as passing.
-- A fresh watch or new head has had no check runs, commit statuses or Actions runs after 15 minutes. This requires a ready PR and an explicit required status check on the base branch. The alert arrives on the first scheduled poll that can confirm it.
+- A fresh watch or new head has had no check runs, commit statuses or Actions runs after 15 minutes. This requires a ready PR and an explicit required status check on the base branch. The alert arrives on the first scheduled poll that can confirm it. A watch saved before the timer was introduced starts waiting on its next head or when a draft becomes ready.
 - GitHub removes the PR from its merge queue without merging it. The notification includes the reason when GitHub supplies one.
 - A conflict first appears or returns after GitHub confirmed it cleared. A temporarily unknown mergeability leaves the last known conflict in effect. GitHub exposes whether a PR is behind or can be rebased. Its API has no separate signal requiring a rebase. [GitHub merge states and pull request fields](https://docs.github.com/en/graphql/reference/pulls)
+
+Early CI and conflict notifications apply while the pull request is open. The daily poll after closure still checks for review edits and queue removals.
 
 All the changes one poll finds for an item start one run, up to 30, with one line each giving the kind, actor and link. Any more go in the next poll's run. The summary limits detail fields such as names and queue removal reasons to safe characters. The thread reads comments, reviews and descriptions at their links.
 
@@ -70,7 +72,7 @@ An open item is read every 15 minutes, and a closed one once a day. After an ite
 
 ## Cost and identity
 
-Requests use an installation token from `gh vault-agent-app-token`, minted for `$GH_LOGIN` against the workspace organisation's `workflows` repository. In Dagu, the base env sets `$GH_LOGIN` to the automation app. An agent shell where it is unset uses the agent's app. The token reads public repositories outside our installations, with 12,500 REST requests an hour. An unchanged issue costs two conditional requests for the issue and the page where the next timeline entry would land. A pull request adds conditional requests for the PR, check runs and commit statuses. An open pull request we authored also reads Actions runs for its head. These lists read every page when paginated. The poll reads the whole timeline when a REST source changes.
+Requests use an installation token from `gh vault-agent-app-token`, minted for `$GH_LOGIN` against the workspace organisation's `workflows` repository. In Dagu, the base env sets `$GH_LOGIN` to the automation app. An agent shell where it is unset uses the agent's app. The token reads public repositories outside our installations, with 12,500 REST requests an hour. An unchanged issue costs two conditional requests for the issue and the page where the next timeline entry would land. A pull request adds conditional requests for the PR, check runs and commit statuses. An open pull request we authored also reads Actions runs for its head. The poll reads every page of a CI list when the first page is full. It reads the whole timeline when a REST source changes, including when the saved fields from a CI list differ.
 
 The watch reads review edit times separately in GraphQL for pull requests we opened, since an older review's summary can change by itself. It reads queue removal reasons when new removals appear. It reads branch protection and rulesets when the no-check waiting period expires or checks are still pending. It uses GitHub's per-PR required-check flags to verify a passing gate. Workflow runs with no PR association require a uniquely matching head branch and commit before the watch can report an approval.
 
