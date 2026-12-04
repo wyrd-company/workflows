@@ -12,3 +12,5 @@ watches:
     project: /workspace/tools/kanban-md
     operator: boblangley
     added: "2026-12-04"
+    thread_id: badfd084-e7b1-498f-89d1-34469038628b
+    prompt: Use the standing instructions in this thread to handle this update.
