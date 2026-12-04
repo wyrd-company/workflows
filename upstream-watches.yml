@@ -8,9 +8,3 @@ watches:
     operator: boblangley
     added: "2026-12-02"
     note: Codex refuses gh when pull_request tools fail for a missing credential
-  - url: https://github.com/antopolskiy/kanban-md/pull/43
-    project: /workspace/tools/kanban-md
-    operator: boblangley
-    added: "2026-12-04"
-    thread_id: badfd084-e7b1-498f-89d1-34469038628b
-    prompt: Use the standing instructions in this thread to handle this update.
