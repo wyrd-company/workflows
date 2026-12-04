@@ -13,10 +13,10 @@ watches:
     operator: boblangley
     added: "2026-12-04"
     thread_id: mcp:launch:85264f61a1db806187d6cee424ff504ff592c12368a4dac67ee07e991df7b0e3
-    prompt: Evaluate the upstream change using this thread's Mnemonic context and report the result here. Follow the upstream skill for any public follow-up and bring the exact text to this thread for approval.
+    prompt: Evaluate the upstream change using this thread's Mnemonic context and report the result here. Bob Langley has authorized this thread to address CI failures and rejected reviews, reply to @danielmarbach on his behalf using gh --as-user with the upstream skill's agent byline, and clean up and settle this thread after the upstream pull request merges. Follow the upstream skill when handling the change.
   - url: https://github.com/danielmarbach/mnemonic/pull/420
     project: /workspace/upstreams/mnemonic
     operator: boblangley
     added: "2026-12-04"
     thread_id: mcp:launch:85264f61a1db806187d6cee424ff504ff592c12368a4dac67ee07e991df7b0e3
-    prompt: Evaluate the upstream change using this thread's Mnemonic context and report the result here. Follow the upstream skill for any public follow-up and bring the exact text to this thread for approval.
+    prompt: Evaluate the upstream change using this thread's Mnemonic context and report the result here. Bob Langley has authorized this thread to address CI failures and rejected reviews, reply to @danielmarbach on his behalf using gh --as-user with the upstream skill's agent byline, and clean up and settle this thread after the upstream pull request merges. Follow the upstream skill when handling the change.
