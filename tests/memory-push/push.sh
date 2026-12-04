@@ -299,6 +299,22 @@ check "the push destination has the intended commit" is "$(head_of "$push_remote
 check "the fetch remote still has the previous commit" is "$(head_of "$remote" main)" "$(git -C "$vault" rev-parse HEAD^)"
 check "exit 0" is "$rc" 0
 check "reports the commit was already on the remote" line_has "ok " "already on origin"
+check "makes one push attempt" is "$(grep -Fc -- "git -C $vault push " "$scratch/git.log")" 1
+
+# The first destination has the intended commit. A second destination refuses it.
+case_name=partial-push
+git -C "$vault" config --add remote.origin.pushurl "$remote"
+cat >"$remote/hooks/pre-receive" <<'HOOK'
+#!/bin/sh
+echo "rejected by second destination" >&2
+exit 1
+HOOK
+chmod +x "$remote/hooks/pre-receive"
+run
+check "the first destination is at the intended commit" is "$(head_of "$push_remote" main)" "$(store_head "$vault")"
+check "the second destination is still at the previous commit" is "$(head_of "$remote" main)" "$(git -C "$vault" rev-parse HEAD^)"
+check "exit 1 when only one destination has the commit" is "$rc" 1
+check "keeps the second destination's rejection" line_has FAILED "rejected by second destination"
 
 # --- a fetch that fails -------------------------------------------------------
 new_case fetch-fails alpha
