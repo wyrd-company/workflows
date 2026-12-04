@@ -36,6 +36,9 @@ class Fake(http.server.BaseHTTPRequestHandler):
     routes = {}   # path (without query) -> body
     hits = []
     editor = None
+    reviews = []
+    rollup = None
+    reasons = {}
 
     def do_GET(self):
         path, _, query = self.path.partition("?")
@@ -46,12 +49,15 @@ class Fake(http.server.BaseHTTPRequestHandler):
             return
         data = Fake.routes[path]
         link = None
-        if path.endswith("/timeline"):
+        field = next((f for f in ("check_runs", "statuses", "workflow_runs") if f in data), None) if isinstance(data, dict) else None
+        if path.endswith("/timeline") or field:
             q = dict(p.split("=") for p in query.split("&") if "=" in p)
             page, size = int(q.get("page", 1)), int(q.get("per_page", 30))
-            if page * size < len(data):
+            items = data[field] if field else data
+            if page * size < len(items):
                 link = f'<http://{self.headers["Host"]}{path}?per_page={size}&page={page + 1}>; rel="next"'
-            data = data[(page - 1) * size:page * size]
+            items = items[(page - 1) * size:page * size]
+            data = {**data, field: items} if field else items
         body = json.dumps(data).encode()
         etag = '"' + hashlib.sha256(body).hexdigest()[:16] + '"'
         if self.headers.get("If-None-Match") == etag:
@@ -69,8 +75,22 @@ class Fake(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0))
         Fake.hits.append("POST " + self.path)
-        self.rfile.read(n)
-        body = json.dumps({"data": {"repository": {"issueOrPullRequest": {"editor": Fake.editor}}}}).encode()
+        request = json.loads(self.rfile.read(n))
+        query, variables = request["query"], request["variables"]
+        if "RemovedFromMergeQueueEvent" in query:
+            data = {"nodes": [{"id": rid, "reason": Fake.reasons.get(rid)} for rid in variables["ids"]]}
+        elif "reviews(first:" in query:
+            start = int(variables.get("cursor") or 0)
+            end = start + 100
+            data = {"repository": {"pullRequest": {"reviews": {
+                "nodes": Fake.reviews[start:end],
+                "pageInfo": {"hasNextPage": end < len(Fake.reviews), "endCursor": str(end)},
+            }}}}
+        elif "statusCheckRollup" in query:
+            data = {"repository": {"pullRequest": Fake.rollup}}
+        else:
+            data = {"repository": {"issueOrPullRequest": {"editor": Fake.editor}}}
+        body = json.dumps({"data": data}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -118,11 +138,21 @@ class Case:
         if kind == "pull":
             self.issue["pull_request"] = {"url": "x"}
         self.timeline = [comment(1, author, "opening detail")]
-        self.pull = {"html_url": self.issue["html_url"], "head": {"sha": "a" * 40}, "base": {"sha": "b" * 40},
+        self.pull = {"html_url": self.issue["html_url"],
+                     "head": {"sha": "a" * 40, "ref": "feature", "repo": {"full_name": "acme/tool"}},
+                     "base": {"sha": "b" * 40, "ref": "main"},
                      "mergeable_state": "clean"} if kind == "pull" else None
         self.runs = []
         self.review_comments = []
+        self.reviews = []
+        self.reasons = {}
         self.statuses = []
+        self.workflows = []
+        self.branch_checks = []
+        self.rules = []
+        self.rollup_contexts = None
+        self.pending_deployments = {}
+        self.open_pulls = []
         self.commits = {}
         self.publish()
         with open(f"{self.dir}/workspace.yml", "w") as f:
@@ -154,8 +184,22 @@ exit 0
             r[f"{base}/pulls/7/comments"] = self.review_comments
             r[f"{base}/commits/{sha}/check-runs"] = {"check_runs": self.runs}
             r[f"{base}/commits/{sha}/status"] = {"statuses": self.statuses}
+            r[f"{base}/actions/runs"] = {"workflow_runs": self.workflows}
+            r[f"{base}/branches/main"] = {"protection": {"required_status_checks": {
+                "checks": self.branch_checks, "contexts": [c["context"] for c in self.branch_checks]}}}
+            r[f"{base}/rules/branches/main"] = self.rules
+            r[f"{base}/pulls"] = self.open_pulls
+            for run_id, deployments in self.pending_deployments.items():
+                r[f"{base}/actions/runs/{run_id}/pending_deployments"] = deployments
             for s, c in self.commits.items():
                 r[f"{base}/commits/{s}"] = c
+            Fake.rollup = {"headRefOid": sha, "baseRefName": self.pull["base"]["ref"], "statusCheckRollup": None}
+            if self.rollup_contexts is not None:
+                Fake.rollup["statusCheckRollup"] = {
+                    "commit": {"oid": sha}, "contexts": {"nodes": copy.deepcopy(self.rollup_contexts),
+                                                        "pageInfo": {"hasNextPage": False}}}
+        Fake.reviews = copy.deepcopy(self.reviews)
+        Fake.reasons = copy.deepcopy(self.reasons)
         Fake.routes = copy.deepcopy(r)
 
     def touch(self, t="2026-11-21T00:00:00Z"):
@@ -554,6 +598,287 @@ q = c.enqueued()
 check("a merge is a change", len(q) == 6 and "merged by @maintainer" in q[5]["CHANGES"])
 r = c.run("poll", now="2026-12-06T00:00:00Z")
 check("a merged pull request quiet for 14 days ends", c.state().get("ended"))
+
+
+def job(number, name, conclusion=None):
+    return {"id": number, "name": name, "status": "completed" if conclusion else "in_progress",
+            "conclusion": conclusion, "completed_at": "2026-11-21T00:01:00Z" if conclusion else None}
+
+
+def workflow(number, sha, status="completed", conclusion="action_required", prs=(7,), attempt=1,
+             head_repo="acme/tool"):
+    return {"id": number, "name": f"workflow {number}", "event": "pull_request", "run_attempt": attempt,
+            "status": status, "conclusion": conclusion, "head_sha": sha, "head_branch": "feature",
+            "head_repository": {"full_name": head_repo}, "pull_requests": [{"number": p} for p in prs],
+            "html_url": f"https://github.com/acme/tool/actions/runs/{number}"}
+
+
+def review(number, editor, edited="2026-11-21T00:00:00Z"):
+    return {"id": f"review-{number}", "url": f"https://github.com/acme/tool/pull/7#pullrequestreview-{number}",
+            "author": {"login": "reviewer"}, "editor": {"login": editor}, "lastEditedAt": edited,
+            "submittedAt": "2026-11-20T00:00:00Z"}
+
+
+c = Case("partial-checks", kind="pull")
+c.runs = [job(1, "already failed", "failure"), job(2, "lint")]
+c.statuses = [{"id": 3, "context": "deploy", "state": "pending"}]
+c.publish()
+c.add()
+c.run("poll")
+check("a preexisting failure with pending checks is baselined", not c.enqueued())
+c.runs[1] = job(2, "lint", "cancelled")
+c.publish()
+Path(c.dir, "dagu-fail").touch()
+failed = c.run("poll")
+pending = c.state().get("pending", {})
+check("a cancellation while a status is pending survives an enqueue failure",
+      failed.returncode == 1 and "check cancelled (lint)" in pending.get("params", {}).get("CHANGES", ""))
+Path(c.dir, "dagu-fail").unlink()
+c.run("poll")
+c.run("poll")
+q = c.enqueued()
+check("the same event is replayed once", len(q) == 1 and q[0] == pending.get("params"))
+c.statuses = [{"id": 4, "context": "deploy", "state": "error"}]
+c.runs += [job(5, "test"), job(6, "build", "failure")]
+c.publish()
+c.run("poll")
+q = c.enqueued()
+check("a failed status and check are reported while another job is running",
+      len(q) == 2 and "status failed (deploy)" in q[1]["CHANGES"] and "check failed (build)" in q[1]["CHANGES"])
+c.runs[-2] = job(5, "test", "success")
+c.publish()
+c.run("poll")
+c.run("poll")
+q = c.enqueued()
+check("the existing completion summary is still delivered once", len(q) == 3
+      and "checks finished" in q[2]["CHANGES"] and q[2]["COUNT"] == "1")
+
+c = Case("required-while-optional", kind="pull")
+c.branch_checks = [{"context": "required", "app_id": 42}]
+c.rules = [{"type": "required_status_checks", "parameters": {
+    "required_status_checks": [{"context": "external"}]}}]
+c.runs = [job(1, "required"), *[job(i + 3, f"optional {i}", "success") for i in range(98)], job(2, "optional")]
+req = {"name": "required", "status": "IN_PROGRESS", "conclusion": None, "isRequired": True,
+       "checkSuite": {"app": {"databaseId": 42}}}
+optional = {"name": "optional", "status": "IN_PROGRESS", "conclusion": None, "isRequired": False}
+external = {"context": "external", "state": "SUCCESS", "isRequired": True}
+c.rollup_contexts = [req, optional]
+c.publish()
+c.add()
+c.runs[0] = job(1, "required", "success")
+req.update(status="COMPLETED", conclusion="NEUTRAL")
+c.publish()
+c.run("poll")
+check("a required context that has not appeared blocks the early pass", not c.enqueued())
+c.statuses = [{"id": 103, "context": "external", "state": "success"}]
+c.rollup_contexts.append(external)
+req["checkSuite"]["app"]["databaseId"] = 41
+c.publish()
+c.run("poll")
+check("a same-name check from the wrong app cannot satisfy a pinned requirement", not c.enqueued())
+req["checkSuite"]["app"]["databaseId"] = 42
+c.runs.append(job(101, "optional later page"))
+c.publish()
+c.run("poll")
+c.run("poll")
+q = c.enqueued()
+check("required checks pass once while an optional job on the next page runs", len(q) == 1
+      and "required checks passed (optional checks still running)" in q[0]["CHANGES"])
+c.runs[-2] = job(2, "optional", "success")
+c.publish()
+c.run("poll")
+check("a second page that appeared after a full first page is still pending", len(c.enqueued()) == 1)
+c.runs[-1] = job(101, "optional later page", "success")
+optional.update(status="COMPLETED", conclusion="SUCCESS")
+c.publish()
+c.run("poll")
+q = c.enqueued()
+check("an optional job finishing on a later page still produces the all-checks summary",
+      len(q) == 2 and "checks finished (102 passed, 0 not)" in q[1]["CHANGES"])
+
+c = Case("approval", kind="pull")
+sha = c.pull["head"]["sha"]
+c.workflows = [workflow(1, sha)]
+c.publish()
+c.add()
+c.run("poll")
+check("an approval already pending at add is silent", not c.enqueued())
+c.workflows += [workflow(2, sha), workflow(3, sha, prs=(8,)),
+                workflow(4, sha, prs=(), head_repo="wrong/repo"), workflow(5, sha, status="waiting", conclusion=None),
+                workflow(6, sha, status="waiting", conclusion=None)]
+c.pending_deployments = {5: [{"reviewers": [{"type": "User", "reviewer": {"login": "maintainer"}}]}],
+                         6: [{"reviewers": [], "wait_timer": 30}]}
+c.publish()
+c.run("poll")
+c.run("poll")
+q = c.enqueued()
+check("only this PR's explicit workflow and deployment approvals are reported once",
+      len(q) == 1 and q[0]["COUNT"] == "2" and "CI waiting for maintainer approval (workflow 2)" in q[0]["CHANGES"]
+      and "CI waiting for maintainer approval (workflow 5)" in q[0]["CHANGES"])
+c.workflows[1]["run_attempt"] = 2
+c.publish()
+c.run("poll")
+check("an approval for a separate workflow attempt is new", len(c.enqueued()) == 2)
+c.pull["head"]["repo"]["full_name"] = "contributor/tool"
+c.workflows = [workflow(7, sha, prs=(), head_repo="contributor/tool")]
+c.open_pulls = [{"number": n, "head": {"sha": sha}} for n in (7, 8)]
+c.publish()
+c.run("poll")
+check("unattributed approval shared by multiple fork PRs is silent", len(c.enqueued()) == 2)
+c.open_pulls.pop()
+c.publish()
+c.run("poll")
+check("an exact, unique fork head can identify an unattributed workflow", len(c.enqueued()) == 3
+      and "workflow 7" in c.enqueued()[-1]["CHANGES"])
+
+c = Case("no-checks", kind="pull")
+c.branch_checks = [{"context": "ci"}]
+c.publish()
+c.add()
+c.run("poll", now="2026-11-21T00:14:59Z")
+check("the initial empty head waits the full 15 minutes", not c.enqueued())
+r = c.run("poll", "--dry-run", now="2026-11-21T00:15:00Z")
+check("an unchanged empty head with required checks is detected in a dry run",
+      r.returncode == 0 and "no checks after 15 minutes" in r.stdout and not c.enqueued())
+c.run("poll", now="2026-11-21T00:15:00Z")
+c.run("poll", now="2026-11-21T00:30:00Z")
+check("a missing-check alert is delivered once for the original head", len(c.enqueued()) == 1)
+sha = "c" * 40
+c.pull["head"]["sha"] = sha
+c.commits[sha] = {"committer": {"login": OP}}
+c.publish()
+c.run("poll", now="2026-11-21T01:00:00Z")
+c.run("poll", now="2026-11-21T01:14:59Z")
+check("an operator's push starts a new 15-minute wait", len(c.enqueued()) == 1)
+c.run("poll", now="2026-11-21T01:15:00Z")
+check("missing checks on the new head get their own alert",
+      len(c.enqueued()) == 2 and f"sha={sha}" in c.enqueued()[1]["CHANGES"])
+
+c = Case("no-checks-evidence", kind="pull")
+c.add()
+c.run("poll", now="2026-11-21T00:15:00Z")
+check("empty CI on a branch without an explicit requirement is silent", not c.enqueued())
+c = Case("no-checks-queued", kind="pull")
+c.branch_checks = [{"context": "ci"}]
+c.publish()
+c.add()
+c.workflows = [workflow(1, c.pull["head"]["sha"], "queued", None)]
+c.publish()
+c.run("poll", now="2026-11-21T00:15:00Z")
+check("a queued workflow with no jobs yet is evidence of CI", not c.enqueued())
+c.workflows.clear()
+c.publish()
+c.run("poll", now="2026-11-21T00:30:00Z")
+check("later disappearance does not restart the wait on the same head", not c.enqueued())
+c = Case("no-checks-unread", kind="pull")
+c.branch_checks = [{"context": "ci"}]
+c.publish()
+c.add()
+del Fake.routes["/repos/acme/tool/actions/runs"]
+r = c.run("poll", now="2026-11-21T00:15:00Z")
+check("an Actions API failure cannot establish empty CI", r.returncode == 1 and not c.enqueued())
+c.publish()
+del Fake.routes["/repos/acme/tool/branches/main"]
+r = c.run("poll", now="2026-11-21T00:15:00Z")
+check("unknown branch policy cannot establish that checks are expected",
+      r.returncode == 0 and not c.enqueued())
+c.publish()
+c.run("poll", now="2026-11-21T00:30:00Z")
+check("the timer survives until both sources can be read", len(c.enqueued()) == 1)
+
+c = Case("queue-removal", kind="pull")
+c.timeline.append(event(90, "removed_from_merge_queue", "github-merge-queue", node_id="historical"))
+c.reasons = {"historical": "failed_checks", "removed": "failed_checks", "merged": "merged", "own": "manual"}
+c.publish()
+c.add()
+c.timeline.extend([event(91, "removed_from_merge_queue", "github-merge-queue", node_id="removed"),
+                   event(92, "removed_from_merge_queue", OP, node_id="own"),
+                   event(93, "removed_from_merge_queue", "github-merge-queue", node_id="merged"),
+                   event(94, "removed_from_merge_queue", "maintainer", node_id="no-reason")])
+c.publish()
+c.run("poll")
+c.run("poll")
+q = c.enqueued()
+check("queue removals include the host's reason when present and respect the baseline and operator filter",
+      len(q) == 1 and q[0]["COUNT"] == "2" and "removed from merge queue (failed checks)" in q[0]["CHANGES"]
+      and "#event-91" in q[0]["CHANGES"] and "removed from merge queue by @maintainer" in q[0]["CHANGES"])
+
+c = Case("conflict-recurrence", kind="pull")
+c.pull["mergeable_state"] = "dirty"
+c.publish()
+c.add()
+for state in ("unknown", "dirty"):
+    c.pull["mergeable_state"] = state
+    c.publish()
+    c.run("poll")
+check("an uncomputed mergeability does not clear the baselined conflict", not c.enqueued())
+for state in ("clean", "dirty", "unknown", "dirty", "clean", "dirty"):
+    c.pull["mergeable_state"] = state
+    c.publish()
+    c.run("poll")
+q = c.enqueued()
+check("known resolution rearms conflicts on the same commits with different delivery keys",
+      len(q) == 2 and all("merge conflict" in b["CHANGES"] for b in q)
+      and len([k for k in c.state()["seen"] if k.startswith("conflict:")]) == 3)
+
+c = Case("review-edit", kind="pull")
+c.reviews = [review(i, "reviewer") for i in range(101)]
+c.publish()
+c.add()
+c.reviews[-1] = review(100, "maintainer", "2026-11-21T01:00:00Z")
+c.reviews[-2] = review(99, OP, "2026-11-21T01:00:00Z")
+c.reviews[-3] = {**review(98, "reviewer", "2026-11-21T01:00:00Z"), "submittedAt": None}
+c.reviews[-4] = {**review(97, "reviewer", "2026-11-21T01:00:00Z"), "submittedAt": "2026-11-21T02:00:00Z"}
+c.publish()
+c.run("poll")
+c.run("poll")
+q = c.enqueued()
+check("a submitted review summary edit is noticed without a REST timeline change, once and by its editor",
+      len(q) == 1 and q[0]["COUNT"] == "1" and "review summary edited by @maintainer" in q[0]["CHANGES"]
+      and "#pullrequestreview-100" in q[0]["CHANGES"])
+c.reviews[-1] = review(100, "maintainer", "2026-11-21T02:00:00Z")
+c.publish()
+c.run("poll")
+check("a later edit to the same review is new", len(c.enqueued()) == 2)
+
+c = Case("commenter-pr", kind="pull", author="other")
+c.branch_checks = [{"context": "ci"}]
+c.publish()
+c.add()
+c.run("poll", now="2026-11-21T00:15:00Z")
+c.timeline.append(event(90, "removed_from_merge_queue", "maintainer", node_id="removed"))
+c.reviews = [review(1, "maintainer")]
+c.workflows = [workflow(1, c.pull["head"]["sha"])]
+c.runs = [job(1, "ci", "failure"), job(2, "optional")]
+c.pull["mergeable_state"] = "dirty"
+c.publish()
+c.run("poll")
+check("a commenter receives none of the author-only changes and needs no new sources",
+      not c.enqueued() and not any("actions/runs" in hit or "POST" in hit for hit in Fake.hits))
+
+c = Case("legacy-watch", kind="pull")
+c.pull["mergeable_state"] = "dirty"
+c.timeline.append(event(90, "removed_from_merge_queue", "maintainer", node_id="previously-ignored"))
+c.reviews = [review(1, "reviewer")]
+c.workflows = [workflow(1, c.pull["head"]["sha"])]
+c.publish()
+c.add()
+st = c.state()
+st["info"] = {k: st["info"][k] for k in ("kind", "role", "author", "state", "url", "head", "mergeable_state",
+                                        "pull_url", "timeline_page", "updated_at", "body_hash")}
+st["seen"] = [f"conflict:{c.pull['head']['sha']}:{c.pull['base']['sha']}"]
+Path(c.dir, "state", "acme_tool_7.json").write_text(json.dumps(st))
+c.run("poll")
+c.run("poll")
+check("a legacy watch seeds new sources without replaying old episodes", not c.enqueued())
+c.timeline.append(event(91, "removed_from_merge_queue", "maintainer", node_id="new"))
+c.reviews = [review(1, "reviewer", "2026-11-21T01:00:00Z")]
+c.workflows.append(workflow(2, c.pull["head"]["sha"]))
+c.publish()
+c.run("poll")
+q = c.enqueued()
+check("the migrated watch wakes for subsequent approvals, review edits and queue removals",
+      len(q) == 1 and q[0]["COUNT"] == "3")
 
 c = Case("mixed-overflow", kind="pull")
 c.add()
