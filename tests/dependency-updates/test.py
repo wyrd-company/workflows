@@ -24,7 +24,7 @@ BASE = {
         {"number": 7, "headRefOid": B, "url": f"https://github.com/{REPO}/pull/7"},
         {"number": 5, "headRefOid": A, "url": f"https://github.com/{REPO}/pull/5"},
     ]},
-    "checks": {f"{REPO}#5": ["pass", "fail"], f"{REPO}#7": ["pass"]},
+    "checks": {A: ["pass", "fail"], B: ["pass"]},
     "commit_date": OLD,
     "thread": "thread-1",
     "pull": {"user": {"login": "renovate[bot]"}, "state": "open", "merged": False,
@@ -102,6 +102,8 @@ check("the workflow registers the configured operator for the thread",
       op and op[0]["args"] == ["set", "someone"] and op[0]["thread"] == "thread-1"
       and op[0]["operator_env"] is None, op)
 check("it waits for the thread", len(tools(calls, "t3-thread-wait")) == 1, calls)
+check("a new thread is never found by title",
+      start and "--no-reuse-by-title" in start[0]["args"] and "--thread-id" not in start[0]["args"], start)
 check("it queues the repository again for the other update", len(tools(calls, "dagu")) == 1, calls)
 
 p, calls = run(["handle", REPO], BASE)
@@ -113,16 +115,17 @@ moved = copy.deepcopy(BASE)
 moved["prs"][REPO][1]["headRefOid"] = C
 p, calls = run(["handle", REPO], moved)
 start = tools(calls, "t3-thread-start")
-check("a new head messages the thread as a new head",
-      len(start) == 1 and "new head" in start[0]["stdin"] and "--send-message-if-exists" in start[0]["args"], start)
+check("a new head messages the saved thread as a new head",
+      len(start) == 1 and "new head" in start[0]["stdin"] and "--send-message-if-exists" in start[0]["args"]
+      and start[0]["args"][start[0]["args"].index("--thread-id") + 1] == "thread-1", start)
 
 p, calls = run(["handle", REPO], moved)
 check("with every head reviewed, nothing starts", "nothing ready" in p.stdout and not tools(calls, "t3-thread-start"), p.stdout)
 
 shutil.rmtree(os.path.join(tmp, "state"))
 pending = copy.deepcopy(BASE)
-pending["checks"][f"{REPO}#5"] = ["pass", "pending"]
-pending["checks"][f"{REPO}#7"] = None
+pending["checks"][A] = ["pass", "pending"]
+pending["checks"][B] = None
 pending["commit_date"] = NOW
 p, calls = run(["handle", REPO], pending)
 check("pending checks, and no checks on a new head, are not ready",
@@ -135,6 +138,34 @@ check("an old head with no checks is ready: the repository has no CI",
 
 p, calls = run(["handle", "wyrd-company/other"], BASE)
 check("handle ignores an unlisted repository", p.returncode == 0 and not calls, calls)
+
+shutil.rmtree(os.path.join(tmp, "state"))
+late = copy.deepcopy(BASE)
+late["wait"] = "timeout"
+p, calls = run(["handle", REPO], late)
+check("a wait that times out fails the run and queues nothing",
+      p.returncode == 1 and len(tools(calls, "t3-thread-start")) == 1 and not tools(calls, "dagu"), p.stderr)
+p, calls = run(["handle", REPO], late)
+check("the next run waits on the open thread again before it starts another",
+      p.returncode == 1 and not tools(calls, "t3-thread-start") and len(tools(calls, "t3-thread-wait")) == 1, calls)
+late["wait"] = "ended"
+p, calls = run(["handle", REPO], late)
+late["wait"] = "ok"
+p2, calls2 = run(["handle", REPO], late)
+start = tools(calls2, "t3-thread-start")
+check("a thread that failed is sent its head again",
+      p.returncode == 1 and len(start) == 1 and any(f"{REPO}#5" in a for a in start[0]["args"]), calls2)
+
+shutil.rmtree(os.path.join(tmp, "state"))
+broken = copy.deepcopy(BASE)
+broken["operator_fails"] = True
+p, calls = run(["handle", REPO], broken)
+check("a failed operator registration fails the run without queueing it again",
+      p.returncode == 1 and not tools(calls, "dagu") and not tools(calls, "t3-thread-wait"), p.stderr)
+p, calls = run(["handle", REPO], broken)
+check("and the next run does not message the thread again",
+      p.returncode == 1 and not tools(calls, "t3-thread-start"), calls)
+shutil.rmtree(os.path.join(tmp, "state"))
 
 # -- catch-up ----------------------------------------------------------------------------
 p, calls = run(["catch-up"], BASE)
@@ -151,7 +182,7 @@ def merge(fixture, head=A):
 
 
 ok_fx = copy.deepcopy(BASE)
-ok_fx["checks"][f"{REPO}#5"] = ["pass", "skipping"]
+ok_fx["checks"][A] = ["pass", "skipping"]
 code, out, calls = merge(ok_fx)
 patch = [c for c in tools(calls, "gh") if "PATCH" in c["args"]]
 check("an approved, green update merges by fast-forward",
@@ -159,8 +190,8 @@ check("an approved, green update merges by fast-forward",
       and patch[0]["args"][3] == f"repos/{REPO}/git/refs/heads/main", out)
 
 cases = [
-    ("a failed check refuses", lambda f: f["checks"].__setitem__(f"{REPO}#5", ["fail"]), 4, "refused"),
-    ("a pending check refuses", lambda f: f["checks"].__setitem__(f"{REPO}#5", ["pending"]), 4, "refused"),
+    ("a failed check refuses", lambda f: f["checks"].__setitem__(A, ["fail"]), 4, "refused"),
+    ("a pending check refuses", lambda f: f["checks"].__setitem__(A, ["pending"]), 4, "refused"),
     ("another author refuses", lambda f: f["pull"]["user"].__setitem__("login", "someone"), 4, "refused"),
     ("a moved head is moved", lambda f: f["pull"]["head"].__setitem__("sha", C), 3, "moved"),
     ("a moved base is moved", lambda f: f.__setitem__("compare", "diverged"), 3, "moved"),
@@ -179,6 +210,40 @@ for label, mutate, want_code, want in cases:
     pushed = [c for c in tools(calls, "gh") if "PATCH" in c["args"]]
     check(label, code == want_code and out.startswith(want)
           and (not pushed or label.startswith("a lost")), f"{code} {out}")
+
+fx = copy.deepcopy(ok_fx)
+fx["reviews"] = [{"user": {"login": "wyrd-codex[bot]"}, "state": "CHANGES_REQUESTED", "commit_id": C,
+                  "submitted_at": "2026-01-01T00:00:00Z"},
+                 {"user": {"login": "wyrd-claude[bot]"}, "state": "APPROVED", "commit_id": A,
+                  "submitted_at": "2026-01-02T00:00:00Z"}]
+code, out, calls = merge(fx)
+check("a request for changes on an earlier head does not block an approval of this one", code == 0, out)
+
+fx = copy.deepcopy(ok_fx)
+moved_pull = copy.deepcopy(fx["pull"])
+moved_pull["head"]["sha"] = C
+fx["pull_seq"] = [fx["pull"], moved_pull]
+code, out, calls = merge(fx)
+check("a head that moves during the checks is moved, not merged",
+      code == 3 and not [c for c in tools(calls, "gh") if "PATCH" in c["args"]], out)
+
+fx = copy.deepcopy(ok_fx)
+fx["checks"][A] = []
+fx["commit_date"] = NOW
+code, out, calls = merge(fx)
+check("a head no check has started on yet is refused", code == 4 and "no check" in out, out)
+fx["commit_date"] = OLD
+code, out, calls = merge(fx)
+check("an old head with no checks merges: the repository has no CI", code == 0, out)
+
+fx = copy.deepcopy(ok_fx)
+code, out, calls = merge(fx)
+checked = [c["args"] for c in tools(calls, "gh") if any("/check-runs" in a for a in c["args"])]
+check("checks are read for the approved commit", checked and any(f"/commits/{A}/" in a for a in checked[0]), checked)
+
+p, calls = run(["merge", f"https://github.com/wyrd-company/other/pull/5", A], ok_fx)
+check("an unlisted repository is refused", p.returncode == 4 and "not listed" in p.stdout
+      and not [c for c in tools(calls, "gh") if "PATCH" in c["args"]], p.stdout)
 
 code, out, calls = merge(ok_fx, head="abc")
 check("merge needs a full head", code == 1 and not calls, out)

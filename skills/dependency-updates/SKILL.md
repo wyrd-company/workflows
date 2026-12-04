@@ -25,9 +25,11 @@ You work from what the reader returns, the check results, and the pull request's
 2. **Wait for its checks.** `gh pr checks <url>`. When a check is still pending or queued, end your turn: the workflow messages you when the checks have finished. Note each failed check.
 3. **Gather the material** into a new scratch folder, recorded in your ledger, as the `ledger` skill says:
    - `pr.md`: `gh pr view <url> --json body --jq .body`;
-   - `diff.patch`: `gh pr diff <url>`;
    - `repo/`: the repository at the reviewed head, with `git clone --quiet --no-checkout <repository> repo`, then `git -C repo checkout --quiet <head>`;
+   - `diff.patch`: the diff of that head from the base, from the clone, not from `gh pr diff`, which shows whatever the head is by then: `git -C repo diff "$(git -C repo merge-base origin/<base> <head>)" <head> > diff.patch`;
    - `upstream/<name>/`, for each dependency whose release notes `pr.md` does not quote: its own repository, `git clone --quiet --filter=blob:none <its repository URL> upstream/<name>`, over HTTPS.
+
+   Then check the head again with `gh pr view`. When it moved while you gathered, start again from step 1 at the new head.
 4. **Assess it:** `bash /workflows/main/skills/dependency-updates/scripts/assess.sh <scratch folder>`. It prints the dependencies, the findings, the notes and the unread versions, as [the schema](assets/findings.schema.json) describes. When it exits 1, run it once more; when it fails again, [escalate](#escalate).
 5. **Count the findings:** each of the reader's findings, each version in `unread`, and each failed check. An unread version is a finding because nobody has read what it changes.
 6. **Submit the review** on the reviewed head, as the `review` skill's GitHub surface reference says:
@@ -37,7 +39,7 @@ You work from what the reader returns, the check results, and the pull request's
 
 ## Merge
 
-Run `/workflows/main/bin/dependency-updates merge <pull request URL> <approved head>`. It starts the merge workflow, which holds the automation App's token, and waits for it. The workflow merges only a Renovate pull request at that head whose checks passed and whose latest verdicts from our review Apps approve that head: it fast-forwards the base branch to the head, and refuses otherwise. The command prints the outcome and exits:
+Run `/workflows/main/bin/dependency-updates merge <pull request URL> <approved head>`. It starts the merge workflow, which holds the automation App's token, and waits for it. The workflow merges only a Renovate pull request, in a repository the workspace lists, that is still at that head. Every check on that commit must have passed; a head with no checks must be an hour old, so it is not merely waiting for CI to start. The latest verdicts on that head from our review Apps (`wyrd-codex[bot]` and `wyrd-claude[bot]`) must approve it, with none requesting changes; a verdict on an earlier head does not count either way. It then fast-forwards the base branch to the head, and refuses otherwise. The command prints the outcome and exits:
 
 - **0, merged:** [finish](#finish).
 - **3, the head or the base moved:** do nothing more now. Renovate rebases the branch when its base moves, its checks run again, and the workflow messages you with the new head.
