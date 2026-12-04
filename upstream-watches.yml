@@ -12,3 +12,7 @@ watches:
     project: /workspace/upstreams/mnemonic
     operator: boblangley
     added: "2026-12-04"
+  - url: https://github.com/danielmarbach/mnemonic/pull/420
+    project: /workspace/upstreams/mnemonic
+    operator: boblangley
+    added: "2026-12-04"
