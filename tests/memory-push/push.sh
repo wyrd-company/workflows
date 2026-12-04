@@ -301,9 +301,12 @@ check "exit 0" is "$rc" 0
 check "reports the commit was already on the remote" line_has "ok " "already on origin"
 check "makes one push attempt" is "$(grep -Fc -- "git -C $vault push " "$scratch/git.log")" 1
 
-# The first destination has the intended commit. A second destination refuses it.
+# The middle destination refuses the commit that both other destinations have.
 case_name=partial-push
+third_remote="$dir/push-third.git"
+git clone --quiet --bare "$push_remote" "$third_remote"
 git -C "$vault" config --add remote.origin.pushurl "$remote"
+git -C "$vault" config --add remote.origin.pushurl "$third_remote"
 cat >"$remote/hooks/pre-receive" <<'HOOK'
 #!/bin/sh
 echo "rejected by second destination" >&2
@@ -313,8 +316,17 @@ chmod +x "$remote/hooks/pre-receive"
 run
 check "the first destination is at the intended commit" is "$(head_of "$push_remote" main)" "$(store_head "$vault")"
 check "the second destination is still at the previous commit" is "$(head_of "$remote" main)" "$(git -C "$vault" rev-parse HEAD^)"
-check "exit 1 when only one destination has the commit" is "$rc" 1
+check "the third destination is at the intended commit" is "$(head_of "$third_remote" main)" "$(store_head "$vault")"
+check "exit 1 when any destination lacks the commit" is "$rc" 1
 check "keeps the second destination's rejection" line_has FAILED "rejected by second destination"
+
+# An unreadable destination fails even when another destination has the commit.
+case_name=unreadable-push
+git -C "$vault" config --replace-all remote.origin.pushurl "$dir/missing.git"
+git -C "$vault" config --add remote.origin.pushurl "$push_remote"
+run
+check "exit 1 when a push destination cannot be read" is "$rc" 1
+check "keeps the original Git error" line_has FAILED "does not appear to be a git repository"
 
 # --- a fetch that fails -------------------------------------------------------
 new_case fetch-fails alpha
