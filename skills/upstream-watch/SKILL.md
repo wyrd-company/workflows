@@ -30,7 +30,7 @@ Then commit `/workflows/local/upstream-watches.yml` to the workspace branch. `--
 | `operator` | The GitHub login that posted for us. Its own activity is never a change |
 | `added` | The date of `add` |
 | `note` | Optional, for people |
-| `thread_id` | Optional ID of an open T3 thread in this workspace. A run fails and alerts if the thread is missing, archived or settled. |
+| `thread_id` | Optional ID of an open T3 thread in this workspace. A run fails and alerts if the thread is missing, archived or settled. See [Recover a failed destination](#recover-a-failed-destination). |
 | `prompt` | Optional handling instructions sent after the item link and event summary. Replaces the default instructions. Use a YAML block scalar for multiline text. |
 
 ## Update delivery for an existing watch
@@ -71,11 +71,27 @@ Requests use an installation token from `gh vault-agent-app-token`, minted for `
 | Check the list | `upstream-watch check` |
 | See what a poll would start | `upstream-watch poll --dry-run` |
 | Read what a watch has seen | `~/.local/state/upstream-watch/<owner>_<repo>_<number>.json` |
-| Retry a failed thread | `dagu retry --config /etc/dagu/config.yml --run-id <uw-...> upstream-watch-handle` |
+| Retry a failed thread with the same run parameters | `dagu retry --config /etc/dagu/config.yml --run-id <uw-...> upstream-watch-handle` |
 
 - A run's changes are saved as `pending` before Dagu is asked to start it. Every poll starts `pending` again under the same run ID until Dagu has it, so a failed enqueue or a crash between the two neither loses the run nor starts it twice. A new failure fails the poll and notifies. The same failure again is only logged, and `list` shows it.
 - A watch whose state is lost, such as after a container rebuild, records what is on the item when it is next polled, and changes since the last poll are missed. Look at the item by hand when that happens.
 - The run ID is fixed by the item and its set of changes, so two polls never start the same run twice.
+
+### Recover a failed destination
+
+If the handler reports that the destination thread is missing or closed, update the watch to route future changes to an open thread. The failed batch is already marked seen. To deliver it, start a fresh handler run using the original batch and the corrected `THREAD_ID`. A retry uses the original run's destination.
+
+Run `dagu config --config /etc/dagu/config.yml` to find the `DAG runs` directory. Set `status_file` to the `status.jsonl` file in the failed attempt under `upstream-watch-handle/dag-runs`, matching the run ID from the alert. Set `thread_id` to the corrected ID, or an empty string to use the project's generated title. Run this only for a batch the launcher failed to deliver.
+
+```sh
+params=$(jq -ecs --arg id "$thread_id" '
+  last.paramsList
+  | map(split("=") | {key: .[0], value: (.[1:] | join("="))})
+  | from_entries | .THREAD_ID = $id
+' "$status_file") &&
+  printf '%s\n' "$params" | dagu start --config /etc/dagu/config.yml --params-stdin \
+    /workflows/main/sub-dags/upstream-watch-handle.yml
+```
 
 ## Tests
 

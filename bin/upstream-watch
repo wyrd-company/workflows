@@ -36,7 +36,7 @@ import urllib.request
 URL_RE = re.compile(
     r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(issues|pull)/(\d+)(?:[/?#].*)?$")
 LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
-THREAD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]*")
+THREAD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:%-]*")
 DELIVERY_FIELDS = ("thread_id", "prompt")
 MEMBERS = {"OWNER", "MEMBER", "COLLABORATOR"}
 HANDLER_DAG = "/workflows/main/sub-dags/upstream-watch-handle.yml"
