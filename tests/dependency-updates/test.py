@@ -51,6 +51,9 @@ def run(args, fixture, stdin="", env_extra=None):
     with open(fx_path, "w") as f:
         json.dump(fixture, f)
     open(log_path, "w").close()
+    for name in os.listdir(tmp):  # the stub's call counters start again with each run
+        if name.startswith("log.jsonl."):
+            os.remove(os.path.join(tmp, name))
     env = {
         "PATH": f"{stubs}:/usr/bin:/bin", "HOME": tmp, "DU_FIXTURE": fx_path, "DU_LOG": log_path,
         "DU_BIN": BIN, "DEPENDENCY_UPDATES_CONFIG": config,
@@ -102,6 +105,8 @@ check("the workflow registers the configured operator for the thread",
       op and op[0]["args"] == ["set", "someone"] and op[0]["thread"] == "thread-1"
       and op[0]["operator_env"] is None, op)
 check("it waits for the thread", len(tools(calls, "t3-thread-wait")) == 1, calls)
+check("a new thread's title carries its head",
+      start and f"Renovate: {REPO}#5 at {A[:7]}" in start[0]["args"], start)
 check("a new thread is never found by title",
       start and "--no-reuse-by-title" in start[0]["args"] and "--thread-id" not in start[0]["args"], start)
 check("it queues the repository again for the other update", len(tools(calls, "dagu")) == 1, calls)
@@ -155,6 +160,30 @@ p2, calls2 = run(["handle", REPO], late)
 start = tools(calls2, "t3-thread-start")
 check("a thread that failed is sent its head again",
       p.returncode == 1 and len(start) == 1 and any(f"{REPO}#5" in a for a in start[0]["args"]), calls2)
+
+shutil.rmtree(os.path.join(tmp, "state"))
+late["wait"] = "timeout"
+p, calls = run(["handle", REPO], late)
+other = copy.deepcopy(BASE)
+other["prs"]["wyrd-company/second"] = [{"number": 1, "headRefOid": C, "url": "https://github.com/wyrd-company/second/pull/1"}]
+other["checks"][C] = ["pass"]
+other["wait"] = "timeout"
+with open(config, "w") as f:
+    f.write(f"project: /workspace/example\noperator: someone\nrepos: [{REPO}, wyrd-company/second]\n")
+p, calls = run(["handle", "wyrd-company/second"], other)
+check("an open thread in another repository holds back a new review",
+      p.returncode == 1 and not tools(calls, "t3-thread-start"), calls)
+closed = copy.deepcopy(other)
+closed["prs"][REPO] = []
+p, calls = run(["handle", REPO], closed)
+check("closing the pull request does not drop its open thread",
+      p.returncode == 1 and len(tools(calls, "t3-thread-wait")) == 1, calls)
+closed["wait"] = "ok"
+p, calls = run(["handle", "wyrd-company/second"], closed)
+check("once the open thread finishes, the next review starts",
+      p.returncode == 0 and len(tools(calls, "t3-thread-start")) == 1, p.stdout + p.stderr)
+with open(config, "w") as f:
+    f.write(f"project: /workspace/example\noperator: someone\nrepos: [{REPO}]\n")
 
 shutil.rmtree(os.path.join(tmp, "state"))
 broken = copy.deepcopy(BASE)
@@ -244,6 +273,22 @@ check("checks are read for the approved commit", checked and any(f"/commits/{A}/
 p, calls = run(["merge", f"https://github.com/wyrd-company/other/pull/5", A], ok_fx)
 check("an unlisted repository is refused", p.returncode == 4 and "not listed" in p.stdout
       and not [c for c in tools(calls, "gh") if "PATCH" in c["args"]], p.stdout)
+
+fx = copy.deepcopy(ok_fx)
+fx["status"] = "failure"
+code, out, calls = merge(fx)
+check("a failing commit status refuses, by GitHub's aggregate", code == 4 and "did not pass" in out, out)
+fx["status"] = "success"
+code, out, calls = merge(fx)
+check("a passing commit status merges", code == 0, out)
+
+fx = copy.deepcopy(ok_fx)
+retarget = copy.deepcopy(fx["pull"])
+retarget["base"]["ref"] = "release"
+fx["pull_seq"] = [fx["pull"], retarget]
+code, out, calls = merge(fx)
+check("a base retargeted during the checks refuses",
+      code == 4 and "base changed" in out and not [c for c in tools(calls, "gh") if "PATCH" in c["args"]], out)
 
 code, out, calls = merge(ok_fx, head="abc")
 check("merge needs a full head", code == 1 and not calls, out)

@@ -22,14 +22,14 @@ You work from what the reader returns, the check results, and the pull request's
 ## Review an update
 
 1. **Check the pull request.** `gh pr view <url> --json author,state,headRefOid,baseRefName,url`. Its author is the Renovate bot and it is open. When it is closed or merged, there is nothing to do: [finish](#finish). Review its current head, even when it differs from the head the workflow named: record that head, as every later step applies to it.
-2. **Wait for its checks.** `gh pr checks <url>`. When a check is still pending or queued, end your turn: the workflow messages you when the checks have finished. Note each failed check.
+2. **Wait for its checks.** `gh pr checks <url> --watch` returns once every check has finished; do not end your turn while one runs, as the workflow counts a finished turn as a finished review. Note each failed check.
 3. **Gather the material** into a new scratch folder, recorded in your ledger, as the `ledger` skill says:
    - `pr.md`: `gh pr view <url> --json body --jq .body`;
    - `repo/`: the repository at the reviewed head, with `git clone --quiet --no-checkout <repository> repo`, then `git -C repo checkout --quiet <head>`;
    - `diff.patch`: the diff of that head from the base, from the clone, not from `gh pr diff`, which shows whatever the head is by then: `git -C repo diff "$(git -C repo merge-base origin/<base> <head>)" <head> > diff.patch`;
    - `upstream/<name>/`, for each dependency whose release notes `pr.md` does not quote: its own repository, `git clone --quiet --filter=blob:none <its repository URL> upstream/<name>`, over HTTPS.
 
-   Then check the head again with `gh pr view`. When it moved while you gathered, start again from step 1 at the new head.
+   Then check the head and the base again with `gh pr view <url> --json headRefOid,baseRefName`. When either changed while you gathered, start again from step 1.
 4. **Assess it:** `bash /workflows/main/skills/dependency-updates/scripts/assess.sh <scratch folder>`. It prints the dependencies, the findings, the notes and the unread versions, as [the schema](assets/findings.schema.json) describes. When it exits 1, run it once more; when it fails again, [escalate](#escalate).
 5. **Count the findings:** each of the reader's findings, each version in `unread`, and each failed check. An unread version is a finding because nobody has read what it changes.
 6. **Submit the review** on the reviewed head, as the `review` skill's GitHub surface reference says:

@@ -146,9 +146,11 @@ def checks(repo, sha):
             buckets.append("skipping")
         else:
             buckets.append("fail")
-    combined = gh_json(["api", f"repos/{repo}/commits/{sha}/status?per_page=100"], repo)
-    for status in combined["statuses"]:  # the latest status of each context
-        buckets.append({"success": "pass", "pending": "pending"}.get(status["state"], "fail"))
+    # GitHub's aggregate over every context, however many pages they fill. With no
+    # contexts at all it reads pending, so count them first.
+    combined = gh_json(["api", f"repos/{repo}/commits/{sha}/status"], repo)
+    if combined["total_count"]:
+        buckets.append({"success": "pass", "pending": "pending"}.get(combined["state"], "fail"))
     return buckets
 
 
@@ -166,9 +168,12 @@ def ready(repo, pr):
     return age(repo, pr["headRefOid"]) >= NO_CHECKS_GRACE
 
 
+LIST_LIMIT = 1000
+
+
 def open_updates(repo):
     prs = gh_json(["pr", "list", "--author", "app/renovate", "--state", "open",
-                   "--json", "number,headRefOid,url", "--limit", "1000"], repo)
+                   "--json", "number,headRefOid,url", "--limit", str(LIST_LIMIT)], repo)
     return sorted(prs, key=lambda p: p["number"])
 
 
@@ -254,9 +259,11 @@ def review(cfg, repo, pr, state_path, state):
     key = str(pr["number"])
     saved = state.get(key, {})
     provider, model, option = REVIEWER
-    # Never by title: an unrelated thread may share it. By the saved thread, or a new one.
+    # Never by title: an unrelated thread may share it. By the saved thread, or a new one,
+    # whose title carries the head, so the launcher's own lookup after a start error can
+    # only find the thread this run started.
     cmd = [env("DEPENDENCY_UPDATES_T3_START", "t3-thread-start"), "--project", cfg["project"],
-           "--title", f"Renovate: {repo}#{pr['number']}", "--provider", provider, "--model", model,
+           "--title", f"Renovate: {repo}#{pr['number']} at {pr['headRefOid'][:7]}", "--provider", provider, "--model", model,
            "--option", option, "--no-reuse-by-title", "--send-message-if-exists", "--message", "-"]
     if saved.get("thread"):
         cmd += ["--thread-id", saved["thread"]]
@@ -268,27 +275,41 @@ def review(cfg, repo, pr, state_path, state):
     if not thread_id:
         raise Fail(f"t3-thread-start printed no thread: {out.stdout.strip()}")
     # Recorded before anything can fail, so the same head is never sent twice
-    state[key] = {"head": pr["headRefOid"], "thread": thread_id, "open": True}
+    state[key] = {"head": pr["headRefOid"], "thread": thread_id, "open": True, "repo": repo}
     save_state(state_path, state)
     print(f"{repo}#{pr['number']} at {pr['headRefOid'][:12]}: thread {thread_id} {fields.get('LINK', '')}")
     wait(cfg, repo, key, state_path, state)
 
 
+def wait_open(cfg):
+    """Wait on every review thread still open, in any repository, before anything else:
+    a wait that timed out leaves its thread running, and one thread runs at a time."""
+    for name in sorted(os.listdir(state_dir("repos"))):
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(state_dir("repos"), name)
+        with open(path) as f:
+            state = json.load(f)
+        for key in [k for k, v in sorted(state.items()) if v.get("open")]:
+            wait(cfg, state[key].get("repo", name[:-5].replace("__", "/")), key, path, state)
+
+
 def cmd_handle(cfg, repo):
     """Review the lowest-numbered ready update whose head has no review yet, then queue the
-    repository again when another is ready. The handle runs share one Dagu queue, so one
-    thread runs at a time, and a repository's open thread holds back its next review."""
+    repository again when another is ready. The handle runs share one Dagu queue, and each
+    waits first on any thread still open, so one review thread runs at a time."""
     if cfg is None or repo not in cfg["repos"]:
         print(f"{repo} is not listed; nothing to do")
         return 0
+    wait_open(cfg)
+    # Listed after the waits, which can take hours, so the inventory is current
     state_path, state = load_state(repo)
     prs = open_updates(repo)
-    live = {str(p["number"]) for p in prs}
-    for gone in set(state) - live:  # merged or closed: forget it
-        del state[gone]
-    save_state(state_path, state)
-    for key in [k for k, v in sorted(state.items()) if v.get("open")]:
-        wait(cfg, repo, key, state_path, state)
+    if len(prs) < LIST_LIMIT:  # a full page may have left some out: forget nothing then
+        live = {str(p["number"]) for p in prs}
+        for gone in [k for k in state if k not in live and not state[k].get("open")]:
+            del state[gone]  # merged or closed
+        save_state(state_path, state)
     todo = [p for p in prs if state.get(str(p["number"]), {}).get("head") != p["headRefOid"]]
     picked = next((p for p in todo if ready(repo, p)), None)
     if picked is None:
@@ -456,6 +477,8 @@ def decide(cfg, url, head):
     now = gh_json(["api", f"repos/{repo}/pulls/{number}"], repo)
     if now["head"]["sha"] != head or now["state"] != "open":
         return MOVED, f"its head moved to {now['head']['sha']} during the checks"
+    if now["base"]["ref"] != base:
+        return REFUSED, f"its base changed from {base} to {now['base']['ref']} during the checks"
     cmp = gh_json(["api", f"repos/{repo}/compare/{base}...{head}"], repo)
     if cmp["status"] != "ahead":
         return MOVED, f"{base} is not an ancestor of the head ({cmp['status']})"

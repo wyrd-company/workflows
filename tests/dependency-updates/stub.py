@@ -41,7 +41,8 @@ if name == "gh":
             buckets = fx["checks"].get(sha) or []
             out([{"check_runs": [{"status": RUN[b][0], "conclusion": RUN[b][1]} for b in buckets]}])
         if path.split("?")[0].endswith("/status"):
-            out({"statuses": []})
+            state = fx.get("status")  # GitHub's aggregate; absent means no contexts
+            out({"total_count": 1 if state else 0, "state": state or "pending", "statuses": []})
         if "/commits/" in path:
             out(fx["commit_date"])
         if path.endswith("/reviews"):
