@@ -46,7 +46,7 @@ NO_CHECKS_AFTER = datetime.timedelta(minutes=15)
 RUN_ID_MAX = 63  # Dagu rejects longer run IDs
 SUMMARY_LINES = 30
 PASSING = {"success", "neutral", "skipped"}
-CHECK_FAILURES = {"failure", "cancelled", "timed_out", "startup_failure"}
+CHECK_FAILURES = {"failure", "cancelled", "timed_out"}
 STATUS_FAILURES = {"failure", "error"}
 
 # Timeline events that count as a change, and what to call them. Events not listed
