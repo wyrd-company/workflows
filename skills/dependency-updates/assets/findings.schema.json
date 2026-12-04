@@ -3,7 +3,7 @@
   "additionalProperties": false,
   "required": [
     "dependencies",
-    "flags",
+    "findings",
     "notes",
     "unread"
   ],
@@ -32,26 +32,19 @@
         }
       }
     },
-    "flags": {
-      "description": "Each change the repository may have to act on. Empty when there is none.",
+    "findings": {
+      "description": "Each change the repository must act on. Empty when there is none.",
       "type": "array",
       "items": {
         "type": "object",
         "additionalProperties": false,
         "required": [
-          "severity",
           "kind",
           "dependency",
           "summary",
           "evidence"
         ],
         "properties": {
-          "severity": {
-            "enum": [
-              "red",
-              "yellow"
-            ]
-          },
           "kind": {
             "enum": [
               "breaking",
@@ -79,7 +72,7 @@
       }
     },
     "notes": {
-      "description": "Bug fixes and security fixes that concern how the repository uses the dependency, and changes checked and found not to reach it: everything that needs no action.",
+      "description": "Bug fixes and security fixes that concern how the repository uses the dependency, changes checked and found not to reach it, and breaking changes or migrations that could not be shown to reach it: everything that is not a finding.",
       "type": "array",
       "items": {
         "type": "string"

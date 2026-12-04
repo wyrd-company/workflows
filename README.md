@@ -156,3 +156,22 @@ Mnemonic commits a project's memories to that project's branch of the `memory` r
 [`standard-memory-push`](standard/standard-memory-push.yml) runs in every workspace nightly at 00:30 UTC. [skills/memory-push](skills/memory-push/SKILL.md) has the details.
 
 `tests/memory-push/push.sh` exercises synchronization, skipped stores, conflicts, uncommitted files, refused and concurrent pushes, multiple push destinations, failed fetches and dry runs in temporary repositories. It wraps Git to verify that pushes are never forced.
+
+## Dependency updates
+
+A workspace that lists repositories in `/workflows/local/dependency-updates.yml` reviews their Renovate pull requests. An agent reads each update's release notes before it merges, and a fixer takes any update with findings. Without the file, nothing runs.
+
+```yaml
+project: /workspace/<project>   # the T3 project the review threads open in
+operator: <handle>              # the git operator the workflow registers for each thread
+repos: [wyrd-company/<name>]    # the repositories whose updates are reviewed
+```
+
+- [`standard-dependency-updates`](standard/standard-dependency-updates.yml) runs daily. It writes a Trowel snippet that sends the owner's `workflow_run.completed` events to `dependency-updates event`, and queues each listed repository with an open update: for repositories with no CI, and missed events.
+- `dependency-updates event` queues [`dependency-updates-handle`](sub-dags/dependency-updates-handle.yml) only for a Renovate branch of a listed repository.
+- The handle run reviews the lowest-numbered update whose checks have all finished, and whose head has no review yet. It starts or messages the thread `Renovate: <owner/repo>#<number>` on `gpt-6.1-terra` at high effort, registers the configured operator for it, and waits for its turn. Every handle run shares the `dependency-updates` queue, so one review thread runs at a time.
+- An agent merges with `dependency-updates merge <url> <head>`, which runs [`dependency-updates-merge`](sub-dags/dependency-updates-merge.yml) with the automation App's token and waits for the outcome. The merge fast-forwards the base through GitHub's API. It refuses unless the update is Renovate's, at that head, every check passed, and the latest verdicts from `wyrd-codex[bot]` and `wyrd-claude[bot]` approve that head.
+
+[skills/dependency-updates](skills/dependency-updates/SKILL.md) is what the agents follow.
+
+Run `tests/dependency-updates/test.py` to exercise the event filter, the handle runs, the catch-up and every merge refusal, with `gh`, Dagu, T3 and `git-operator` stubbed.

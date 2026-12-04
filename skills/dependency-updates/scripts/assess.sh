@@ -7,7 +7,7 @@
 # restricted mode, inside the material folder: it can read the material and
 # nothing else, and cannot write files, run commands or reach the network. Its
 # instructions are assets/reader.md, and the question file, when given, is added
-# to them. It prints the flags it found as JSON that matches assets/flags.schema.json.
+# to them. It prints what it found as JSON that matches assets/findings.schema.json.
 #
 # Environment:
 #   ASSESS_MODEL  the reader's model (default: claude-sonnet-5-5)
@@ -37,7 +37,7 @@ out=$(cd "$material" && claude -p \
   --tools "Read,Grep,Glob" \
   --permission-mode dontAsk \
   --output-format json \
-  --json-schema "$(cat "$here/assets/flags.schema.json")" \
+  --json-schema "$(cat "$here/assets/findings.schema.json")" \
   "$prompt" </dev/null) || {
   echo "assess.sh: the reader exited with an error" >&2
   exit 1
