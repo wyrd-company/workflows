@@ -277,9 +277,28 @@ HOOK
 chmod +x "$remote/hooks/pre-receive"
 run
 check "exit 1" is "$rc" 1
-check "the refused store is a failure with git's reason" line_has FAILED "push to origin failed"
+check "the refused store keeps git's original reason" line_has FAILED "rejected by test hook"
 check "the next store was still pushed" is "$(head_of "$remote" beta)" "$(store_head "$dir/beta/memory")"
 check "nothing was forced" no_force_logged
+
+# --- the push destination reaches the intended commit during the push ---------
+new_case concurrent-push
+push_remote="$dir/push.git"
+git clone --quiet --bare "$remote" "$push_remote"
+git -C "$vault" remote set-url --push origin "$push_remote"
+commit "$vault" notes/one.md one "remember: one"
+cat >"$push_remote/hooks/update" <<'HOOK'
+#!/bin/sh
+ref=$1 old=$2 new=$3
+# The objects have arrived, but receive-pack has yet to update the ref.
+git update-ref "$ref" "$new" "$old"
+HOOK
+chmod +x "$push_remote/hooks/update"
+run
+check "the push destination has the intended commit" is "$(head_of "$push_remote" main)" "$(store_head "$vault")"
+check "the fetch remote still has the previous commit" is "$(head_of "$remote" main)" "$(git -C "$vault" rev-parse HEAD^)"
+check "exit 0" is "$rc" 0
+check "reports the commit was already on the remote" line_has "ok " "already on origin"
 
 # --- a fetch that fails -------------------------------------------------------
 new_case fetch-fails alpha
