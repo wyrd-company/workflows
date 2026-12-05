@@ -1,8 +1,7 @@
 # Renovate pull requests reviewed in this workspace: see wiki/dependency-updates.md and
 # /workflows/main/skills/dependency-updates/SKILL.md. Start narrow, and widen once reviews look right.
-project: /workspace/workspaces
 operator: boblangley
-repos:
-  - wyrd-company/devcontainers
-  - wyrd-company/workflows
-  - wyrd-company/skills
+repos:  # each repository, and the T3 project its review threads open in
+  wyrd-company/devcontainers: /workspace/workspaces/devcontainers
+  wyrd-company/workflows: /workspace/workspaces/workflows
+  wyrd-company/skills: /workspace/workspaces/skills
