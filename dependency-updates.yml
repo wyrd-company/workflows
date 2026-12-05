@@ -5,3 +5,7 @@ repos:  # each repository, and the T3 project its review threads open in
   wyrd-company/devcontainers: /workspace/workspaces/devcontainers
   wyrd-company/workflows: /workspace/workspaces/workflows
   wyrd-company/skills: /workspace/workspaces/skills
+  wyrd-company/agent-marketplace: /workspace/workspaces/agent-marketplace
+  wyrd-company/workspace-ansible: /workspace/workspaces/workspace-ansible
+  wyrd-company/workspace-dotfiles: /workspace/workspaces/workspace-dotfiles
+  wyrd-company/workspace-template: /workspace/workspaces/workspace-template
