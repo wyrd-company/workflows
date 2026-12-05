@@ -42,7 +42,8 @@ def save_db(db):
     db_file.write_text(json.dumps(db, indent=2))
 
 with env_log.open("a") as fh:
-    fh.write(json.dumps({k: v for k, v in os.environ.items() if k.startswith(("GIT_", "GH_", "GITHUB_"))}) + "\n")
+    fh.write(json.dumps({k: v for k, v in os.environ.items()
+                         if k == "OPERATOR" or k.startswith(("GIT_", "GH_", "GITHUB_"))}) + "\n")
 
 args = sys.argv[1:]
 with cmd_log.open("a") as fh:
@@ -217,6 +218,7 @@ class DaguFailureTriageTest(unittest.TestCase):
         env = dict(os.environ)
         env["PATH"] = f"{self.stubs}:{BIN_DIR}:{env.get('PATH', '')}"
         env["STUB_STATE"] = str(self.state)
+        env["OPERATOR"] = "automation"
         env["GIT_OPERATOR"] = "automation"
         env["GIT_CONFIG_COUNT"] = "1"
         env["GIT_CONFIG_KEY_0"] = "credential.https://github.com.helper"
@@ -408,6 +410,7 @@ class DaguFailureTriageTest(unittest.TestCase):
         self.assertEqual(t["options"], ["reasoningEffort=high"])
         env_entries = [json.loads(l) for l in (self.state / "t3-env.jsonl").read_text().splitlines()]
         for entry in env_entries:
+            self.assertNotIn("OPERATOR", entry)
             self.assertNotIn("GIT_OPERATOR", entry)
             self.assertNotIn("GIT_CONFIG_COUNT", entry)
             self.assertNotIn("GH_LOGIN", entry)
@@ -462,6 +465,10 @@ class DaguFailureTriageTest(unittest.TestCase):
         db = self.read_t3_db()
         self.assertEqual(len(db["threads"]), 1)
         msg = db["threads"][0]["initialMessage"]
+        env_entries = [json.loads(line) for line in (self.state / "t3-env.jsonl").read_text().splitlines()]
+        for entry in env_entries:
+            self.assertNotIn("OPERATOR", entry)
+            self.assertNotIn("GIT_OPERATOR", entry)
         self.assertIn(str(sched_log.resolve()), msg)
         self.assertIn(str(step_out.resolve()), msg)
         self.assertNotIn("ephemeral-do-not-use.log", msg)
