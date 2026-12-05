@@ -2,6 +2,42 @@
 # /workflows/main/skills/dependency-updates/SKILL.md. Start narrow, and widen once reviews look right.
 operator: boblangley
 repos:  # each repository, and the T3 project its review threads open in
-  wyrd-company/toha: /workspace/tools/toha
-  wyrd-company/deck: /workspace/tools/deck
+  wyrd-company/airlock: /workspace/apps/airlock
+  wyrd-company/elegua: /workspace/apps/elegua
+  wyrd-company/gelato: /workspace/apps/gelato
+  wyrd-company/manifold: /workspace/apps/manifold
+  wyrd-company/menagerie: /workspace/apps/menagerie
+  wyrd-company/portunus: /workspace/apps/portunus
+  wyrd-company/t3code-proxy: /workspace/apps/t3code-proxy
   wyrd-company/trowel: /workspace/apps/trowel
+  wyrd-company/wyrwood: /workspace/apps/wyrwood
+  wyrd-company/xolotl: /workspace/apps/xolotl
+  wyrd-company/homebrew-tools: /workspace/infrastructure/homebrew-tools
+  wyrd-company/release-process-testbed: /workspace/infrastructure/release-process-testbed
+  wyrd-company/repo.wyrd.foo: /workspace/infrastructure/repo.wyrd.foo
+  wyrd-company/wyrd-infrastructure: /workspace/infrastructure/wyrd-infrastructure
+  wyrd-company/agent-svgtools: /workspace/tools/agent-svgtools
+  wyrd-company/async-claude-agentsdk-mcp: /workspace/tools/async-claude-agentsdk-mcp
+  wyrd-company/async-codex-mcp: /workspace/tools/async-codex-mcp
+  wyrd-company/async-cursor-mcp: /workspace/tools/async-cursor-mcp
+  wyrd-company/beholder: /workspace/tools/beholder
+  wyrd-company/beholder-fixtures: /workspace/tools/beholder-fixtures
+  wyrd-company/deck: /workspace/tools/deck
+  wyrd-company/devcontainer-builder: /workspace/tools/devcontainer-builder
+  wyrd-company/gh-vault-agent-app-token: /workspace/tools/gh-vault-agent-app-token
+  wyrd-company/gitpr: /workspace/tools/gitpr
+  wyrd-company/protean: /workspace/tools/protean
+  wyrd-company/seek-cli: /workspace/tools/seek-cli
+  wyrd-company/tagver: /workspace/tools/tagver
+  wyrd-company/toha: /workspace/tools/toha
+  wyrd-company/intentional: /workspace/intentional/intentional
+  wyrd-company/intentional-release: /workspace/intentional/intentional-release
+  wyrd-company/t3code-client: /workspace/t3code/t3code-client
+  wyrd-company/stack.wyrd.team: /workspace/websites/stack.wyrd.team
+  wyrd-company/wyrd.foo: /workspace/websites/wyrd.foo
+  wyrd-company/astro-template: /workspace/workspaces/astro-template
+  wyrd-company/azure-key-vault-github-app-token: /workspace/workspaces/azure-key-vault-github-app-token
+  wyrd-company/workspace-ansible: /workspace/workspaces/workspace-ansible
+  wyrd-company/workspace-dotfiles: /workspace/workspaces/workspace-dotfiles
+  wyrd-company/workspace-template: /workspace/workspaces/workspace-template
+  wyrd-company/workspaces-config: /workspace/workspaces/workspaces-config
