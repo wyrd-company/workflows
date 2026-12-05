@@ -77,7 +77,8 @@ if args[:2] == ["thread", "show"]:
 if args[:2] == ["thread", "send"]:
     tid = args[2]
     msg = sys.stdin.read() if args[3] == "-" else args[3]
-    db["messages"].append({"threadId": tid, "message": msg})
+    selectors = {key: os.environ[key] for key in ("OPERATOR", "GIT_OPERATOR") if key in os.environ}
+    db["messages"].append({"threadId": tid, "message": msg, "selectors": selectors})
     for t in db["threads"]:
         if t["threadId"] == tid and t.get("status") == "failed":
             t["status"] = "running"
@@ -755,7 +756,9 @@ class DaguFailureTriageTest(unittest.TestCase):
 
         # +6h repeat -> sends 1 digest.
         self.assertEqual(self.run_handle({**base, "DAG_RUN_ID": "run-3", "RUN_PATH": "/dag-runs/flaky-dag/run-3"}, now=t0 + 21600).returncode, 0)
-        self.assertEqual(len(self.read_t3_db()["messages"]), 1)
+        messages = self.read_t3_db()["messages"]
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0]["selectors"], {})
 
         # Cooldown test: settle cool-dag thread, failure at +2h stays CLOSED (never reopened by recover at +6h).
         self.assertEqual(
