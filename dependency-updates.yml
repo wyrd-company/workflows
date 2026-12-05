@@ -1,5 +1,4 @@
-# Renovate pull requests reviewed in this workspace: see wiki/dependency-updates.md and
-# /workflows/main/skills/dependency-updates/SKILL.md. Start narrow, and widen once reviews look right.
 operator: boblangley
-repos:  # each repository, and the T3 project its review threads open in
+repos:
+  wyrd-company/airlock: /workspace/airlock/airlock
   wyrd-company/theairlock.app: /workspace/airlock/theairlock.app
