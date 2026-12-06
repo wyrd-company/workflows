@@ -149,7 +149,7 @@ class World:
         for path in delete:
             g(self.writer, "rm", "-q", path)
         g(self.writer, "add", "-A", "-f")
-        g(self.writer, "commit", "-qm", message)
+        g(self.writer, "commit", "-q", "--allow-empty", "-m", message)
         g(self.writer, "push", "-q", "origin", f"HEAD:{self.branch}")
 
     def race_command(self, files, message="remember: racing writer"):
@@ -171,8 +171,9 @@ class World:
         self.write(self.store, files)
         for path in delete:
             g(self.store, "rm", "-q", path)
-        g(self.store, "add", "-A", "-f")
-        g(self.store, "commit", "-qm", message)
+        if files:
+            g(self.store, "add", "-f", "--", *files)
+        g(self.store, "commit", "-qm", message, "--", *files, *delete)
 
     def faults_set(self, rules):
         with open(self.faults, "w") as handle:
@@ -545,15 +546,11 @@ class Refusals(unittest.TestCase):
         self.assertEqual(reply["count"], 2)
         # The lock memory-push takes
         lock = os.path.join(w.root, "memory-push.lock")
-        holder = subprocess.Popen(["flock", lock, "sleep", "30"])
-        try:
-            import time
-            time.sleep(0.5)
+        import fcntl
+        with open(lock, "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
             code, reply, err = w.run()
             self.assertRefused(w, code, reply, err, 11, 1, before)
-        finally:
-            holder.kill()
-            holder.wait()
         # A shallow store
         shallow = os.path.join(w.root, "shallow")
         g(w.root, "clone", "-q", "--depth", "1", "-b", w.branch, "file://" + w.remote, shallow)
@@ -767,6 +764,7 @@ class Model(unittest.TestCase):
                 local[target] = (f"s{seed}-{step}", related)
                 w.store_commit({w.path(target): render(local, target)})
                 unpublished.add(target)
+                dirty.pop(target, None)   # its uncommitted edit, if any, was overwritten and committed
             elif event == "dirty":
                 target = rnd.choice(["draft-00000011", "rel-b-0000000c", NOTE, "plain-0000000d"])
                 related = (NOTE,) if target == "draft-00000011" and rnd.random() < 0.5 else ()
