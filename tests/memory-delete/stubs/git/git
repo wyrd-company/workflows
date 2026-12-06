@@ -1,5 +1,5 @@
 #!/usr/bin/env -S python3 -I
-"""Runs the real git (REAL_GIT), with faults the tests inject through GIT_FAULTS, a JSON file holding a list of
+"""Runs the real git (REAL_GIT), with faults the tests inject through STUB_GIT_FAULTS, a JSON file holding a list of
 rules. A rule applies to a call whose arguments, joined with spaces, contain its "match", up to "times" calls
 (default 1; each use is counted in the file):
   {"action": "fail", "code": 128, "message": "..."}  fails without running git
@@ -7,9 +7,10 @@ rules. A rule applies to a call whose arguments, joined with spaces, contain its
   {"action": "kill-after"}                           runs git, then kills the process that called it
   {"action": "hang"}                                 sleeps past any timeout
   {"action": "fake-forced"}                          reports a push as a forced update without running it
+  {"action": "fake-done"}                            reports a push as done without running it
   {"action": "fake-foreign"}                         reports a push as done on another ref without running it
   {"action": "pass"}                                 runs git (to let earlier matching calls through)
-Every call is appended to GIT_LOG."""
+Every call is appended to STUB_GIT_LOG."""
 import fcntl
 import json
 import os
@@ -22,11 +23,11 @@ import time
 real = os.environ["REAL_GIT"]
 args = sys.argv[1:]
 line = " ".join(args)
-if os.environ.get("GIT_LOG"):
-    with open(os.environ["GIT_LOG"], "a") as log:
+if os.environ.get("STUB_GIT_LOG"):
+    with open(os.environ["STUB_GIT_LOG"], "a") as log:
         log.write(line + "\n")
 rule = None
-path = os.environ.get("GIT_FAULTS")
+path = os.environ.get("STUB_GIT_FAULTS")
 if path and os.path.exists(path):
     with open(path, "r+") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
@@ -40,11 +41,11 @@ if path and os.path.exists(path):
         handle.truncate()
         json.dump(rules, handle)
 if rule is None:
-    if os.environ.get("GIT_FAIL_LOG"):
+    if os.environ.get("STUB_GIT_FAIL_LOG"):
         # Diagnosis: run git as a child, and log any call that fails, with its error, for the tests to read
         proc = subprocess.run([real, *args], stderr=subprocess.PIPE)
         if proc.returncode:
-            with open(os.environ["GIT_FAIL_LOG"], "a") as log:
+            with open(os.environ["STUB_GIT_FAIL_LOG"], "a") as log:
                 log.write(json.dumps({"args": args, "code": proc.returncode,
                                       "stderr": proc.stderr.decode("utf-8", "replace")}) + "\n")
         sys.stderr.buffer.write(proc.stderr)
@@ -59,6 +60,11 @@ if action == "fake-forced":
     spec = next(a for a in args if re.fullmatch(r"[0-9a-f]{40}:refs/heads/.+", a))
     print(f"To fake\n+\t{spec}\t{'0' * 7}...{spec[:7]} (forced update)\nDone")
     sys.exit(0)
+if action == "fake-done":
+    # Reports the push as a fast-forward of its own ref without running it: GitHub's branch does not move
+    spec = next(a for a in args if re.fullmatch(r"[0-9a-f]{40}:refs/heads/.+", a))
+    print(f"To fake\n \t{spec}\t{'0' * 7}..{spec[:7]}\nDone")
+    sys.exit(0)
 if action == "fake-foreign":
     # Reports the push as done, on a ref other than the one it was given, without running it
     spec = next(a for a in args if re.fullmatch(r"[0-9a-f]{40}:refs/heads/.+", a))
@@ -69,7 +75,8 @@ if action == "pass":
 if action == "hang":
     time.sleep(3600)
 if action == "before":
-    env = {k: v for k, v in os.environ.items() if k not in ("GIT_FAULTS", "GIT_INDEX_FILE")}
+    env = {k: v for k, v in os.environ.items() if k != "STUB_GIT_FAULTS" and not k.startswith("GIT_")}
+    env.update({k: v for k, v in os.environ.items() if k.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_"))})
     subprocess.run(rule["run"], check=True, env=env)
     os.execv(real, [real, *args])
 if action == "kill-after":

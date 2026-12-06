@@ -9,6 +9,7 @@ Usage: tests/memory-delete/test.py [-v] [Case.test_name ...]
   MEMORY_DELETE_MODEL_SEEDS   histories the model test generates [60]
   MEMORY_DELETE_TOOL          the tool to test [bin/memory-delete] (tests/memory-delete/mutate.py sets it)
   MEMORY_DELETE_KEEP_TMP=1    keep the scratch folder and print where it is
+  MEMORY_DELETE_TEST_ROOT     the folder the run's scratch folder is made in [the system's temporary folder]
 """
 import base64
 import hashlib
@@ -45,7 +46,12 @@ def find_real_git():
 
 
 REAL_GIT = find_real_git()
-TMP = tempfile.mkdtemp(prefix="memory-delete-test.")
+# Every folder of one run goes under one parent made for the run, or under MEMORY_DELETE_TEST_ROOT when set, so a
+# run's folders are removed by their exact path and nothing touches another run's
+_root = os.environ.get("MEMORY_DELETE_TEST_ROOT")
+if _root:
+    os.makedirs(_root, exist_ok=True)
+TMP = tempfile.mkdtemp(prefix="memory-delete-test.", dir=_root or None)
 if os.environ.get("MEMORY_DELETE_KEEP_TMP") == "1":
     print(f"keeping {TMP}", file=sys.stderr)
 else:
@@ -237,8 +243,8 @@ class World:
             args, store = [TOOL, *argv], False
         if store:
             args += ["--store", self.store if store is True else store]
-        full = dict(BASE_ENV, GIT_FAULTS=self.faults, GUARD_LOG=self.guard_log, GIT_LOG=self.git_log,
-                    GIT_FAIL_LOG=os.path.join(self.root, "git-failures.log"),
+        full = dict(BASE_ENV, STUB_GIT_FAULTS=self.faults, GUARD_LOG=self.guard_log, STUB_GIT_LOG=self.git_log,
+                    STUB_GIT_FAIL_LOG=os.path.join(self.root, "git-failures.log"),
                     MEMORY_DELETE_STATE=self.state, MEMORY_PUSH_LOCK=os.path.join(self.root, "memory-push.lock"),
                     MEMORY_DELETE_NOTIFY=os.path.join(STUBS, "notify"), NOTIFY_LOG=os.path.join(self.root, "notify.log"),
                     MEMORY_DELETE_LOCK_WAIT="2", MEMORY_PUSH_BARE=self.bare, MEMORY_PUSH_VAULT=self.vault,
@@ -576,9 +582,60 @@ class Push(unittest.TestCase):
                 every = {repo: g(repo, "for-each-ref", "--format=%(refname) %(objectname)")
                          for repo in (w.remote, other, w.bare)}
                 code, reply, err = w.run()
-                self.assertEqual((code, reply["category"]), (1, "store-push-url-differs"), (reply, err))
+                expected = "store-url-rewritten" if setup == "pushInsteadOf" else "store-push-url-differs"
+                self.assertEqual((code, reply["category"]), (1, expected), (reply, err))
                 for repo, refs in every.items():
                     self.assertEqual(g(repo, "for-each-ref", "--format=%(refname) %(objectname)"), refs, repo)
+
+    def test_a_url_rewriting_rule_in_any_scope_refuses_the_store(self):
+        # R165: no rule of Git's URL rewriting is predicted; one that applies to the remote, in any scope, refuses
+        for scope in ("local", "worktree", "global", "include", "chained"):
+            with self.subTest(scope):
+                w = basic()
+                other = os.path.join(w.root, "other.git")
+                g(w.root, "clone", "-q", "--bare", w.remote, other)
+                key, value = f"url.{other}.pushInsteadOf", w.remote
+                if scope == "local":
+                    g(w.store, "config", key, value)
+                elif scope == "worktree":
+                    # Per-worktree config, set up as git documents it: core.bare moves to the main worktree's own file
+                    g(w.bare, "config", "extensions.worktreeConfig", "true")
+                    g(w.bare, "config", "--worktree", "core.bare", "true")
+                    g(w.bare, "config", "--unset", "core.bare")
+                    g(w.store, "config", "--worktree", key, value)
+                elif scope == "global":
+                    g(w.root, "config", "--file", os.path.join(w.root, ".gitconfig"), key, value)
+                elif scope == "include":
+                    g(w.root, "config", "--file", os.path.join(w.root, "included"), key, value)
+                    g(w.root, "config", "--file", os.path.join(w.root, ".gitconfig"), "include.path",
+                      os.path.join(w.root, "included"))
+                else:
+                    # The round 3 reproduction: the remote's URL is an alias that insteadOf expands, and a pushInsteadOf
+                    # matches the expanded URL
+                    g(w.store, "config", "remote.origin.url", "memalias:")
+                    g(w.store, "config", f"url.{w.remote}.insteadOf", "memalias:")
+                    g(w.store, "config", key, value)
+                every = {repo: g(repo, "for-each-ref", "--format=%(refname) %(objectname)")
+                         for repo in (w.remote, other, w.bare)}
+                code, reply, err = w.run()
+                self.assertEqual((code, reply["category"]), (1, "store-url-rewritten"), (reply, err))
+                for repo, refs in every.items():
+                    self.assertEqual(g(repo, "for-each-ref", "--format=%(refname) %(objectname)"), refs, repo)
+        # A rule that applies to no URL of the remote leaves the store as it is
+        w = basic()
+        g(w.store, "config", "url.https://example.invalid/.insteadOf", "git@example.invalid:")
+        self.assertEqual(w.run()[0], 0)
+
+    def test_a_push_reported_done_but_not_on_the_branch_is_not_a_delete(self):
+        # git reports the push done, but GitHub's branch is still where it was: the read-back finds another head, so
+        # that attempt is not a delete; the next one pushes for real
+        w = basic()
+        before = w.tip()
+        w.faults_set([{"match": " push --porcelain", "action": "fake-done"}])
+        code, reply, err = w.run()
+        self.assertEqual((code, reply["attempts"], reply["commit"]), (0, 2, w.tip()), (reply, err))
+        self.assertEqual(g(w.remote, "rev-parse", f"{w.tip()}^"), before)
+        self.assertEqual(len(w.key_commits(w.key())), 1)
 
     def test_a_push_hook_refusal_is_an_error(self):
         w = basic()
@@ -699,6 +756,8 @@ def related_variants():
             if style == "plain" and not crlf and names_target:
                 kept = [x for x in items if NOTE not in x]
                 expected = ("edit", (head + "relatedTo:\n" + "".join(kept) + tail).encode())
+            elif crlf:
+                expected = "refuse"   # a carriage return anywhere in a front matter is refused (R164)
             elif not names_target and "\\" not in text and "!" not in text:
                 expected = "keep"   # holds no copy of the id, no escape and no tag: it cannot name the note
             else:
@@ -749,6 +808,48 @@ class Related(unittest.TestCase):
                     want = expected[1] if isinstance(expected, tuple) else data
                     self.assertEqual(w.remote_file(f"{DIR}/rel-0000000b.md"), want)
 
+    def test_a_character_a_reader_may_break_at_is_a_refusal(self):
+        # Whether or not the note names the deleted one: any of these in the front matter is refused, nothing read
+        tool = load_tool()
+        for name, ch in BREAKS.items():
+            for where in WHERES:
+                for related in ([NOTE], ["another-note-00000001"]):
+                    lines = ["---", "title: T", "tags:", "  - observation", "lifecycle: permanent", "relatedTo:",
+                             f"  - id: {related[0]}", "    type: related-to", "memoryVersion: 1", "---", "body", ""]
+                    doc = "\n".join(hide(lines, ch, where)).encode()
+                    with self.subTest(name=name, where=where, related=related[0]):
+                        with self.assertRaises(tool.Unknown):
+                            tool.relations(doc, NOTE)
+
+    def test_the_round_3_reproduction_end_to_end(self):
+        crnote = (b"---\ntitle: |-\n  foo\rrelatedTo:\r  - id: " + NOTE.encode()
+                  + b"\r    type: related-to\rx: y\nlifecycle: permanent\n---\nbody\n")
+        w = World({NOTE: note(NOTE)}, raw={f"{DIR}/crnote-0000000b.md": crnote})
+        before = w.tip()
+        code, reply, err = w.run()
+        self.assertEqual((code, reply["step"], reply["category"]), (1, 5, "related-form-unknown"), (reply, err))
+        self.assertEqual(w.tip(), before)
+
+    def test_an_item_of_a_type_mnemonic_skips_names_nothing(self):
+        bogus = ("---\ntitle: R\nrelatedTo:\n  - id: " + NOTE + "\n    type: bogus\n  - id: x-00000001\n"
+                 "    type: related-to\nmemoryVersion: 1\n---\nb\n").encode()
+        w = World({NOTE: note(NOTE)}, raw={f"{DIR}/rel-0000000b.md": bogus})
+        code, reply, err = w.run()
+        self.assertEqual((code, reply["related"]), (0, 0), (reply, err))
+        self.assertEqual(w.remote_file(f"{DIR}/rel-0000000b.md"), bogus)
+        if mnemonic_package():
+            self.assertEqual(mnemonic("read", [bogus])[0]["related"], ["x-00000001"])
+
+    def test_a_file_below_a_notes_folder_is_not_a_note(self):
+        nested = note("nested-0000000f", related=[NOTE])
+        w = World({NOTE: note(NOTE)}, raw={f"{DIR}/archive/nested-0000000f.md": nested,
+                                           f"{DIR}/archive/odd.md": b"---\nrelatedTo: [x]\n---\n"})
+        os.symlink("elsewhere", os.path.join(w.writer, DIR, "archive", "link.md"))
+        w.writer_commit({})
+        code, reply, err = w.run()
+        self.assertEqual((code, reply["related"]), (0, 0), (reply, err))
+        self.assertEqual(w.remote_file(f"{DIR}/archive/nested-0000000f.md"), nested)
+
     def test_a_note_with_no_relations_and_a_list_that_empties(self):
         w = World({NOTE: note(NOTE), "plain-00000001": note("plain-00000001"),
                    "only-00000002": note("only-00000002", related=[NOTE])})
@@ -782,6 +883,28 @@ def mnemonic(mode, items):
                           input=json.dumps([base64.b64encode(i).decode() for i in items] if mode == "read" else items).encode())
     out = json.loads(proc.stdout)
     return [base64.b64decode(x) for x in out] if mode == "write" else out
+
+
+# Characters a YAML reader may take for a line break or refuse (R164), and where each is put in a front matter
+BREAKS = {"CR": "\r", "NEL": "\u0085", "LS": "\u2028", "PS": "\u2029", "a BOM": "\ufeff", "NUL": "\x00",
+          "VT": "\x0b", "FF": "\x0c", "ESC": "\x1b", "DEL": "\x7f", "a C1 control": "\x9f"}
+WHERES = ("a key's value", "a list item", "a relatedTo item", "a block scalar line")
+
+
+def hide(lines, ch, where):
+    """A front matter with ch inside one kind of line; after ch, in a block scalar, the bytes of a relatedTo entry
+    (the round 3 reproduction), so a reader that breaks the line there reads a relation."""
+    out = list(lines)
+    if where == "a key's value":
+        out = [x + ch + "x" if x.startswith("lifecycle:") else x for x in out]
+    elif where == "a list item":
+        out = [x + ch + "x" if x == "  - observation" else x for x in out]
+    elif where == "a relatedTo item":
+        out = [x + ch if x == "    type: related-to" else x for x in out]
+    else:
+        at = out.index("tags:")
+        out[at:at] = ["note: |-", f"  foo{ch}relatedTo:{ch}  - id: {NOTE}{ch}    type: related-to{ch}x: y"]
+    return out
 
 
 def whole_documents(seed_count=400):
@@ -844,6 +967,8 @@ def whole_documents(seed_count=400):
         "a list item that is a mapping": lambda L: [x.replace("  - observation", f"  - {{relatedTo: {NOTE}}}")
                                                    for x in L],
         "a comment after a plain title": lambda L: [x.replace("title: T", "title: T # c") for x in L],
+        **{f"{name} in {where}": (lambda ch, where: lambda L: hide(L, ch, where))(ch, where)
+           for name, ch in BREAKS.items() for where in WHERES},
     }
     docs = []
     relateds = [[NOTE], [other, NOTE], [NOTE, other], [other], []]
@@ -979,6 +1104,10 @@ class Pending(unittest.TestCase):
             "assume-unchanged unrelated note gaining a relation": lambda w: (
                 g(w.store, "update-index", "--assume-unchanged", "--", w.path("other-0000000d")),
                 w.write(w.store, {w.path("other-0000000d"): note("other-0000000d", related=[NOTE], body="hidden")})),
+            **{f"unrelated note gaining a relation behind {name}": (lambda ch: lambda w: w.write(w.store, {
+                w.path("other-0000000d"): "\n".join(hide(["---", "title: o", "tags:", "  - observation", "---", "b", ""],
+                                                          ch, "a block scalar line")).encode()}))(ch)
+               for name, ch in BREAKS.items()},
             "unrelated note gaining an escaped relation": lambda w: w.write(w.store, {w.path("other-0000000d"): (
                 "---\ntitle: o\nrelatedTo:\n  - id: \"" + NOTE.replace("-", "\\u002d", 1) + "\"\n    type: related-to\n"
                 "---\nb\n").encode()}),
@@ -1014,6 +1143,21 @@ class Pending(unittest.TestCase):
                 self.assertRefused(w, code, reply, err, before, head)
                 self.assertGreater(reply["pending"], 0)
                 self.assertEqual(reply["count"], 0, "pending work is neutral to the count")
+
+    def test_a_mode_git_does_not_track(self):
+        # With core.fileMode false, Git takes no executable bit from the work tree: a +x on disk is not pending work,
+        # and a +x staged in the index is
+        w = basic()
+        g(w.store, "config", "core.fileMode", "false")
+        os.chmod(os.path.join(w.store, w.path(NOTE)), 0o755)
+        code, reply, err = w.run()
+        self.assertEqual(code, 0, (reply, err))
+        w = basic()
+        g(w.store, "config", "core.fileMode", "false")
+        g(w.store, "update-index", "--chmod=+x", "--", w.path(NOTE))
+        before, head = w.tip(), g(w.store, "rev-parse", "HEAD")
+        code, reply, err = w.run()
+        self.assertRefused(w, code, reply, err, before, head)
 
     def test_an_edit_made_while_the_guard_answers(self):
         # The store is read only after the guard acts, and again before the push: an edit made meanwhile refuses
@@ -1175,6 +1319,29 @@ class Refusals(unittest.TestCase):
         self.assertRefused(w, code, reply, err, 11, 2, before)
         self.assertEqual(reply["category"], "store-incomplete")
 
+    def test_the_callers_git_variables_reach_no_git_call(self):
+        # Run as from a git hook in another repository: every variable that could point git elsewhere is set
+        w = basic()
+        decoy = os.path.join(w.root, "decoy")
+        g(w.root, "init", "-q", "-b", "main", decoy)
+        w.write(decoy, {"x": b"x\n"})
+        g(decoy, "add", "-A")
+        g(decoy, "commit", "-qm", "decoy")
+        decoy_git = os.path.join(decoy, ".git")
+        state = lambda: (g(decoy, "rev-parse", "HEAD"), g(decoy, "status", "--porcelain"),
+                         sorted(os.listdir(os.path.join(decoy_git, "objects"))))
+        before = state()
+        code, reply, err = w.run(env={
+            "GIT_DIR": decoy_git, "GIT_WORK_TREE": decoy, "GIT_INDEX_FILE": os.path.join(decoy_git, "index"),
+            "GIT_OBJECT_DIRECTORY": os.path.join(decoy_git, "objects"), "GIT_COMMON_DIR": decoy_git,
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": os.path.join(decoy_git, "objects"), "GIT_NAMESPACE": "elsewhere",
+            "GIT_CONFIG_PARAMETERS": "'core.bare'='true'", "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "remote.origin.url", "GIT_CONFIG_VALUE_0": decoy,
+            "GIT_CEILING_DIRECTORIES": w.root, "GIT_LITERAL_PATHSPECS": "0", "GIT_GLOB_PATHSPECS": "1"})
+        self.assertEqual((code, reply["category"]), (0, "deleted"), (reply, err))
+        self.assertIsNone(w.remote_blob(NOTE))
+        self.assertEqual(state(), before)
+
     def test_a_run_that_never_gets_the_lock_touches_nothing(self):
         # Two runs of one order: the one waiting for the lock gives up and leaves the holder's fetch ref alone
         w = basic()
@@ -1298,6 +1465,7 @@ class Contract(unittest.TestCase):
             ["pull-request/skill-review/review/SKILL.md/1"], ["pull-request/workspace-dotfiles/AGENTS.md/2"],
             ["pull-request/kaizen/1", "pull-request/skills/a/B C.md/3"], ["pull-request/Kaizen/1"],
             ["pull-request/kaizen/0"], ["pull-request/kaizen"], ["pull-request/kaizen/1 "], ["pull-request//1"],
+            [{"lesson": "a#1", "why": "w", "extra": 1}], [{"why": "w"}], [{"lesson": "a#1", "why": ""}],
             ["x"], [1], [{"lesson": "a#1", "why": "w"}], [{"lesson": "a#1"}], {}, {"dir": "/srv/kaizen", "commit": "c" * 40},
             {"dir": "/elsewhere", "commit": "c" * 40}, {"dir": "/srv/kaizen", "commit": "d" * 40},
             "delete/ws/proj/the-note-under-delete-0000000a/" + "b" * 40 + "/2026-12-06.1", "delete/other"]
@@ -1414,11 +1582,12 @@ class Contract(unittest.TestCase):
         self.assertEqual((code, reply["category"]), (1, "kaizen-schema-unreadable"), (reply, err))
 
     def test_a_reply_that_could_be_read_two_ways_is_not_read(self):
-        def text(w, extra_top="", extra_kaizen="", tail="", unsettled=None, decision="act", code=0):
+        def text(w, extra_top="", extra_kaizen="", tail="", unsettled=None, decision="act", code=0, extra_kaizen_first=""):
             reply = dict.fromkeys(REPLY_KEYS)
             reply.update(key=w.key(), terminal=False, why="w", decision=decision)
             body = json.dumps(reply)[1:-1].replace('"kaizen": null', "")
-            kaizen = '"kaizen": {"dir": %s, "commit": %s%s}' % (json.dumps(w.kaizen), json.dumps(w.commit), extra_kaizen)
+            kaizen = '"kaizen": {%s"dir": %s, "commit": %s%s}' % (extra_kaizen_first, json.dumps(w.kaizen),
+                                                                 json.dumps(w.commit), extra_kaizen)
             if unsettled is not None:
                 body = body.replace('"unsettled": null', '"unsettled": ' + unsettled)
             raw = "{" + extra_top + body.rstrip(", ") + ", " + kaizen + "}" + tail
@@ -1426,7 +1595,8 @@ class Contract(unittest.TestCase):
         cases = {
             "a repeated receipt": lambda w: text(w, extra_top='"receipt": "%s", ' % ("e" * 40)),
             "a repeated decision": lambda w: text(w, extra_top='"decision": "refuse", '),
-            "a repeated member inside kaizen": lambda w: text(w, extra_kaizen=', "dir": "/elsewhere"'),
+            # The wrong value first and the right one last, so a decoder that kept the last would accept the reply
+            "a repeated member inside kaizen": lambda w: text(w, extra_kaizen_first='"dir": "/elsewhere", '),
             "a repeated member inside unsettled": lambda w: text(
                 w, decision="refuse", code=11,
                 unsettled='[{"lesson": "a#1", "why": "w", "why": "x"}]'),

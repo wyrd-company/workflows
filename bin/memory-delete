@@ -42,7 +42,9 @@ The steps (wyrd-company/kaizen docs/technical-designs/nightly-memory-processing.
   6. Pushes that one commit to that one ref, at the URL it fetched from, with a lease on the
      parent it was built on, so the push lands only if the branch is still at the head the guard
      judged (removed, rewound and advanced alike are refused), never forced, and never with tags.
-     A remote whose push URLs differ from its one fetch URL is not pushed from at all. It reads the branch back on
+     A remote whose push URLs differ from its one fetch URL is not pushed from at all, nor is a store
+     where any insteadOf or pushInsteadOf rule, in any scope its git calls read, matches the remote's
+     URL as configured or as expanded (ruling R165: Git's URL rewriting is not predicted). It reads the branch back on
      GitHub before it counts the delete done. When GitHub refuses because the branch moved, it
      starts again from step 2, up to MEMORY_DELETE_ATTEMPTS times. A push whose outcome is
      unknown is settled by the next attempt's receipt lookup, never taken as done.
@@ -55,13 +57,22 @@ The steps (wyrd-company/kaizen docs/technical-designs/nightly-memory-processing.
      and memory-push's next run moves it.
 
 RELATED: a note names the deleted note when mnemonic 1.0.0 reads it so: gray-matter's front matter,
-its relatedTo list. A front matter that holds no backslash, no YAML tag and no copy of the note id
-cannot name it. Any other must be made only of the lines mnemonic's writer (js-yaml) writes: a
-plain key with a one-line plain or quoted scalar, a plain key with a block list of such scalars
-indented two spaces, a plain key with a block scalar indented two spaces, and relatedTo as a block
-list whose items are `  - id: <id>`, `    type: <type>` and an optional `    vaultPath: <path>`,
-each plain; every key once, every line ending in \\n. A note in any other form is a refusal (step
-5, related-form-unknown) and nothing is changed.
+its relatedTo list, each item of one of the six types mnemonic keeps (TYPES; an item of another
+type names nothing and is left). The notes are a notes folder's direct `.md` entries, as mnemonic
+lists them. First, any note whose front matter holds a character a YAML reader may take for a line
+break or refuse (FORBIDDEN: CR, NEL, LS, PS, a BOM not at the start, every other control character
+but TAB and LF, bytes that are not UTF-8; ruling R164) is a refusal, whatever it says. Then a front
+matter that holds no backslash, no YAML tag and no copy of the note id cannot name it. Any other
+must be made only of the lines mnemonic's writer (js-yaml) writes: a plain key with a one-line plain
+or quoted scalar, a plain key with a block list of such scalars indented two spaces, a plain key with
+a block scalar indented two spaces, and relatedTo as a block list whose items are `  - id: <id>`,
+`    type: <type>` and an optional `    vaultPath: <path>`, each plain; every key once, every line
+ending in \\n. A note in any other form is a refusal (step 5, related-form-unknown) and nothing is
+changed.
+
+Every git call, and the guard, runs without the caller's GIT_* variables (GIT_DIR, GIT_WORK_TREE,
+GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY, GIT_CONFIG_* and the rest), keeping only identity and transport
+(GIT_KEPT), so no caller can point a call at another repository, index or configuration.
 
 It prints one JSON object and exits with its decision's code:
   0  deleted   the delete commit is pushed and read back (`commit`)
@@ -134,7 +145,8 @@ CATEGORIES = {
     "lock-held": 1,
     "fetch-failed": 2, "store-incomplete": 2, "store-read-failed": 2, "note-path-not-a-file": 2,
     "note-at-both-paths": 2, "notes-entry-not-a-file": 5, "related-form-unknown": 5,
-    "guard-not-found": 3, "guard-timeout": 3, "kaizen-schema-unreadable": 3, "store-push-url-differs": None, "guard-reply-outside-contract": 3, "guard-invalid": 3,
+    "guard-not-found": 3, "guard-timeout": 3, "kaizen-schema-unreadable": 3, "store-push-url-differs": None,
+    "store-url-rewritten": None, "guard-reply-outside-contract": 3, "guard-invalid": 3,
     "held-by-pull-request": 3, "lesson-not-settled": 3, "copies-disagree": 3, "sent-awaiting-receipt": 3,
     "guard-not-knowable": 3, "blob-changed": 2, "kept-on-purpose": 3, "superseded": 3,
     "pending-work": 4,
@@ -172,6 +184,22 @@ def state_home():
 
 # -- git ---------------------------------------------------------------------------------------------------------
 
+# The caller's Git variables are dropped from every git call (and the guard's), so no GIT_DIR, GIT_WORK_TREE,
+# GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY, GIT_CONFIG_* or the like can point a call at another repository, index or
+# configuration; only the identity and transport ones below pass, which the operator's git shim sets or replaces.
+GIT_KEPT = frozenset({"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE", "GIT_COMMITTER_NAME",
+                      "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT",
+                      "GIT_ASKPASS"})
+
+
+def clean_environment(extra=None):
+    """os.environ without the caller's GIT_* variables (GIT_KEPT aside), with the tool's own and `extra` set."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k in GIT_KEPT}
+    env.update(GIT_ENV)
+    env.update(extra or {})
+    return env
+
+
 GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1",
            "LC_ALL": "C", "GIT_OPTIONAL_LOCKS": "0", "GIT_LITERAL_PATHSPECS": "1"}
 
@@ -187,7 +215,7 @@ def subcommand(args):
 def git(cwd, *args, data=None, env=None, timeout=None, check=True, step=2, category="store-read-failed"):
     """Run git in cwd. Returns (code, stdout bytes, stderr text). With check, a nonzero exit raises Stop(error)
     with the category given and the subcommand that failed; git's own words never reach a reply."""
-    full = dict(os.environ, **GIT_ENV, **(env or {}))
+    full = clean_environment(env)
     try:
         proc = subprocess.run(["git", "-C", cwd, *args], input=data, capture_output=True, env=full, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -239,11 +267,24 @@ class Store:
             self.remote, self.tracking, self.local = remote, f"refs/remotes/{remote}/{branch}", f"refs/heads/{branch}"
         # Fetch, look up, push and read back all go to the one URL the remote fetches from; a remote whose push URLs
         # differ from it (pushurl, pushInsteadOf, several URLs) is a store this tool does not push from
-        code, data, _ = git(path, "remote", "get-url", "--all", self.remote, check=False)
+        code_fetch, data, _ = git(path, "remote", "get-url", "--all", self.remote, check=False)
         fetch_urls = data.decode("utf-8", "surrogateescape").splitlines()
         code_push, data, _ = git(path, "remote", "get-url", "--push", "--all", self.remote, check=False)
         push_urls = data.decode("utf-8", "surrogateescape").splitlines()
-        if code or code_push or len(fetch_urls) != 1 or push_urls != fetch_urls:
+        # No URL rewriting at all (R165): Git's insteadOf and pushInsteadOf rules are not predicted here. A rule in any
+        # scope this store's git calls read (system, global, includes, local, worktree) that matches the remote's
+        # configured URL or the URL it expands to refuses the store.
+        _, data, _ = git(path, "config", "--get-all", f"remote.{self.remote}.url", check=False)
+        configured = data.decode("utf-8", "surrogateescape").splitlines()
+        _, data, _ = git(path, "config", "--null", "--get-regexp", r"^url\..*\.(insteadof|pushinsteadof)$",
+                            check=False)
+        for record in data.decode("utf-8", "surrogateescape").split("\0"):
+            if not record:
+                continue
+            prefix = record.split("\n", 1)[1] if "\n" in record else ""
+            if any(url.startswith(prefix) for url in configured + fetch_urls + push_urls):
+                raise Stop("error", None, "store-url-rewritten")
+        if code_fetch or code_push or len(fetch_urls) != 1 or push_urls != fetch_urls:
             raise Stop("error", None, "store-push-url-differs")
         self.url = fetch_urls[0]
 
@@ -352,6 +393,9 @@ def read_blobs(store, oids):
 KEY_LINE = re.compile(rb"([A-Za-z_][A-Za-z0-9_]*):(?: (.*))?")
 ITEM_ID = re.compile(rb"  - id: ([a-z0-9][a-z0-9-]*)")
 ITEM_TYPE = re.compile(rb"    type: ([a-z][a-z-]*)")
+# The relation types mnemonic 1.0.0 keeps (RelationshipSchema in build/validation.js); an item of any other type is
+# skipped by mnemonic, so it names nothing and is left as it is
+TYPES = frozenset({"related-to", "explains", "example-of", "supersedes", "derives-from", "follows"})
 ITEM_VAULT = re.compile(rb"    vaultPath: /[A-Za-z0-9/._~+@=-]*")
 BLOCK_SCALAR = re.compile(rb"[>|][1-9]?[-+]?")
 PLAIN = re.compile(rb"[^\s'\"\[\]{}&*!|>%@`#,?:\-][^\n\r]*")
@@ -379,6 +423,24 @@ def front_matter(data):
     return nl + 1, (close if close != -1 else len(data))
 
 
+# Characters a YAML reader may take for a line break, or refuses, or reads otherwise (R164). mnemonic 1.0.0 reads
+# front matter with js-yaml 3.15.2, which follows YAML 1.2: it breaks lines at LF and CR (is_EOL), and refuses
+# PATTERN_NON_PRINTABLE (C0 controls but TAB, LF and CR; DEL; C1 controls but NEL; U+FFFE, U+FFFF; lone surrogates).
+# YAML 1.1 also breaks lines at NEL, LS and PS. Refused here: CR, NEL, LS, PS, a BOM anywhere but the file's start
+# (gray-matter strips that one), and every other control character but TAB and LF; and bytes that are not UTF-8.
+FORBIDDEN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\ufeff\ufffe\uffff\ud800-\udfff]")
+
+
+def readable(raw):
+    """Raise Unknown when the front matter's bytes hold anything FORBIDDEN, or are not UTF-8."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Unknown("bytes that are not UTF-8")
+    if FORBIDDEN.search(text):
+        raise Unknown("a character a YAML reader may break a line at, or read otherwise")
+
+
 def one_line_scalar(value):
     """A value mnemonic's writer (js-yaml) puts on one line: a plain scalar, a quoted one closed on its line, or an
     empty list or mapping."""
@@ -401,6 +463,7 @@ def relations(data, note_id):
         return [], None
     start, end = span
     region = data[start:end]
+    readable(data[(3 if data.startswith(b"\xef\xbb\xbf") else 0) + 3:end])   # the opening line's rest, and the region
     if b"\\" not in region and not TAG.search(region) and note_id.encode() not in region:
         return [], None
     lines, at = [], start
@@ -431,7 +494,9 @@ def relations(data, note_id):
                         raise Unknown("a vaultPath that is not plain")
                     k += 1
                 item_end = lines[k][0] if k < n else end + 1
-                items.append((ITEM_ID.fullmatch(lines[j][1])[1].decode(), lines[j][0], item_end))
+                kind = ITEM_TYPE.fullmatch(lines[j + 1][1])[1].decode()
+                ident = ITEM_ID.fullmatch(lines[j][1])[1].decode()
+                items.append((ident if kind in TYPES else None, lines[j][0], item_end))
                 j = k
             if not items:
                 raise Unknown("relatedTo has no items")
@@ -701,7 +766,8 @@ def guard(args, head_blob, found):
     if args.pulls:
         cmd += ["--pulls", args.pulls]
     try:
-        proc = subprocess.run(cmd, capture_output=True, timeout=env_int("MEMORY_DELETE_GUARD_TIMEOUT", 600))
+        proc = subprocess.run(cmd, capture_output=True, timeout=env_int("MEMORY_DELETE_GUARD_TIMEOUT", 600),
+                              env=clean_environment())
     except FileNotFoundError:
         raise Stop("error", 3, "guard-not-found")
     except subprocess.TimeoutExpired:
@@ -774,7 +840,8 @@ def locate(store, tip, note_id):
 
 def related_edits(store, root, note_id, path, blob):
     """Read after the guard acts: the note's title, and every note of both folders that names it, with its new bytes:
-    (title, {path: (mode, new bytes)}). An entry mnemonic could read as a note must be a regular file."""
+    (title, {path: (mode, new bytes)}). The notes are a folder's direct `.md` entries, as mnemonic lists them (a
+    readdir of the folder); each must be a regular file. Anything deeper is not a note to mnemonic and is left."""
     others = {}
     for layout in LAYOUTS:
         folder = "/".join(layout)
@@ -783,12 +850,7 @@ def related_edits(store, root, note_id, path, blob):
             continue
         if entry[1] != "tree":
             raise Stop("error", 5, "notes-entry-not-a-file")
-        data = git(store.path, "ls-tree", "-r", "-z", "--full-tree", entry[2], step=5)[1]
-        for record in data.split(b"\0"):
-            if not record:
-                continue
-            meta, name = record.split(b"\t", 1)
-            mode, kind, oid = meta.decode().split()
+        for name, (mode, kind, oid) in children(store, entry[2]).items():
             full = f"{folder}/{name.decode('utf-8', 'surrogateescape')}"
             if not full.endswith(".md") or full == path:
                 continue
