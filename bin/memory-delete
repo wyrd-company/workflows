@@ -1,0 +1,906 @@
+#!/usr/bin/env -S python3 -I
+"""Deletes one memory note under a delete order's action key, as the nightly memory run's `deletes` says.
+
+Usage:
+  memory-delete KEY --kaizen DIR --commit SHA [--store DIR] [--pulls FILE]
+
+KEY is the order's action key, delete/<branch>/<note id>/<blob>/<run>. --kaizen is a clone of
+wyrd-company/kaizen that holds --commit, the commit whose orders the caller read; its
+records/nightly-memory/lifecycle.py answers steps 2 and 3. --store is the memory store that
+holds the branch: a work tree whose branch is <branch> and tracks it on GitHub, or a bare
+mirror (`git clone --mirror`) for a branch no workspace holds. Without --store the store is
+found as memory-push finds its stores: the vault clone and every worktree of the bare clone;
+exactly one must have <branch> checked out. --pulls is passed to lifecycle.py (tests).
+
+The steps (wyrd-company/kaizen docs/technical-designs/nightly-memory-processing.yml, `deletes`):
+  1. Takes the lock memory-push takes, so it never runs during a push of that store.
+  2. Fetches the branch, looks for a commit on it that carries `Kaizen-Action: KEY` (the
+     delete's receipt), and reads the note's blob at the fetched head: notes/<id>.md or
+     .mnemonic/notes/<id>.md, absent only when the tree verifiably holds neither.
+  3. Asks `lifecycle.py may-delete` at --commit whether it may delete. That command decides
+     step 2's blob check, the receipt, and lifecycle's I2 and I3 (kept on purpose, superseded,
+     held by an open pull request, a lesson not settled).
+  4. Refuses while an unpublished commit or an uncommitted file in the store touches the note
+     or a note whose relatedTo names it, or names the note itself.
+  5. Builds the delete commit from the fetched head's raw objects, with a temporary index and
+     commit-tree, not a checked-out worktree: no filter, attribute or sparse rule can change a
+     byte, and a killed run leaves nothing registered in the store. It removes the note and
+     each relatedTo entry naming it (the key too when the list empties), as mnemonic's forget
+     does, and leaves every other byte of each related note. Subject `forget: <title>`;
+     trailers Kaizen-Delete, Kaizen-Run (the key's run, ruling R144) and Kaizen-Action.
+  6. Pushes it, never forced. When GitHub refuses because the branch moved, it starts again
+     from step 2, up to MEMORY_DELETE_ATTEMPTS times. A push whose outcome is unknown is
+     settled by the next attempt's receipt lookup, never taken as done.
+  7. Brings the store's branch up to the new head as memory-push does: the store's own
+     commits are rebased onto it in a throwaway worktree, the work tree is moved with a
+     two-way read-tree that keeps every uncommitted file, and the branch is moved only if it
+     is still where it was. It pushes none of the store's own commits; memory-push does that.
+     A bare mirror's branch is its tracking ref, which step 6 already moved. Step 7 never
+     changes the result: a store it could not move is reported in `store-update`, and
+     memory-push's next run moves it.
+
+It prints one JSON object and exits with its decision's code:
+  0  deleted   the delete commit is pushed (`commit`)
+  10 found     a receipt for the key exists (`commit`, or the disposition's record): not done again
+  11 refuse    refused for now (`terminal` false): the order stays open and is tried again
+  12 refuse    refused for good (`terminal` true): `refusal` is blob-changed, kept-on-purpose or superseded
+  2  invalid   the input, or a record the guard rests on, does not hold
+  1  error     a tool error (an unreadable store, a relatedTo form it does not know, a push GitHub
+               refused for a reason other than the branch moving): nothing was pushed by this run
+`step` names the step that refused. Any other exit, or output that is not one JSON object, is a
+tool error.
+
+Three-strike notice (ruling R143, from R32): each order keeps a count under the state folder.
+  adds one     the guard's exit 11, and the tool's own not-knowable outcomes: fetch failed, push
+               outcome unknown, shallow or partial store, lock wait timed out, and step 6's branch
+               still moving after its attempts
+  neutral      step 4's pending-work refusal: it neither adds one nor ends the count
+  ends it      every other reply: deleted, found, a final refusal, invalid, error
+When the count reaches three it sends one notice with notify-send; the order stays open and is
+tried again each hour. A notice that fails is tried again on the next counted reply.
+
+Environment:
+  MEMORY_PUSH_VAULT, VAULT_PATH, MEMORY_PUSH_BARE  where the stores are, as memory-push reads them
+  MEMORY_PUSH_LOCK            the lock file [${XDG_STATE_HOME:-~/.local/state}/memory-push.lock]
+  MEMORY_DELETE_LOCK_WAIT     seconds to wait for the lock [300]
+  MEMORY_DELETE_ATTEMPTS      attempts of steps 2 to 6 when the branch moves [5]
+  MEMORY_DELETE_GIT_TIMEOUT   seconds for each network git command [120]
+  MEMORY_DELETE_STATE         the counts' folder [${XDG_STATE_HOME:-~/.local/state}/memory-delete]
+  MEMORY_DELETE_NOTIFY        the notice command [notify-send]
+Commits and pushes are made by whoever runs it: a Dagu step runs it under `as-operator`, and a
+T3 thread under its registered operator.
+"""
+
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+NOTE_ID = r"[a-z0-9][a-z0-9-]*-[0-9a-f]{8}"
+RUN = r"\d{4}-\d{2}-\d{2}\.[1-9]\d*"
+KEY_RE = re.compile(rf"delete/(.+)/({NOTE_ID})/([0-9a-f]{{40}})/([^/]+)")
+RUN_RE = re.compile(RUN)
+BRANCH_RE = re.compile(r"main|[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*")
+SHA_RE = re.compile(r"[0-9a-f]{40}")
+NOTE_DIRS = ("notes", ".mnemonic/notes")
+REPLY_KEYS = ("decision", "key", "terminal", "step", "refusal", "why", "holds", "unsettled", "receipt", "ends", "path",
+              "later", "ref", "tip", "conflict", "owed", "unknown", "kaizen")
+TERMINAL = {"blob-changed": 2, "kept-on-purpose": 3, "superseded": 3}
+EXIT = {"deleted": 0, "found": 10, "recoverable": 11, "terminal": 12, "invalid": 2, "error": 1}
+REGULAR = ("100644", "100755")
+
+
+class Stop(Exception):
+    """Ends the run with one reply. kind: recoverable, terminal, invalid or error. counted: for a recoverable
+    reply, whether it adds one to the order's count (R143); None is neutral."""
+
+    def __init__(self, kind, step, why, counted=True, **more):
+        super().__init__(why)
+        self.kind, self.step, self.why, self.counted, self.more = kind, step, why, counted, more
+
+
+def env_int(name, default):
+    value = os.environ.get(name, "")
+    if not value:
+        return default
+    if not re.fullmatch(r"[1-9]\d*", value):
+        raise Stop("invalid", None, f"{name}={value!r} is not a positive whole number")
+    return int(value)
+
+
+def state_home():
+    return os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+
+
+# -- git ---------------------------------------------------------------------------------------------------------
+
+GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1",
+           "LC_ALL": "C", "GIT_OPTIONAL_LOCKS": "0"}
+
+
+def git(cwd, *args, data=None, env=None, timeout=None, check=True):
+    """Run git in cwd. Returns (code, stdout bytes, stderr text). With check, a nonzero exit raises Stop(error)."""
+    full = dict(os.environ, **GIT_ENV, **(env or {}))
+    try:
+        proc = subprocess.run(["git", "-C", cwd, *args], input=data, capture_output=True, env=full, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if check:
+            raise Stop("error", None, f"git {args[0]} timed out")
+        return 124, b"", f"timed out after {timeout}s"
+    err = proc.stderr.decode("utf-8", "replace")
+    if check and proc.returncode != 0:
+        raise Stop("error", None, f"git {' '.join(args[:2])} failed: {first_line(err)}")
+    return proc.returncode, proc.stdout, err
+
+
+def first_line(text):
+    for line in text.splitlines():
+        if re.search(r"error:|fatal:|rejected|denied|Permission|timed out", line):
+            return line.strip()
+    return (text.strip().splitlines() or [""])[0]
+
+
+def out(cwd, *args, **kw):
+    return git(cwd, *args, **kw)[1].decode("utf-8", "surrogateescape").strip()
+
+
+def valid_branch(name):
+    code = subprocess.run(["git", "check-ref-format", "--branch", name], capture_output=True).returncode
+    return code == 0 and BRANCH_RE.fullmatch(name) is not None
+
+
+# -- the store ---------------------------------------------------------------------------------------------------
+
+class Store:
+    """One memory store and how its branch tracks GitHub. bare: a mirror, whose refs/heads/<branch> is the tracking
+    ref and which holds no work of its own."""
+
+    def __init__(self, path, branch):
+        self.path, self.branch = path, branch
+        self.bare = out(path, "rev-parse", "--is-bare-repository") == "true"
+        if self.bare:
+            if git(path, "config", "--bool", "remote.origin.mirror", check=False)[1].decode().strip() != "true":
+                raise Stop("invalid", None, f"{path} is a bare repository but not a mirror (remote.origin.mirror)")
+            self.remote, self.tracking, self.local = "origin", f"refs/heads/{branch}", None
+        else:
+            top = out(path, "rev-parse", "--show-toplevel")
+            if os.path.realpath(top) != os.path.realpath(path):
+                raise Stop("invalid", None, f"{path} is not the root of a git work tree")
+            head = git(path, "symbolic-ref", "--quiet", "HEAD", check=False)[1].decode().strip()
+            if head != f"refs/heads/{branch}":
+                raise Stop("invalid", None, f"{path} has {head or 'a detached HEAD'} checked out, not {branch}")
+            remote = git(path, "config", f"branch.{branch}.remote", check=False)[1].decode().strip()
+            merge = git(path, "config", f"branch.{branch}.merge", check=False)[1].decode().strip()
+            if not remote or remote == "." or merge != f"refs/heads/{branch}":
+                raise Stop("invalid", None, f"{branch} in {path} does not track refs/heads/{branch} of a remote")
+            self.remote, self.tracking, self.local = remote, f"refs/remotes/{remote}/{branch}", f"refs/heads/{branch}"
+
+    def complete(self):
+        """A shallow or partial store cannot prove a receipt absent or read every note (R143: not knowable)."""
+        if out(self.path, "rev-parse", "--is-shallow-repository") != "false":
+            raise Stop("recoverable", 2, f"the store {self.path} is shallow: its history cannot be read whole")
+        code, data, _ = git(self.path, "config", "--get-regexp", r"^(remote\..*\.promisor|extensions\.partialclone)$",
+                            check=False)
+        if code == 0 and data.strip():
+            raise Stop("recoverable", 2, f"the store {self.path} is a partial clone: its objects cannot be read whole")
+
+
+def discover(branch):
+    """The stores memory-push pushes, the one with the branch checked out (memory-push's discovery)."""
+    vault = os.environ.get("MEMORY_PUSH_VAULT") or os.environ.get("VAULT_PATH") or \
+        os.path.join(os.path.expanduser("~"), "mnemonic-vault")
+    bare = os.environ.get("MEMORY_PUSH_BARE") or "/repos/memory.git"
+    paths = []
+    if os.path.exists(os.path.join(vault, ".git")):
+        paths.append(vault)
+    if os.path.isfile(os.path.join(bare, "HEAD")):
+        code, data, err = git(bare, "worktree", "list", "--porcelain", check=False)
+        if code != 0:
+            raise Stop("error", None, f"cannot list the worktrees of {bare}: {first_line(err)}")
+        path, is_bare = None, False
+        for line in data.decode("utf-8", "surrogateescape").split("\n") + [""]:
+            if line.startswith("worktree "):
+                path, is_bare = line[len("worktree "):], False
+            elif line == "bare":
+                is_bare = True
+            elif line == "":
+                if path and not is_bare:
+                    paths.append(path)
+                path, is_bare = None, False
+    holders = []
+    for path in dict.fromkeys(os.path.realpath(p) for p in paths):
+        if not os.path.isdir(path):
+            continue
+        code, data, _ = git(path, "symbolic-ref", "--quiet", "HEAD", check=False)
+        if code == 0 and data.decode().strip() == f"refs/heads/{branch}":
+            holders.append(path)
+    if len(holders) != 1:
+        raise Stop("invalid", None, f"{len(holders)} stores have {branch} checked out"
+                   + (f": {', '.join(holders)}" if holders else "") + "; name one with --store")
+    return holders[0]
+
+
+# -- notes -------------------------------------------------------------------------------------------------------
+
+class Unsupported(Exception):
+    """A note whose front matter this tool cannot edit or read exactly. It changes nothing (ruling R144 conditions)."""
+
+
+def front_matter(data):
+    """(lines, first, end): the note's lines with ends, and the front matter's lines [first, end). None if none."""
+    lines = data.splitlines(keepends=True)
+    if not lines or lines[0].rstrip(b"\r\n") != b"---":
+        return None
+    for i in range(1, len(lines)):
+        if lines[i].rstrip(b"\r\n") == b"---":
+            return lines, 1, i
+    return None
+
+
+def scalar(text):
+    """A YAML flow scalar as mnemonic writes ids: plain, 'single' or "double" quoted. None if anything else."""
+    text = text.strip()
+    if re.fullmatch(r"'(?:[^']|'')*'", text):
+        return text[1:-1].replace("''", "'")
+    if re.fullmatch(r'"[^"\\]*"', text):
+        return text[1:-1]
+    if re.fullmatch(r"[^\s'\"#&*!|>%@`{}\[\],][^#]*", text) and not text.endswith(":"):
+        return text
+    return None
+
+
+def drop_relation(data, note_id):
+    """The note's bytes with every relatedTo entry whose id is note_id removed, and the relatedTo key too when its
+    list empties, every other byte kept; None when its relatedTo names no such id. Raises Unsupported for a form
+    it does not know when the front matter names the id, or a relatedTo it cannot read."""
+    found = front_matter(data)
+    if found is None:
+        return None
+    lines, first, end = found
+    want = note_id.encode()
+    keys = [i for i in range(first, end) if re.match(rb"relatedTo[ \t]*:", lines[i])]
+    if len(keys) > 1:
+        raise Unsupported("relatedTo appears twice")
+    if not keys:
+        if want in b"".join(lines[first:end]):
+            raise Unsupported("the front matter names the note outside a relatedTo list")
+        return None
+    k = keys[0]
+    head = lines[k].rstrip(b"\r\n")
+    rest = head.split(b":", 1)[1].strip()
+    if rest.startswith(b"["):
+        return drop_flow(lines, first, end, k, note_id)
+    if rest:
+        if want in b"".join(lines[first:end]):
+            raise Unsupported("relatedTo has a form this tool does not edit")
+        return None
+    # A block list: its lines are those after the key that are indented or start an item at column 0
+    j = k + 1
+    while j < end and (lines[j][:1] in (b" ", b"\t") or lines[j].startswith(b"- ") or lines[j].rstrip(b"\r\n") == b"-"):
+        j += 1
+    block = lines[k + 1:j]
+    if not block:
+        if want in b"".join(lines[first:end]):
+            raise Unsupported("relatedTo is empty, but the front matter names the note")
+        return None
+    dash = re.match(rb"([ ]*)-( |\r?\n)", block[0])
+    if not dash:
+        raise Unsupported("relatedTo's first line is not a list item")
+    indent = dash[1]
+    items = []
+    for line in block:
+        if line.startswith(indent + b"- ") or line.rstrip(b"\r\n") == indent + b"-":
+            items.append([line])
+        elif line.startswith(indent + b" ") and line[len(indent) + 1:len(indent) + 2] in (b" ", b"\t") \
+                or line.startswith(indent + b"  "):
+            items[-1].append(line)
+        else:
+            raise Unsupported("relatedTo has a line this tool does not read")
+    kept, dropped = [], 0
+    for item in items:
+        ids = []
+        for n, line in enumerate(item):
+            # The item's own keys: after its dash, or indented exactly past it; a deeper `id` is not the item's
+            body = line.rstrip(b"\r\n")[len(indent) + 2:]
+            m = re.fullmatch(rb"id[ \t]*:(.*)", body)
+            if m:
+                ids.append(scalar(m[1].decode("utf-8", "surrogateescape")))
+        if len(ids) != 1 or ids[0] is None:
+            if want in b"".join(item):
+                raise Unsupported("a relatedTo entry names the note in a form this tool does not read")
+            kept.append(item)
+            continue
+        if ids[0] == note_id:
+            dropped += 1
+        else:
+            if want in b"".join(item):
+                raise Unsupported("a relatedTo entry names the note other than as its id")
+            kept.append(item)
+    if not dropped:
+        if want in b"".join(lines[first:end]):
+            raise Unsupported("the front matter names the note outside a relatedTo entry's id")
+        return None
+    new_block = [line for item in kept for line in item]
+    new = lines[:k] + ([lines[k]] + new_block if kept else []) + lines[j:]
+    result = b"".join(new)
+    rest_front = front_matter(result)
+    if rest_front and want in b"".join(rest_front[0][rest_front[1]:rest_front[2]]):
+        raise Unsupported("the front matter still names the note after its relatedTo entries were removed")
+    return result
+
+
+def drop_flow(lines, first, end, k, note_id):
+    """relatedTo as a one-line flow list of {id: ..., type: ...} mappings: rewritten in the same flow form."""
+    line = lines[k]
+    eol = line[len(line.rstrip(b"\r\n")):]
+    m = re.fullmatch(rb"(relatedTo[ \t]*:[ \t]*)\[(.*)\][ \t]*", line.rstrip(b"\r\n"))
+    if not m:
+        raise Unsupported("relatedTo is a flow list over more than one line")
+    inner = m[2].decode("utf-8", "surrogateescape")
+    entries = re.findall(r"\{[^{}]*\}", inner)
+    if re.sub(r"\{[^{}]*\}", "", inner).replace(",", "").strip():
+        raise Unsupported("relatedTo's flow list holds something other than mappings")
+    kept, dropped = [], 0
+    for entry in entries:
+        ids = [scalar(v) for k2, v in (p.split(":", 1) for p in entry[1:-1].split(",") if ":" in p)
+               if k2.strip() == "id"]
+        if len(ids) != 1 or ids[0] is None:
+            if note_id in entry:
+                raise Unsupported("a relatedTo entry names the note in a form this tool does not read")
+            kept.append(entry)
+        elif ids[0] == note_id:
+            dropped += 1
+        else:
+            kept.append(entry)
+    if not dropped:
+        if note_id.encode() in b"".join(lines[first:end]):
+            raise Unsupported("the front matter names the note outside a relatedTo entry's id")
+        return None
+    new_line = [m[1] + b"[" + ", ".join(kept).encode("utf-8", "surrogateescape") + b"]" + eol] if kept else []
+    return b"".join(lines[:k] + new_line + lines[k + 1:])
+
+
+def title_of(data):
+    """The note's title from its front matter: plain, quoted, or a folded or literal block. None if unreadable."""
+    found = front_matter(data)
+    if found is None:
+        return None
+    lines, first, end = found
+    text = [line.decode("utf-8", "replace").rstrip("\r\n") for line in lines[first:end]]
+    for i, line in enumerate(text):
+        m = re.fullmatch(r"title[ \t]*:(.*)", line)
+        if not m:
+            continue
+        value = m[1].strip()
+        follow = []
+        for more in text[i + 1:]:
+            if more[:1] in (" ", "\t"):
+                follow.append(more.strip())
+            else:
+                break
+        if re.fullmatch(r"[>|][-+]?", value):
+            title = " ".join(follow)
+        elif value.startswith("'") or value.startswith('"'):
+            joined = " ".join([value] + follow)
+            if value.startswith('"'):
+                try:
+                    title = json.loads(joined)
+                except ValueError:
+                    return None
+            else:
+                title = scalar(joined)
+        else:
+            title = " ".join([value] + follow)
+        title = " ".join(str(title or "").split())
+        return title or None
+    return None
+
+
+# -- the guard ---------------------------------------------------------------------------------------------------
+
+def guard(args, head_blob, found):
+    """Steps 2 and 3: lifecycle.py may-delete at the Kaizen commit. Returns its reply; any exit or output outside
+    its contract (README, Lifecycle) is a tool error, never acted on."""
+    script = os.path.join(args.kaizen, "records", "nightly-memory", "lifecycle.py")
+    cmd = ["uv", "run", "-q", "--locked", script, "may-delete", args.key, "--kaizen", args.kaizen,
+           "--commit", args.commit, "--head-blob", head_blob or "absent"]
+    if found:
+        cmd += ["--found", found]
+    if args.pulls:
+        cmd += ["--pulls", args.pulls]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=env_int("MEMORY_DELETE_GUARD_TIMEOUT", 600))
+    except FileNotFoundError:
+        raise Stop("error", 3, "uv is not on PATH: the guard cannot run")
+    except subprocess.TimeoutExpired:
+        raise Stop("recoverable", 3, "the guard did not answer in time")
+    try:
+        reply = json.loads(proc.stdout.decode("utf-8"))
+    except ValueError:
+        reply = None
+    code = proc.returncode
+    if not contract_holds(code, reply, args):
+        stderr = first_line(proc.stderr.decode("utf-8", "replace"))
+        raise Stop("error", 3, f"the guard exited {code} with a reply outside its contract"
+                   + (f": {stderr}" if stderr else ""))
+    return code, reply
+
+
+def contract_holds(code, reply, args):
+    """Whether the guard's exit and reply are one of the answers its README lists, for this key and commit."""
+    if not isinstance(reply, dict) or not set(REPLY_KEYS) <= set(reply):
+        return False
+    decision, terminal, step = reply["decision"], reply["terminal"], reply["step"]
+    if reply["key"] != args.key:
+        return False
+    if not isinstance(reply["kaizen"], dict) or reply["kaizen"].get("commit") != args.commit:
+        return False
+    if not (step is None or type(step) is int) or not (reply["why"] is None or isinstance(reply["why"], str)):
+        return False
+    if code == 0:
+        return decision == "act" and terminal is False
+    if code == 10:
+        receipt_ = reply["receipt"]
+        return decision == "found" and (receipt_ is None or isinstance(receipt_, str) and bool(SHA_RE.fullmatch(receipt_)))
+    if code == 11:
+        return decision == "refuse" and terminal is False
+    if code == 12:
+        return decision == "refuse" and terminal is True and reply["refusal"] in TERMINAL \
+            and step == TERMINAL[reply["refusal"]]
+    if code == 2:
+        return decision == "invalid"
+    return False
+
+
+# -- one attempt -------------------------------------------------------------------------------------------------
+
+def fetch(store, timeout):
+    """Step 2's fetch: the branch's tip on GitHub, into the store's tracking ref. Returns the tip, or None when the
+    branch is not on GitHub."""
+    code, data, err = git(store.path, "ls-remote", "--exit-code", "--refs", store.remote, f"refs/heads/{store.branch}",
+                          timeout=timeout, check=False)
+    if code == 2:
+        return None
+    if code != 0:
+        raise Stop("recoverable", 2, f"cannot read {store.branch} on {store.remote}: {first_line(err)}")
+    code, _, err = git(store.path, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", store.remote,
+                       f"+refs/heads/{store.branch}:{store.tracking}", timeout=timeout, check=False)
+    if code != 0:
+        raise Stop("recoverable", 2, f"fetch of {store.branch} from {store.remote} failed: {first_line(err)}")
+    return out(store.path, "rev-parse", "--verify", f"{store.tracking}^{{commit}}")
+
+
+def receipt(store, tip, key):
+    """The commit in the branch's whole history that carries `Kaizen-Action: <key>`, or None."""
+    if tip is None:
+        return None
+    data = git(store.path, "log", "--format=%H%x1f%(trailers:key=Kaizen-Action,valueonly,"
+               "separator=%x1f)%x1e", tip)[1].decode("utf-8", "surrogateescape")
+    for record in data.split("\x1e"):
+        fields = [f.strip() for f in record.strip("\n").split("\x1f")]
+        if fields and SHA_RE.fullmatch(fields[0]) and key in fields[1:]:
+            return fields[0]
+    return None
+
+
+def tree_entries(store, tip):
+    """Every note entry of the tip's tree in the note folders: {path: (mode, type, oid)}."""
+    data = git(store.path, "ls-tree", "-r", "-z", "--full-tree", tip, "--", *NOTE_DIRS)[1]
+    entries = {}
+    for record in data.split(b"\0"):
+        if not record:
+            continue
+        meta, path = record.split(b"\t", 1)
+        mode, kind, oid = meta.decode().split()
+        entries[path.decode("utf-8", "surrogateescape")] = (mode, kind, oid)
+    return entries
+
+
+def read_blobs(store, oids):
+    """The bytes of each blob, read with one cat-file and each checked against its id."""
+    if not oids:
+        return {}
+    data = git(store.path, "cat-file", "--batch", data=("\n".join(oids) + "\n").encode())[1]
+    blobs, at = {}, 0
+    for oid in oids:
+        nl = data.index(b"\n", at)
+        header = data[at:nl].decode().split()
+        if len(header) != 3 or header[0] != oid or header[1] != "blob":
+            raise Stop("error", 2, f"cannot read blob {oid} in the store")
+        size = int(header[2])
+        body = data[nl + 1:nl + 1 + size]
+        if hashlib.sha1(b"blob %d\0" % size + body).hexdigest() != oid:
+            raise Stop("error", 2, f"blob {oid} does not hash to its id")
+        blobs[oid] = body
+        at = nl + 1 + size + 1
+    return blobs
+
+
+def plan(store, tip, note_id):
+    """Read the note and every note that names it at the tip: (path, head blob, title, {path: (mode, new bytes)}).
+    Everything is read before anything is decided."""
+    if tip is None:
+        return None, None, None, {}
+    entries = tree_entries(store, tip)
+    paths = [f"{d}/{note_id}.md" for d in NOTE_DIRS if f"{d}/{note_id}.md" in entries]
+    if len(paths) > 1:
+        raise Stop("error", 2, f"the head holds the note at both {paths[0]} and {paths[1]}")
+    path = paths[0] if paths else None
+    if path and (entries[path][0] not in REGULAR or entries[path][1] != "blob"):
+        raise Stop("error", 2, f"{path} at the head is not a plain file")
+    others = {p: e for p, e in entries.items() if p != path and p.endswith(".md") and e[1] == "blob"}
+    blobs = read_blobs(store, sorted({e[2] for e in others.values()} | ({entries[path][2]} if path else set())))
+    title = title_of(blobs[entries[path][2]]) if path else None
+    edits = {}
+    want = note_id.encode()
+    for p, (mode, _, oid) in sorted(others.items()):
+        if want not in blobs[oid]:
+            continue
+        try:
+            new = drop_relation(blobs[oid], note_id)
+        except Unsupported as problem:
+            raise Stop("error", 2, f"{p} names the note in a way this tool does not edit: {problem}; nothing changed")
+        if new is not None:
+            if mode not in REGULAR:
+                raise Stop("error", 2, f"{p} names the note but is not a plain file")
+            edits[p] = (mode, new)
+    return path, entries[path][2] if path else None, title, edits
+
+
+def pending(store, tip, note_id, touched):
+    """Step 4: the store's unpublished commits and uncommitted files that touch a file the delete changes, or that
+    name the note. Read in full before it is compared."""
+    if store.bare:
+        return []
+    local = out(store.path, "rev-parse", "--verify", f"{store.local}^{{commit}}")
+    paths = set()
+    if tip is not None:
+        code, data, _ = git(store.path, "log", "--no-renames", "--format=", "--name-only",
+                            "-z", "--diff-merges=separate", f"{tip}..{local}")
+        paths |= {p.decode("utf-8", "surrogateescape") for p in data.split(b"\0") if p.strip()}
+        base = git(store.path, "merge-base", local, tip, check=False)[1].decode().strip()
+        if base:
+            data = git(store.path, "diff", "--no-renames", "--name-only", "-z", base, local)[1]
+            paths |= {p.decode("utf-8", "surrogateescape") for p in data.split(b"\0") if p.strip()}
+        else:
+            data = git(store.path, "ls-tree", "-r", "-z", "--name-only", "--full-tree", local)[1]
+            paths |= {p.decode("utf-8", "surrogateescape") for p in data.split(b"\0") if p.strip()}
+    data = git(store.path, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching",
+               "--no-renames")[1]
+    for record in data.split(b"\0"):
+        if len(record) > 3:
+            paths.add(record[3:].decode("utf-8", "surrogateescape"))
+    paths = {p.strip("\n") for p in paths if p.strip("\n")}
+    hits = sorted(p for p in paths if p in touched)
+    want = note_id.encode()
+    for p in sorted(paths - set(hits)):
+        if not any(p == d or p.startswith(d + "/") for d in NOTE_DIRS):
+            continue
+        versions = []
+        full = os.path.join(store.path, p)
+        if os.path.isfile(full) and not os.path.islink(full):
+            with open(full, "rb") as handle:
+                versions.append(handle.read())
+        for rev in (local, ":0"):
+            spec = f"{rev}:{p}" if rev != ":0" else f":0:{p}"
+            code, blob, _ = git(store.path, "cat-file", "blob", spec, check=False)
+            if code == 0:
+                versions.append(blob)
+        if any(want in v for v in versions):
+            hits.append(p)
+    return sorted(hits)
+
+
+def build(store, tip, note_id, path, title, edits, key, run):
+    """Step 5: the delete commit on the tip, from its raw objects through a temporary index."""
+    scratch = tempfile.mkdtemp(prefix="memory-delete.")
+    try:
+        # The index and an empty work tree of its own: nothing here reads or writes the store's work tree
+        empty = os.path.join(scratch, "tree")
+        os.mkdir(empty)
+        index = {"GIT_INDEX_FILE": os.path.join(scratch, "index"), "GIT_WORK_TREE": empty,
+                 "GIT_DIR": out(store.path, "rev-parse", "--path-format=absolute", "--git-dir")}
+        git(store.path, "read-tree", tip, env=index)
+        git(store.path, "update-index", "--force-remove", "--", path, env=index)
+        for p, (mode, data) in sorted(edits.items()):
+            oid = out(store.path, "hash-object", "-w", "--stdin", "--no-filters", data=data)
+            git(store.path, "update-index", "--cacheinfo", f"{mode},{oid},{p}", env=index)
+        tree = out(store.path, "write-tree", env=index)
+        shown = title or note_id
+        message = (f"forget: {shown}\n\nDeleted note and cleaned up {len(edits)} reference(s)\n\n"
+                   f"- Note: {note_id} ({shown})\n\n"
+                   f"Kaizen-Delete: {note_id}\nKaizen-Run: {run}\nKaizen-Action: {key}\n")
+        msg = os.path.join(scratch, "message")
+        with open(msg, "w", encoding="utf-8") as handle:
+            handle.write(message)
+        commit = out(store.path, "commit-tree", tree, "-p", tip, "-F", msg)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    # What the commit changes is exactly the plan: the note, and the related notes' new bytes
+    data = git(store.path, "diff-tree", "-r", "-z", "--no-renames", "--name-status", tip, commit)[1].split(b"\0")
+    changed = {data[i + 1].decode("utf-8", "surrogateescape"): data[i].decode() for i in range(0, len(data) - 1, 2)}
+    if changed != dict({path: "D"}, **{p: "M" for p in edits}):
+        raise Stop("error", 5, "the delete commit does not change exactly the note and its related notes")
+    return commit
+
+
+def push(store, commit, timeout):
+    """Step 6, never forced. Returns 'pushed', 'moved' (GitHub refused: the branch moved) or 'unknown'. A push
+    GitHub refuses for any other reason is a tool error."""
+    # A mirror's remote pushes every ref (remote.<name>.mirror); this push names one
+    mirror = ["-c", f"remote.{store.remote}.mirror=false"] if store.bare else []
+    code, data, err = git(store.path, *mirror, "push", "--porcelain", store.remote,
+                          f"{commit}:refs/heads/{store.branch}", timeout=timeout, check=False)
+    lines = [line for line in data.decode("utf-8", "replace").splitlines() if "\t" in line]
+    mine = [line for line in lines if line.split("\t")[1].endswith(f":refs/heads/{store.branch}")]
+    if code == 0 and mine and mine[0][0] in (" ", "="):
+        return "pushed"
+    if mine and mine[0][0] == "!":
+        reason = mine[0].split("\t", 2)[2] if mine[0].count("\t") >= 2 else ""
+        if re.search(r"\[rejected\] \((fetch first|non-fast-forward|stale info)\)", reason):
+            return "moved"
+        if "[remote rejected]" in reason or "[rejected]" in reason:
+            raise Stop("error", 6, f"GitHub refused the push: {reason.strip()}")
+    return "unknown:" + (first_line(err) or f"git push exited {code}")
+
+
+# -- step 7 ------------------------------------------------------------------------------------------------------
+
+def bring_up(store, target):
+    """Step 7, as memory-push moves a store: never raises; returns {state, why}."""
+    if store.bare:
+        return {"state": "updated", "why": f"the mirror's {store.tracking} is at the new head"}
+    tree = None
+    try:
+        head = git(store.path, "symbolic-ref", "--quiet", "HEAD", check=False)[1].decode().strip()
+        if head != store.local:
+            return {"state": "skipped", "why": f"the store now has {head or 'a detached HEAD'} checked out"}
+        old = out(store.path, "rev-parse", "--verify", f"{store.local}^{{commit}}")
+        if old == target or git(store.path, "merge-base", "--is-ancestor", target, old, check=False)[0] == 0:
+            return {"state": "unchanged", "why": "the store already holds the new head"}
+        ahead = int(out(store.path, "rev-list", "--count", f"{target}..{old}"))
+        if ahead == 0:
+            tip = target
+        else:
+            tree = tempfile.mkdtemp(prefix="memory-delete-rebase.")
+            os.rmdir(tree)
+            git(store.path, "worktree", "add", "--quiet", "--detach", tree, old)
+            code, _, err = git(tree, "rebase", "--quiet", "--rebase-merges", target, check=False)
+            if code != 0:
+                conflicts = git(tree, "diff", "--name-only", "--diff-filter=U", check=False)[1].decode().split()
+                git(tree, "rebase", "--abort", check=False)
+                return {"state": "failed", "why": "rebasing the store's own commits onto the new head "
+                        + (f"conflicts in {' '.join(conflicts)}" if conflicts else f"failed: {first_line(err)}")
+                        + "; store unchanged"}
+            tip = out(tree, "rev-parse", "HEAD")
+            merges = out(store.path, "rev-list", "--merges", "--max-count=1", f"{target}..{old}")
+            if merges:
+                base = out(store.path, "merge-base", old, target)
+                expected = out(store.path, "merge-tree", "--write-tree", f"--merge-base={base}", old, target,
+                               check=False).split("\n")[0]
+                if expected != out(store.path, "rev-parse", f"{tip}^{{tree}}"):
+                    return {"state": "failed", "why": "the rebase does not keep a merge commit's own changes; "
+                            "store unchanged"}
+        code, _, err = git(store.path, "read-tree", "-m", "-u", old, tip, check=False)
+        if code != 0:
+            return {"state": "failed", "why": f"uncommitted files collide with the new head; store unchanged: "
+                    f"{first_line(err)}"}
+        code, _, err = git(store.path, "update-ref", "-m", "memory-delete: bring up to the delete", store.local,
+                           tip, old, check=False)
+        if code != 0:
+            return {"state": "failed", "why": f"{store.branch} moved meanwhile and was left where it is "
+                    f"({first_line(err)}); memory-push's next run settles it"}
+        return {"state": "updated", "why": f"rebased {ahead} commit(s) of the store" if ahead
+                else "fast-forwarded to the new head"}
+    except Stop as problem:
+        return {"state": "failed", "why": problem.why}
+    except Exception as problem:   # step 7 never decides or masks the result (R143 lessons)
+        return {"state": "failed", "why": f"{type(problem).__name__}: {problem}"}
+    finally:
+        if tree:
+            git(store.path, "worktree", "remove", "--force", tree, check=False)
+            shutil.rmtree(tree, ignore_errors=True)
+
+
+# -- the run -----------------------------------------------------------------------------------------------------
+
+def lock():
+    path = os.environ.get("MEMORY_PUSH_LOCK") or os.path.join(state_home(), "memory-push.lock")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o644)
+    deadline = time.monotonic() + env_int("MEMORY_DELETE_LOCK_WAIT", 300)
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                raise Stop("recoverable", 1, f"another run holds {path}")
+            time.sleep(1)
+
+
+def attempt_all(args, store):
+    timeout = env_int("MEMORY_DELETE_GIT_TIMEOUT", 120)
+    attempts = env_int("MEMORY_DELETE_ATTEMPTS", 5)
+    note_id, blob, run = args.note_id, args.blob, args.run
+    last = None
+    for n in range(1, attempts + 1):
+        tip = fetch(store, timeout)
+        store.complete()
+        found = receipt(store, tip, args.key)
+        path, head_blob, title, edits = plan(store, tip, note_id)
+        touched = {f"{d}/{note_id}.md" for d in NOTE_DIRS} | set(edits)
+        waiting = pending(store, tip, note_id, touched)
+        code, reply = guard(args, head_blob, found)
+        base = {"attempts": n, "guard": reply, "path": path, "tip": tip}
+        if code == 10:
+            return "found", dict(base, commit=reply["receipt"] or found, why=reply["why"], target=tip)
+        if code == 12:
+            raise Stop("terminal", reply["step"], reply["why"], refusal=reply["refusal"], **base)
+        if code == 11:
+            raise Stop("recoverable", reply["step"] or 3, reply["why"], **base)
+        if code == 2:
+            raise Stop("invalid", reply["step"] or 3, reply["why"], **base)
+        # code 0: the guard holds. Step 4.
+        if path is None or head_blob != blob:
+            raise Stop("error", 3, "the guard answered act for a note the head does not hold as judged", **base)
+        if waiting:
+            raise Stop("recoverable", 4, "unpublished or uncommitted work in the store touches the note or a note "
+                       "related to it", counted=None, pending=waiting, **base)
+        commit = build(store, tip, note_id, path, title, edits, args.key, run)
+        outcome = push(store, commit, timeout)
+        if outcome == "pushed":
+            current = git(store.path, "rev-parse", "--verify", "--quiet", store.tracking, check=False)[1].decode().strip()
+            if current in (tip, commit):
+                git(store.path, "update-ref", store.tracking, commit, check=False)
+            return "deleted", dict(base, commit=commit, why=f"deleted {path} and {len(edits)} relationship(s)",
+                                   related=sorted(edits), target=commit)
+        last = outcome
+    attempted = {"attempts": attempts}
+    if last and last.startswith("unknown"):
+        raise Stop("recoverable", 6, f"the push's outcome is unknown after {attempts} attempt(s): {last[8:]}",
+                   **attempted)
+    raise Stop("recoverable", 6, f"the branch moved under each of {attempts} attempt(s)", **attempted)
+
+
+def count(key, reply, counted):
+    """The order's count of counted refusals (R143), and its one notice at three. Never changes the reply."""
+    folder = os.environ.get("MEMORY_DELETE_STATE") or os.path.join(state_home(), "memory-delete")
+    path = os.path.join(folder, "counts", hashlib.sha256(key.encode()).hexdigest() + ".json")
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a+", encoding="utf-8") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            handle.seek(0)
+            text = handle.read()
+            state = json.loads(text) if text.strip() else {"count": 0, "notified": False}
+            if counted is None:
+                pass
+            elif counted:
+                state["count"] += 1
+            else:
+                state = {"count": 0, "notified": False}
+            reply["count"] = state["count"]
+            if state["count"] >= 3 and not state["notified"]:
+                message = (f"memory-delete has not been able to carry out {key} {state['count']} times in a row. "
+                           f"Last: step {reply.get('step')}: {reply.get('why')}. The order stays open.")
+                try:
+                    proc = subprocess.run([os.environ.get("MEMORY_DELETE_NOTIFY") or "notify-send", "--title",
+                                           "A memory delete keeps failing", "--message", message],
+                                          capture_output=True, timeout=60)
+                    state["notified"] = proc.returncode == 0
+                    reply["notice"] = "sent" if proc.returncode == 0 else f"failed: exit {proc.returncode}"
+                except (OSError, subprocess.TimeoutExpired) as problem:
+                    reply["notice"] = f"failed: {problem}"
+            handle.seek(0)
+            handle.truncate()
+            handle.write(json.dumps(state))
+    except (OSError, ValueError) as problem:
+        reply["count"] = None
+        reply["notice"] = f"the count could not be kept: {problem}"
+
+
+class Args:
+    pass
+
+
+def parse(argv):
+    args = Args()
+    args.key = args.kaizen = args.commit = args.store = args.pulls = None
+    rest = list(argv)
+    if rest and rest[0] in ("-h", "--help"):
+        print(__doc__)
+        sys.exit(0)
+    names = {"--kaizen": "kaizen", "--commit": "commit", "--store": "store", "--pulls": "pulls"}
+    while rest:
+        word = rest.pop(0)
+        name, eq, value = word.partition("=")
+        if name in names:
+            if not eq:
+                if not rest:
+                    raise Stop("invalid", None, f"{name} needs a value")
+                value = rest.pop(0)
+            if getattr(args, names[name]) is not None:
+                raise Stop("invalid", None, f"{name} is given more than once")
+            setattr(args, names[name], value)
+        elif word.startswith("-"):
+            raise Stop("invalid", None, f"unknown option {word}")
+        elif args.key is None:
+            args.key = word
+        else:
+            raise Stop("invalid", None, f"unexpected argument {word}")
+    if args.key is None or args.kaizen is None or args.commit is None:
+        raise Stop("invalid", None, "usage: memory-delete KEY --kaizen DIR --commit SHA [--store DIR] [--pulls FILE]")
+    m = KEY_RE.fullmatch(args.key)
+    if not m:
+        raise Stop("invalid", None, f"{args.key!r} is not a delete key, delete/<branch>/<note id>/<blob>/<run>")
+    args.branch, args.note_id, args.blob, args.run = m.groups()
+    if not RUN_RE.fullmatch(args.run):
+        # Its run is the Kaizen-Run trailer (R144): a segment that is not a run would be misread by `listing`
+        raise Stop("invalid", None, f"the key's run {args.run!r} is not a run id, <night>.<n>")
+    if not valid_branch(args.branch):
+        raise Stop("invalid", None, f"the key's branch {args.branch!r} is not a memory branch name")
+    if not SHA_RE.fullmatch(args.commit):
+        raise Stop("invalid", None, f"--commit {args.commit!r} is not a full commit id")
+    args.kaizen = os.path.realpath(args.kaizen)
+    if not os.path.isdir(args.kaizen):
+        raise Stop("invalid", None, f"--kaizen {args.kaizen} is not a folder")
+    return args
+
+
+def main(argv):
+    reply = {"tool": "memory-delete", "decision": None, "key": None, "terminal": False, "step": None,
+             "refusal": None, "why": None, "commit": None, "branch": None, "path": None, "store": None,
+             "attempts": 0, "guard": None, "pending": None, "related": None, "store-update": None,
+             "count": None, "notice": None}
+    counted = False
+    fd = None
+    args = None
+    try:
+        args = parse(argv)
+        reply.update(key=args.key, branch=args.branch)
+        store = Store(args.store, args.branch) if args.store else None
+        fd = lock()
+        if store is None:
+            store = Store(discover(args.branch), args.branch)
+        reply["store"] = store.path
+        kind, result = attempt_all(args, store)
+        target = result.pop("target")
+        reply.update(result, decision=kind)
+        reply["store-update"] = bring_up(store, target) if target else \
+            {"state": "skipped", "why": "the branch is not on GitHub"}
+        code = EXIT[kind]
+    except Stop as stop:
+        reply.update(stop.more)
+        reply.update(decision={"recoverable": "refuse", "terminal": "refuse"}.get(stop.kind, stop.kind),
+                     terminal=stop.kind == "terminal", step=stop.step, why=stop.why)
+        code = EXIT[stop.kind]
+        counted = stop.counted if stop.kind == "recoverable" else False
+    except Exception as problem:   # a crash is a tool error with one reply, never a traceback the caller reads as an answer
+        reply.update(decision="error", why=f"{type(problem).__name__}: {problem}")
+        code = EXIT["error"]
+    finally:
+        reply.pop("tip", None)
+    if args is not None:
+        count(args.key, reply, counted)
+    if fd is not None:
+        os.close(fd)
+    try:
+        sys.stdout.write(json.dumps(reply, indent=2, sort_keys=True) + "\n")
+        sys.stdout.flush()
+    except OSError:
+        return 3
+    return code
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    sys.exit(main(sys.argv[1:]))

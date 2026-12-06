@@ -1,0 +1,9 @@
+#!/usr/bin/env -S python3 -I
+"""Stands in for notify-send: logs each notice to NOTIFY_LOG, or fails when NOTIFY_FAIL is set."""
+import os
+import sys
+
+if os.environ.get("NOTIFY_FAIL"):
+    sys.exit(1)
+with open(os.environ["NOTIFY_LOG"], "a") as log:
+    log.write(" ".join(sys.argv[1:]).replace("\n", " ") + "\n")
