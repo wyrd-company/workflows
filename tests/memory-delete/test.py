@@ -10,6 +10,7 @@ Usage: tests/memory-delete/test.py [-v] [Case.test_name ...]
   MEMORY_DELETE_TOOL          the tool to test [bin/memory-delete] (tests/memory-delete/mutate.py sets it)
   MEMORY_DELETE_KEEP_TMP=1    keep the scratch folder and print where it is
 """
+import base64
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -134,9 +135,15 @@ class World:
         g(self.root, "clone", "-q", "-b", "main", self.remote, self.vault)
         self.writer = os.path.join(self.root, "writer")
         g(self.root, "clone", "-q", "-b", branch, self.remote, self.writer)
+        # A Kaizen checkout at a commit holding the records' shared schema (kaizen 51192b8's, a fixture), from which
+        # the tool reads the pull-request key grammar
         self.kaizen = os.path.realpath(os.path.join(self.root, "kaizen"))
-        os.makedirs(os.path.join(self.kaizen, "records", "nightly-memory"))
-        self.commit = "c" * 40
+        g(self.root, "init", "-q", "-b", "main", self.kaizen)
+        with open(os.path.join(HERE, "fixtures", "common.schema.yml"), "rb") as handle:
+            self.write(self.kaizen, {"records/nightly-memory/schemas/common.schema.yml": handle.read()})
+        g(self.kaizen, "add", "-A")
+        g(self.kaizen, "commit", "-qm", "the records' schema")
+        self.commit = g(self.kaizen, "rev-parse", "HEAD")
         self.state = os.path.join(self.root, "state")
         self.faults = os.path.join(self.root, "faults.json")
         self.guard_log = os.path.join(self.root, "guard.log")
@@ -231,6 +238,7 @@ class World:
         if store:
             args += ["--store", self.store if store is True else store]
         full = dict(BASE_ENV, GIT_FAULTS=self.faults, GUARD_LOG=self.guard_log, GIT_LOG=self.git_log,
+                    GIT_FAIL_LOG=os.path.join(self.root, "git-failures.log"),
                     MEMORY_DELETE_STATE=self.state, MEMORY_PUSH_LOCK=os.path.join(self.root, "memory-push.lock"),
                     MEMORY_DELETE_NOTIFY=os.path.join(STUBS, "notify"), NOTIFY_LOG=os.path.join(self.root, "notify.log"),
                     MEMORY_DELETE_LOCK_WAIT="2", MEMORY_PUSH_BARE=self.bare, MEMORY_PUSH_VAULT=self.vault,
@@ -360,6 +368,21 @@ class Deletes(unittest.TestCase):
         self.assertIsNone(w.remote_blob(NOTE))
         self.assertEqual(changed_refs(refs, w.refs()), {f"refs/heads/{w.branch}": (before, w.tip())})
         self.assertEqual(g(mirror, "for-each-ref", "refs/memory-delete"), "")
+        self.assertEqual(reply["store-update"], {"state": "updated"})
+
+    def test_mirror_branch_moved_before_step_7(self):
+        w = basic()
+        mirror = os.path.join(w.root, "mirror.git")
+        g(w.root, "clone", "-q", "--mirror", w.remote, mirror)
+        # A commit unrelated to the delete's: the mirror's branch is neither below nor above the new head
+        elsewhere = g(mirror, "commit-tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "-m", "elsewhere")
+        # Moved after the push, when the tool reads the branch back on GitHub (the second ls-remote of the run)
+        w.faults_set([{"match": "ls-remote", "action": "pass"},
+                      {"match": "ls-remote", "action": "before",
+                       "run": [REAL_GIT, "-C", mirror, "update-ref", f"refs/heads/{w.branch}", elsewhere]}])
+        code, reply, err = w.run(store=mirror)
+        self.assertEqual((code, reply["store-update"]), (0, {"state": "branch-moved"}), (reply, err))
+        self.assertEqual(g(mirror, "rev-parse", f"refs/heads/{w.branch}"), elsewhere)
 
     def test_a_bare_clone_that_is_not_a_mirror_is_refused(self):
         w = basic()
@@ -369,6 +392,20 @@ class Deletes(unittest.TestCase):
 
 
 class Receipt(unittest.TestCase):
+    def test_a_receipt_beside_a_note_the_tool_cannot_read(self):
+        # The related notes are read only after the guard acts: a later note the tool cannot read never hides the
+        # receipt, nor a final refusal
+        w = basic()
+        assert w.run()[0] == 0
+        w.writer_commit({w.path("odd-00000009"): f"---\nrelatedTo: [{{id: {NOTE}}}]\n---\nb\n".encode()})
+        code, reply, err = w.run()
+        self.assertEqual((code, reply["category"]), (10, "found"), (reply, err))
+        w = basic()
+        w.writer_commit({w.path(NOTE): note(NOTE, body="changed"),
+                         w.path("odd-00000009"): f"---\nrelatedTo: [{{id: {NOTE}}}]\n---\nb\n".encode()})
+        code, reply, err = w.run()
+        self.assertEqual((code, reply["category"]), (12, "blob-changed"), (reply, err))
+
     def test_a_commit_carrying_the_key_is_found_and_nothing_is_pushed(self):
         w = basic()
         w.writer_commit({"x": b"x\n"}, message=f"forget: earlier\n\nKaizen-Action: {w.key()}")
@@ -479,7 +516,63 @@ class Push(unittest.TestCase):
         self.assertEqual((code, reply["step"], reply["category"]), (1, 6, "push-forced"), (reply, err))
         self.assertEqual(w.tip(), before)
 
-    def test_a_forced_or_foreign_push_report_is_an_error(self):
+    def test_a_push_report_for_another_ref_is_an_error(self):
+        w = basic()
+        before = w.tip()
+        w.faults_set([{"match": " push --porcelain", "action": "fake-foreign"}])
+        code, reply, err = w.run()
+        self.assertEqual((code, reply["step"], reply["category"]), (1, 6, "push-refused"), (reply, err))
+        self.assertEqual(w.tip(), before)
+
+    def test_the_lease_names_the_head_the_guard_judged(self):
+        # Between the fetch and the push a writer moves the branch, and something (a mnemonic push, a fetch) moves
+        # the store's own remote-tracking ref along with it: a lease with no explicit expected commit would take that
+        # ref for the expected one and push over the writer's commit
+        for store_kind in ("work tree", "mirror"):
+            with self.subTest(store_kind):
+                w = basic()
+                mirror = os.path.join(w.root, "mirror.git")
+                if store_kind == "mirror":
+                    g(w.root, "clone", "-q", "--mirror", w.remote, mirror)
+                tracking = (mirror, f"refs/heads/{w.branch}") if store_kind == "mirror" else \
+                    (w.store, f"refs/remotes/origin/{w.branch}")
+                script = (f"import subprocess as s, sys\n"
+                          f"s.run(sys.argv[1:], check=True)\n"
+                          f"tip = s.run([{REAL_GIT!r}, '-C', {w.remote!r}, 'rev-parse', 'refs/heads/{w.branch}'],"
+                          f" capture_output=True, text=True, check=True).stdout.strip()\n"
+                          f"s.run([{REAL_GIT!r}, '-C', {tracking[0]!r}, 'update-ref', {tracking[1]!r}, tip], check=True)\n")
+                racer = w.race_command({w.path("racer-00000003"): note("racer-00000003")})
+                w.faults_set([{"match": " push --porcelain", "action": "before",
+                               "run": [sys.executable, "-I", "-c", script, *racer]}])
+                code, reply, err = w.run(store=mirror if store_kind == "mirror" else True)
+                self.assertEqual((code, reply["attempts"]), (0, 2), (reply, err))
+                racer_commit = g(w.remote, "log", "--format=%H", "-1", "--grep=racing writer", f"refs/heads/{w.branch}")
+                self.assertTrue(racer_commit)
+                self.assertEqual(g(w.remote, "merge-base", "--is-ancestor", racer_commit, w.tip(), check=False), "",
+                                 "the writer's commit was pushed over")
+                self.assertIsNotNone(w.remote_blob("racer-00000003"))
+
+    def test_a_remote_whose_push_url_differs_is_not_pushed_from(self):
+        for setup in ("pushurl", "two push URLs", "pushInsteadOf"):
+            with self.subTest(setup):
+                w = basic()
+                other = os.path.join(w.root, "other.git")
+                g(w.root, "clone", "-q", "--bare", w.remote, other)
+                if setup == "pushurl":
+                    g(w.store, "config", "remote.origin.pushurl", other)
+                elif setup == "two push URLs":
+                    g(w.store, "config", "--add", "remote.origin.pushurl", w.remote)
+                    g(w.store, "config", "--add", "remote.origin.pushurl", other)
+                else:
+                    g(w.store, "config", f"url.{other}.pushInsteadOf", w.remote)
+                every = {repo: g(repo, "for-each-ref", "--format=%(refname) %(objectname)")
+                         for repo in (w.remote, other, w.bare)}
+                code, reply, err = w.run()
+                self.assertEqual((code, reply["category"]), (1, "store-push-url-differs"), (reply, err))
+                for repo, refs in every.items():
+                    self.assertEqual(g(repo, "for-each-ref", "--format=%(refname) %(objectname)"), refs, repo)
+
+    def test_a_push_hook_refusal_is_an_error(self):
         w = basic()
         hook = os.path.join(w.remote, "hooks", "pre-receive")
         with open(hook, "w") as handle:
@@ -553,7 +646,10 @@ class Tree(unittest.TestCase):
         w.writer_commit({})
         before = w.tip()
         code, reply, err = w.run()
-        self.assertNothing(w, code, reply, err, "notes-entry-not-a-file", before)
+        # Read only once the guard acts (step 5): the guard is asked, and nothing is built or pushed
+        self.assertEqual((code, reply["step"], reply["category"]), (1, 5, "notes-entry-not-a-file"), (reply, err))
+        self.assertEqual(w.tip(), before)
+        self.assertEqual(len(w.guard_calls()), 1)
 
 
 def related_variants():
@@ -636,7 +732,7 @@ class Related(unittest.TestCase):
                 before = w.tip()
                 code, reply, err = w.run()
                 if expected == "refuse":
-                    self.assertEqual((code, reply["step"], reply["category"]), (1, 2, "related-form-unknown"),
+                    self.assertEqual((code, reply["step"], reply["category"]), (1, 5, "related-form-unknown"),
                                      (reply, err))
                     self.assertEqual(w.tip(), before)
                     self.assertEqual(w.remote_file(f"{DIR}/rel-0000000b.md"), data)
@@ -652,6 +748,189 @@ class Related(unittest.TestCase):
         self.assertEqual(code, 0, (reply, err))
         self.assertEqual(w.remote_file(w.path("plain-00000001")), note("plain-00000001"))
         self.assertEqual(w.remote_file(w.path("only-00000002")), note("only-00000002"))
+
+
+def mnemonic_package():
+    """mnemonic 1.0.0's installed package, the one the workspace's memory server runs (MEMORY_DELETE_MNEMONIC, else
+    the npx cache), and node: the oracle for how mnemonic reads and writes a note. None when either is missing."""
+    import glob
+    if not shutil.which("node"):
+        return None
+    candidates = [os.environ["MEMORY_DELETE_MNEMONIC"]] if os.environ.get("MEMORY_DELETE_MNEMONIC") else \
+        glob.glob(os.path.expanduser("~/.npm/_npx/*/node_modules/@danielmarbach/mnemonic-mcp"))
+    for folder in candidates:
+        try:
+            with open(os.path.join(folder, "package.json")) as handle:
+                if json.load(handle).get("version") == "1.0.0":
+                    return folder
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def mnemonic(mode, items):
+    package = mnemonic_package()
+    proc = subprocess.run(["node", os.path.join(HERE, "oracle.mjs"), package, mode], capture_output=True, check=True,
+                          input=json.dumps([base64.b64encode(i).decode() for i in items] if mode == "read" else items).encode())
+    out = json.loads(proc.stdout)
+    return [base64.b64decode(x) for x in out] if mode == "write" else out
+
+
+def whole_documents(seed_count=400):
+    """Front matters built at the level of the whole document, from mnemonic's own lines and from every perturbation
+    of them the tests know, alone and in seeded random combinations."""
+    other = "another-note-00000001"
+    rnd = random.Random(7)
+
+    def base(related, title="T", style="plain"):
+        titles = {"plain": f"title: {title}", "single": f"title: '{title}: x'", "double": f'title: "{title} \\"q\\""',
+                  "folded": f"title: >-\n  {title} {NOTE} relatedTo:\n  more", "literal": f"title: |-\n  relatedTo:\n    - id: {NOTE}"}
+        lines = ["---", titles[style], "tags:", "  - observation", "  - 'project:kaizen'", "lifecycle: permanent",
+                 "createdAt: '2026-12-01T00:00:00.000Z'"]
+        if related:
+            lines.append("relatedTo:")
+            for r in related:
+                lines += [f"  - id: {r}", "    type: related-to"]
+        lines += ["memoryVersion: 1", "---", "body", ""]
+        return lines
+
+    def indent_all(lines):
+        return [lines[0]] + ["  " + x if x not in ("---", "body", "") else x for x in lines[1:]]
+
+    perturb = {
+        "indent the whole mapping": indent_all,
+        "a title quoted over the relatedTo lines": lambda L: [x.replace("title: T", 'title: "foo') if x == "title: T" else x
+                                                             for x in L[:-3]] + ['x: bar"'] + L[-3:],
+        "a plain title over two lines": lambda L: [x for y in L for x in ([y, "  continued"] if y == "title: T" else [y])],
+        "an explicit key": lambda L: [x.replace("relatedTo:", "? relatedTo\n:") for x in L],
+        "a comment between keys": lambda L: L[:3] + ["# a comment"] + L[3:],
+        "a blank line between keys": lambda L: L[:3] + [""] + L[3:],
+        "a comment inside relatedTo": lambda L: [x for y in L for x in ([y, "  # c"] if y == "relatedTo:" else [y])],
+        "CRLF": lambda L: [x + "\r" for x in L],
+        "a byte order mark": lambda L: ["\ufeff" + L[0]] + L[1:],
+        "a blank line first": lambda L: [""] + L,
+        "an anchor and alias": lambda L: [x.replace(f"  - id: {NOTE}", f"  - id: &a {NOTE}") for x in L] [:-3]
+        + ["alias: *a"] + L[-3:],
+        "a quoted relatedTo key": lambda L: [x.replace("relatedTo:", "'relatedTo':") for x in L],
+        "a flow list": lambda L: [x for x in L if not x.startswith(("  - id", "    type"))]
+        and [x.replace("relatedTo:", f"relatedTo: [{{id: {NOTE}, type: related-to}}]") for x in L
+             if not x.startswith(("  - id", "    type"))],
+        "a key given twice": lambda L: L[:2] + ["title: again"] + L[2:],
+        "a tab": lambda L: [x.replace("    type", "\t  type") for x in L],
+        "a language": lambda L: ["---yaml"] + L[1:],
+        "a space after relatedTo:": lambda L: [x.replace("relatedTo:", "relatedTo: ") for x in L],
+        "relatedTo nested under a key": lambda L: [("  " + x if x.startswith(("relatedTo:", "  - id", "    type")) else x)
+                                                  for x in L],
+        "an escaped id": lambda L: [x.replace(f"  - id: {NOTE}", '  - id: "' + NOTE.replace("-", "\\u002d", 1) + '"')
+                                    for x in L],
+        "a tagged id": lambda L: [x.replace(f"  - id: {NOTE}", f"  - id: !!str {NOTE}") for x in L],
+        "a vaultPath": lambda L: [x for y in L for x in ([y, "    vaultPath: /home/vscode/x/.mnemonic"]
+                                                          if y == "    type: related-to" else [y])],
+        "a doubled item": lambda L: [x for y in L for x in ([y, f"  - id: {NOTE}", "    type: related-to"]
+                                                             if y == "relatedTo:" else [y])],
+        "a merge key": lambda L: L[:2] + [f"<<: {{relatedTo: [{{id: {NOTE}, type: related-to}}]}}"] + L[2:],
+        "no closing line": lambda L: L[:-3],
+        "a colon in a plain title": lambda L: [x.replace("title: T", "title: T: colon") for x in L],
+        "a comment after a plain title": lambda L: [x.replace("title: T", "title: T # c") for x in L],
+    }
+    docs = []
+    relateds = [[NOTE], [other, NOTE], [NOTE, other], [other], []]
+    styles = ["plain", "single", "double", "folded", "literal"]
+    for related in relateds:
+        for style in styles:
+            docs.append((f"{style}/{len(related)}", "\n".join(base(related, style=style)).encode()))
+            for name, fn in perturb.items():
+                try:
+                    docs.append((f"{style}/{len(related)}/{name}", "\n".join(fn(base(related, style=style))).encode()))
+                except Exception:
+                    pass
+    for i in range(seed_count):
+        lines = base(rnd.choice(relateds), style=rnd.choice(styles))
+        names = rnd.sample(sorted(perturb), rnd.randint(2, 3))
+        try:
+            for name in names:
+                lines = perturb[name](lines)
+        except Exception:
+            continue
+        docs.append(("+".join(names), "\n".join(lines).encode()))
+    return docs
+
+
+class Mnemonic(unittest.TestCase):
+    """The relatedTo reading checked against mnemonic 1.0.0's own: its gray-matter and validateRelatedTo read each
+    note, and its writer writes the notes the tool must accept. Skipped without node and mnemonic 1.0.0."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not mnemonic_package():
+            raise unittest.SkipTest("node or mnemonic 1.0.0 is not installed")
+        cls.tool = load_tool()
+
+    def test_whole_documents(self):
+        docs = whole_documents()
+        readings = mnemonic("read", [d for _, d in docs])
+        refused = edited = 0
+        edits = []
+        for (name, doc), reading in zip(docs, readings):
+            names_it = "related" in reading and NOTE in reading["related"]
+            try:
+                spans, _ = self.tool.relations(doc, NOTE)
+            except self.tool.Unknown:
+                refused += 1
+                continue
+            self.assertEqual(bool(spans), names_it, (name, doc, reading))
+            if spans:
+                try:
+                    new = self.tool.drop_relation(doc, NOTE)
+                except self.tool.Unknown:
+                    refused += 1
+                    continue
+                edits.append((name, new, reading))
+        for (name, new, before), after in zip(edits, mnemonic("read", [e[1] for e in edits])):
+            edited += 1
+            self.assertNotIn("error", after, name)
+            self.assertEqual(after["related"], [r for r in before["related"] if r != NOTE], name)
+            self.assertEqual((after["data"], after["content"]), (before["data"], before["content"]), name)
+        self.assertGreater(refused, 100)
+        self.assertGreater(edited, 10)
+
+    def test_every_note_mnemonic_writes_is_read_and_edited_as_mnemonic_would_write_it(self):
+        rnd = random.Random(11)
+        titles = ["Plain title", "A: colon", "quote 'single'", 'quote "double"', "#hash", "- dash", "trailing space ",
+                  "long " * 30, "unicode é ü", "back\\slash", "tab\there", "? question", "[bracket]", "{brace}", "&amp",
+                  "*star", "!bang", "|pipe", ">gt", "%pct", "@at", "`tick`", "yes", "123", "null", f"names {NOTE}"]
+        others = ["a-00000001", "b-00000002", NOTE]
+        notes, expected = [], []
+        for i in range(300):
+            related = [{"id": rnd.choice(others), "type": rnd.choice(["related-to", "explains", "supersedes"])}
+                       for _ in range(rnd.randint(0, 4))]
+            for r in related:
+                if rnd.random() < 0.3:
+                    r["vaultPath"] = rnd.choice(["/home/vscode/x/.mnemonic", "/workspace/kaizen/memory/.mnemonic"])
+            data = {"title": rnd.choice(titles), "tags": rnd.sample(["observation", "project:kaizen", "a b", "x:y"],
+                                                                   rnd.randint(0, 3)),
+                    "lifecycle": "permanent", "createdAt": "2026-12-01T00:00:00.000Z",
+                    "updatedAt": "2026-12-02T00:00:00.000Z", "alwaysLoad": False,
+                    "project": "github-com-wyrd-company-memory", "projectName": "memory"}
+            if related:
+                data["relatedTo"] = related
+            data["memoryVersion"] = 1
+            content = rnd.choice(["body", f"body naming {NOTE}", "relatedTo:\n  - id: x"])
+            notes.append({"data": data, "content": content})
+            kept = [r for r in related if r["id"] != NOTE]
+            after = {k: v for k, v in data.items() if k != "relatedTo"}
+            if kept:
+                after = {k: v for k, v in data.items()}
+                after["relatedTo"] = kept
+            expected.append({"data": after, "content": content})
+        written = mnemonic("write", notes)
+        rewritten = mnemonic("write", expected)
+        for note_, doc, want in zip(notes, written, rewritten):
+            spans, _ = self.tool.relations(doc, NOTE)
+            names_it = any(r["id"] == NOTE for r in note_["data"].get("relatedTo", []))
+            self.assertEqual(bool(spans), names_it, doc)
+            if names_it:
+                self.assertEqual(self.tool.drop_relation(doc, NOTE), want, doc)
 
 
 class Pending(unittest.TestCase):
@@ -691,6 +970,28 @@ class Pending(unittest.TestCase):
             "unrelated note gaining an escaped relation": lambda w: w.write(w.store, {w.path("other-0000000d"): (
                 "---\ntitle: o\nrelatedTo:\n  - id: \"" + NOTE.replace("-", "\\u002d", 1) + "\"\n    type: related-to\n"
                 "---\nb\n").encode()}),
+            "mode change to the note": lambda w: os.chmod(os.path.join(w.store, w.path(NOTE)), 0o755),
+            "staged mode change to the note": lambda w: (os.chmod(os.path.join(w.store, w.path(NOTE)), 0o755),
+                                                         g(w.store, "add", "-f", w.path(NOTE))),
+            "mode change to a related note": lambda w: os.chmod(os.path.join(w.store, w.path(r1)), 0o755),
+            "staged mode change to a related note": lambda w: (os.chmod(os.path.join(w.store, w.path(r1)), 0o755),
+                                                               g(w.store, "add", "-f", w.path(r1))),
+            "unpublished mode change": lambda w: (os.chmod(os.path.join(w.store, w.path(r1)), 0o755),
+                                                  g(w.store, "commit", "-qam", "chmod")),
+            "intent to add in the other layout": lambda w: (w.write(w.store, {f"notes/{NOTE}.md": b""}),
+                                                            g(w.store, "add", "-f", "-N", f"notes/{NOTE}.md")),
+            "untracked note in the other layout": lambda w: w.write(w.store, {f"notes/{NOTE}.md": note(NOTE)}),
+            "staged rename away from a related note": lambda w: g(w.store, "mv", w.path(r1), w.path("moved-0000000f")),
+            "staged rename onto the note's path": lambda w: (g(w.store, "rm", "-q", w.path(NOTE)),
+                                                             g(w.store, "mv", w.path("other-0000000d"), w.path(NOTE))),
+            "unpublished rename away from a related note": lambda w: (
+                g(w.store, "mv", w.path(r1), w.path("moved-0000000f")), g(w.store, "commit", "-qm", "rename")),
+            "unpublished merge touching a related note": lambda w: (
+                g(w.store, "switch", "-qc", "side"),
+                w.store_commit({w.path(r1): note(r1, related=[NOTE], body="on a side branch")}),
+                g(w.store, "switch", "-q", BRANCH),
+                w.store_commit({w.path("own-00000001"): note("own-00000001")}),
+                g(w.store, "merge", "-q", "--no-ff", "-m", "merge", "side")),
         }
         for name, make in cases.items():
             with self.subTest(name):
@@ -701,6 +1002,24 @@ class Pending(unittest.TestCase):
                 self.assertRefused(w, code, reply, err, before, head)
                 self.assertGreater(reply["pending"], 0)
                 self.assertEqual(reply["count"], 0, "pending work is neutral to the count")
+
+    def test_an_edit_made_while_the_guard_answers(self):
+        # The store is read only after the guard acts, and again before the push: an edit made meanwhile refuses
+        w = basic()
+        before, head = w.tip(), g(w.store, "rev-parse", "HEAD")
+        edit = [sys.executable, "-I", "-c", "import sys; open(sys.argv[1], 'a').write('edited while the guard ran\\n')",
+                os.path.join(w.store, w.path(NOTE))]
+        code, reply, err = w.run(env={"GUARD_BEFORE": json.dumps(edit)})
+        self.assertRefused(w, code, reply, err, before, head)
+
+    def test_an_edit_made_while_the_commit_is_built(self):
+        w = basic()
+        before, head = w.tip(), g(w.store, "rev-parse", "HEAD")
+        edit = [sys.executable, "-I", "-c", "import sys; open(sys.argv[1], 'a').write('edited meanwhile\\n')",
+                os.path.join(w.store, w.path("related-one-0000000b"))]
+        w.faults_set([{"match": " commit-tree ", "action": "before", "run": edit}])
+        code, reply, err = w.run()
+        self.assertRefused(w, code, reply, err, before, head)
 
     def test_pending_work_elsewhere_does_not_refuse(self):
         w = basic()
@@ -844,6 +1163,18 @@ class Refusals(unittest.TestCase):
         self.assertRefused(w, code, reply, err, 11, 2, before)
         self.assertEqual(reply["category"], "store-incomplete")
 
+    def test_a_run_that_never_gets_the_lock_touches_nothing(self):
+        # Two runs of one order: the one waiting for the lock gives up and leaves the holder's fetch ref alone
+        w = basic()
+        ref = f"refs/memory-delete/{hashlib.sha256(w.key().encode()).hexdigest()[:20]}"
+        g(w.store, "update-ref", ref, w.tip())
+        import fcntl
+        with open(os.path.join(w.root, "memory-push.lock"), "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            code, reply, err = w.run()
+        self.assertEqual((code, reply["category"]), (11, "lock-held"), (reply, err))
+        self.assertEqual(g(w.store, "rev-parse", ref), w.tip())
+
     def test_invalid_input(self):
         w = basic()
         before = w.tip()
@@ -880,14 +1211,18 @@ class Contract(unittest.TestCase):
     D = "/srv/kaizen"
     C = "c" * 40
     F = "f" * 40
-    PR = re.compile(r"pull-request/[a-z0-9][a-z0-9._/-]*/[1-9]\d*")
+    # The pull-request key's pattern, as the records' schema states it (kaizen 51192b8,
+    # records/nightly-memory/schemas/common.schema.yml, `$defs.pull-request-key.pattern`), matched as jsonschema
+    # matches it (re.search). Written here from the schema, apart from the tool, which reads it from the commit.
+    SCHEMA_PR = r"^pull-request/[a-z0-9][a-z0-9-]*(/\S+)?/[1-9]\d*$"
+    PR = re.compile(SCHEMA_PR)
 
     @classmethod
     def rules(cls):
         def null(v): return v is None
         def text(v): return type(v) is str and v != ""
         def eq(x): return lambda v: type(v) is type(x) and v == x
-        def holds(v): return type(v) is list and len(v) > 0 and all(type(x) is str and cls.PR.fullmatch(x) for x in v)
+        def holds(v): return type(v) is list and len(v) > 0 and all(type(x) is str and cls.PR.search(x) for x in v)
         def unsettled(v): return type(v) is list and len(v) > 0 and all(
             type(x) is dict and set(x) == {"lesson", "why"} and text(x["lesson"]) and text(x["why"]) for x in v)
         def sha(v): return type(v) is str and re.fullmatch(r"[0-9a-f]{40}", v) is not None
@@ -948,6 +1283,9 @@ class Contract(unittest.TestCase):
 
     POOL = [None, True, False, 0, 1, 2, 3, 3.0, 10, 12, "", "w", "act", "found", "refuse", "invalid", "blob-changed",
             "kept-on-purpose", "superseded", "e" * 40, "f" * 40, "E" * 40, "e" * 39, [], ["pull-request/kaizen/1"],
+            ["pull-request/skill-review/review/SKILL.md/1"], ["pull-request/workspace-dotfiles/AGENTS.md/2"],
+            ["pull-request/kaizen/1", "pull-request/skills/a/B C.md/3"], ["pull-request/Kaizen/1"],
+            ["pull-request/kaizen/0"], ["pull-request/kaizen"], ["pull-request/kaizen/1 "], ["pull-request//1"],
             ["x"], [1], [{"lesson": "a#1", "why": "w"}], [{"lesson": "a#1"}], {}, {"dir": "/srv/kaizen", "commit": "c" * 40},
             {"dir": "/elsewhere", "commit": "c" * 40}, {"dir": "/srv/kaizen", "commit": "d" * 40},
             "delete/ws/proj/the-note-under-delete-0000000a/" + "b" * 40 + "/2026-12-06.1", "delete/other"]
@@ -979,7 +1317,7 @@ class Contract(unittest.TestCase):
         for code, reply, found in self.cases():
             n += 1
             want = self.expected(code, reply, found)
-            got = tool.classify(code, reply, Args, found)
+            got = tool.classify(code, reply, Args, found, self.PR)
             self.assertEqual(got, want, (code, reply, found))
         self.assertGreater(n, 5000)
 
@@ -989,7 +1327,7 @@ class Contract(unittest.TestCase):
         class Args:
             key, kaizen, commit = self.K, self.D, self.C
         for name, (code, reply) in self.valid().items():
-            self.assertEqual(tool.classify(code, reply, Args, None), name)
+            self.assertEqual(tool.classify(code, reply, Args, None, self.PR), name)
 
     def test_contradictory_acts_end_to_end(self):
         cases = {"act with a receipt (P0)": {"code": 0, "reply": {"receipt": "e" * 40}},
@@ -1028,6 +1366,75 @@ class Contract(unittest.TestCase):
         self.assertEqual((code, reply["category"]), (1, "guard-reply-outside-contract"), (reply, err))
 
 
+    def test_held_keys_the_records_allow(self):
+        for key in ("pull-request/skill-review/review/SKILL.md/1", "pull-request/workspace-dotfiles/AGENTS.md/2",
+                    "pull-request/kaizen/1"):
+            with self.subTest(key):
+                w = basic()
+                code, reply, err = w.run(env=w.guard_reply({"code": 11, "reply": {
+                    "decision": "refuse", "terminal": False, "step": 3, "holds": [key], "why": "held"}}))
+                self.assertEqual((code, reply["category"], reply["count"]), (11, "held-by-pull-request", 1), (reply, err))
+
+    def test_the_key_grammar_is_the_commits(self):
+        tool = load_tool()
+        w = basic()
+
+        class Args:
+            kaizen, commit = w.kaizen, w.commit
+        self.assertEqual(tool.pull_request_key_rule(Args).pattern, self.SCHEMA_PR)
+        # A commit whose schema says otherwise is followed, and one without the definition is a refusal
+        path = os.path.join(w.kaizen, "records/nightly-memory/schemas/common.schema.yml")
+        with open(path) as handle:
+            text = handle.read()
+        w.write(w.kaizen, {"records/nightly-memory/schemas/common.schema.yml":
+                           text.replace(self.SCHEMA_PR, "^pull-request/only-this/1$").encode()})
+        g(w.kaizen, "commit", "-qam", "narrower")
+        w.commit = g(w.kaizen, "rev-parse", "HEAD")
+        code, reply, err = w.run(env=w.guard_reply({"code": 11, "reply": {
+            "decision": "refuse", "step": 3, "holds": ["pull-request/kaizen/1"], "why": "held"}}))
+        self.assertEqual((code, reply["category"]), (1, "guard-reply-outside-contract"), (reply, err))
+        w.write(w.kaizen, {"records/nightly-memory/schemas/common.schema.yml": text.replace(
+            "  pull-request-key:", "  pull-request-key-renamed:").encode()})
+        g(w.kaizen, "commit", "-qam", "no definition")
+        w.commit = g(w.kaizen, "rev-parse", "HEAD")
+        code, reply, err = w.run(env=w.guard_reply({"code": 11, "reply": {
+            "decision": "refuse", "step": 3, "holds": ["pull-request/kaizen/1"], "why": "held"}}))
+        self.assertEqual((code, reply["category"]), (1, "kaizen-schema-unreadable"), (reply, err))
+
+    def test_a_reply_that_could_be_read_two_ways_is_not_read(self):
+        def text(w, extra_top="", extra_kaizen="", tail="", unsettled=None, decision="act", code=0):
+            reply = dict.fromkeys(REPLY_KEYS)
+            reply.update(key=w.key(), terminal=False, why="w", decision=decision)
+            body = json.dumps(reply)[1:-1].replace('"kaizen": null', "")
+            kaizen = '"kaizen": {"dir": %s, "commit": %s%s}' % (json.dumps(w.kaizen), json.dumps(w.commit), extra_kaizen)
+            if unsettled is not None:
+                body = body.replace('"unsettled": null', '"unsettled": ' + unsettled)
+            raw = "{" + extra_top + body.rstrip(", ") + ", " + kaizen + "}" + tail
+            return {"code": code, "raw": raw}
+        cases = {
+            "a repeated receipt": lambda w: text(w, extra_top='"receipt": "%s", ' % ("e" * 40)),
+            "a repeated decision": lambda w: text(w, extra_top='"decision": "refuse", '),
+            "a repeated member inside kaizen": lambda w: text(w, extra_kaizen=', "dir": "/elsewhere"'),
+            "a repeated member inside unsettled": lambda w: text(
+                w, decision="refuse", code=11,
+                unsettled='[{"lesson": "a#1", "why": "w", "why": "x"}]'),
+            "trailing text": lambda w: text(w, tail=' {"decision": "act"}'),
+            "NaN": lambda w: text(w, extra_top='"extra": NaN, '),
+        }
+        for name, make in cases.items():
+            with self.subTest(name):
+                w = basic()
+                before = w.tip()
+                code, reply, err = w.run(env=w.guard_reply(make(w)))
+                self.assertEqual((code, reply["step"], reply["category"]), (1, 3, "guard-reply-outside-contract"),
+                                 (reply, err))
+                self.assertEqual(w.tip(), before)
+        # The same text with no member repeated is an act
+        w = basic()
+        code, reply, err = w.run(env=w.guard_reply(text(w)))
+        self.assertEqual(code, 0, (reply, err))
+
+
 class Diagnostics(unittest.TestCase):
     """Replies and notices carry the step and a fixed category: no record value, note text or command output."""
 
@@ -1054,8 +1461,21 @@ class Diagnostics(unittest.TestCase):
                 make(w)
                 if name in ("note text",):
                     w.blob = w.remote_blob(NOTE)
-                w.run()
-                self.assertClean(w)
+                # Each run reads the note, its relations and the store, then ends in a counted refusal (no answer to
+                # the push), so the third reaches the notice with the marker in place; a pending note is neutral, so
+                # its count starts where a failed notice left it
+                if name == "pending note":
+                    count = os.path.join(w.state, "counts", hashlib.sha256(w.key().encode()).hexdigest() + ".json")
+                    os.makedirs(os.path.dirname(count))
+                    with open(count, "w") as handle:
+                        handle.write('{"count": 3, "notified": false}')
+                w.faults_set([{"match": " push --porcelain", "action": "fail", "times": 99,
+                               "message": f"fatal: {MARK}"}])
+                for _ in range(3):
+                    w.run(env={"MEMORY_DELETE_ATTEMPTS": "1"})
+                    self.assertClean(w)
+                if name in ("note text", "related note", "count file", "pending note"):
+                    self.assertEqual(len(w.notices()), 1, name)
         guard_replies = {
             "why": {"code": 11, "reply": {"decision": "refuse", "why": MARK}},
             "unsettled": {"code": 11, "reply": {"decision": "refuse", "step": 3, "why": MARK,
@@ -1143,7 +1563,9 @@ class Count(unittest.TestCase):
         damaged = ["[]", "not json", '{"count": "2", "notified": false}', '{"count": -1, "notified": false}',
                    '{"count": 0, "notified": true}', '{"count": 2, "notified": true}', '{"count": true, "notified": false}',
                    '{"count": 1}', '{"count": 1, "notified": false, "extra": 1}', '{"count": 1.0, "notified": false}',
-                   '{"count": 1, "notified": 0}']
+                   '{"count": 1, "notified": 0}', '{"count": 0, "count": 3, "notified": true}',
+                   '{"count": 3, "notified": true, "notified": false}', '{"count": NaN, "notified": false}',
+                   '{"count": 1, "notified": false} {"count": 5}']
         for text in damaged:
             with self.subTest(text=text):
                 w = basic()
@@ -1166,6 +1588,25 @@ class Count(unittest.TestCase):
             handle.write('{"count": 3, "notified": true}')
         reply = w.run(env=self.guard_replies(w, [self.REFUSE]))[1]
         self.assertEqual((reply["count"], reply.get("count-reset"), w.notices()), (4, None, []))
+
+    def test_a_guard_that_does_not_answer_in_time_adds_one(self):
+        w = basic()
+        counts = [w.run(env={"GUARD_SLEEP": "3", "MEMORY_DELETE_GUARD_TIMEOUT": "1"})[1] for _ in range(3)]
+        self.assertEqual([(r["category"], r["count"]) for r in counts],
+                         [("guard-timeout", 1), ("guard-timeout", 2), ("guard-timeout", 3)])
+        self.assertEqual(len(w.notices()), 1)
+
+    def test_a_failed_notice_is_tried_again_on_a_neutral_reply(self):
+        w = basic()
+        env = self.guard_replies(w, [self.REFUSE] * 3)
+        env["NOTIFY_FAIL"] = "1"
+        for _ in range(3):
+            reply = w.run(env=env)[1]
+        self.assertEqual((reply["count"], reply["notice"]), (3, "failed"))
+        w.write(w.store, {w.path(NOTE): note(NOTE, body="mid-write")})
+        reply = w.run()[1]
+        self.assertEqual((reply["category"], reply["count"], reply["notice"]), ("pending-work", 3, "sent"))
+        self.assertEqual(len(w.notices()), 1)
 
     def test_a_failed_notice_is_tried_again(self):
         w = basic()
@@ -1395,7 +1836,7 @@ class RealGuard(unittest.TestCase):
         if not cls.source:
             raise unittest.SkipTest("MEMORY_DELETE_KAIZEN is not set")
 
-    def kaizen(self, w, dispositions):
+    def kaizen(self, w, dispositions, files=None, pulls=None):
         repo = os.path.join(w.root, "kaizen-real")
         if not os.path.exists(repo):
             g(w.root, "clone", "-q", "--no-hardlinks", self.source, repo)
@@ -1403,13 +1844,90 @@ class RealGuard(unittest.TestCase):
         key = hashlib.sha256(f"{w.branch}:{NOTE}".encode()).hexdigest()[:12]
         for run, text in dispositions.items():
             w.write(repo, {f"records/nightly-memory/dispositions/n-{key}/{run}.yml": text.encode()})
+        w.write(repo, {path: text.encode() for path, text in (files or {}).items()})
         g(repo, "add", "-A")
         g(repo, "commit", "-qm", "test: dispositions")
         w.kaizen, w.commit = os.path.realpath(repo), g(repo, "rev-parse", "HEAD")
-        pulls = os.path.join(w.root, "pulls.json")
-        with open(pulls, "w") as handle:
-            json.dump({}, handle)
-        return pulls
+        path = os.path.join(w.root, "pulls.json")
+        with open(path, "w") as handle:
+            json.dump(pulls or {}, handle)
+        return path
+
+    def head(self, w, run, judgement="delete", extra_verdict=()):
+        key = hashlib.sha256(f"{w.branch}:{NOTE}".encode()).hexdigest()[:12]
+        return [
+            "note:", f"  key: n-{key}", f"  branch: {w.branch}", f"  id: {NOTE}", f"  path: {w.path(NOTE)}",
+            f"  blob: {w.blob}", f"run: {run}", f"night: {run.split('.')[0]}", "verdict:", f"  id: {NOTE}",
+            f"  branch: {w.branch}", f"  path: {w.path(NOTE)}", f"  blob: {w.blob}", f"  judgement: {judgement}",
+            *extra_verdict, "  misfiled: false", "  fix-failed: false", "  related: []", "  confidence: high",
+            "  reason: The advice in this test note is no longer true.", "  lessons:", f"    - {NOTE}#1"]
+
+    DROP = [f"  - id: {NOTE}#1", "    state: drop", "    evidence:", "      - part: The advice in this test note",
+            "        source: verdict", "        quote: no longer true"]
+
+    def test_held_by_a_pull_request_whose_key_names_a_file(self):
+        # The records allow a file in a pull-request key, capitals and all; the real guard answers held, exit 11
+        w = basic()
+        text = "\n".join(self.head(w, RUN) + ["lessons:", *self.DROP, "intents:", "  - kind: pull-request",
+                                               "    key: pull-request/skill-review/review/SKILL.md/1",
+                                               "  - kind: delete", f"    key: {w.key()}"]) + "\n"
+        pulls = self.kaizen(w, {RUN: text})
+        code, reply, err = self.run_real(w, pulls)
+        self.assertEqual((code, reply["category"], reply["count"]), (11, "held-by-pull-request", 1), (reply, err))
+
+    def test_a_lesson_not_settled(self):
+        # A convert verdict whose pull request closed without merging: nothing holds the note, its lesson is not
+        # settled
+        w = basic()
+        vetting = "records/nightly-memory/2026-12-06/vetting/kaizen.yml"
+        url = "https://github.com/wyrd-company/kaizen/pull/101"
+        change = "Say in the catalog README that each entry names its checkout folder."
+        text = "\n".join(self.head(w, RUN, "convert", ["  target: kaizen", f"  change: {change}"]) + [
+            "  context: []", "lessons:", f"  - id: {NOTE}#1", "    target: kaizen", "    state: adopt",
+            f"    vetting: {vetting}", "    intent: pull-request/kaizen/1", "intents:", "  - kind: pull-request",
+            "    key: pull-request/kaizen/1", "    states:", "      - state: sent", "        at: 2026-12-06T03:40:00-08:00",
+            "      - state: done", "        at: 2026-12-06T04:10:00-08:00", "        receipt:",
+            "          thread: 5a0c6f2e-1d3b-4c8a-9e7f-2b4d6a8c0e1f", f"          pull-request: {url}",
+            "      - state: ended", "        at: 2026-12-07T03:05:00-08:00", "        outcome: closed",
+            "  - kind: delete", f"    key: {w.key()}"]) + "\n"
+        vet = "\n".join(["target: kaizen", "base:", "  repository: wyrd-company/kaizen",
+                         "  commit: 010cb11ffecbbfa4330e37ef6a5a86c09389425a", "lessons:", f"  - lesson: {NOTE}#1",
+                         f"    change: {change}", "    decision: adopt",
+                         "    reason: Two separate threads looked for the checkout in the wrong folder.", "    edits: [0]",
+                         "edits:", "  - file: catalog/README.md", "    kind: add", "    where: The field table",
+                         "    text: 'A line.'", "    lines: 1", "    reason: Says where the checkout is.", "files:",
+                         "  - file: catalog/README.md", "    before: 40"]) + "\n"
+        pulls = self.kaizen(w, {RUN: text}, files={vetting: vet},
+                            pulls={url: {"state": "closed", "author": "wyrd-claude[bot]", "reviews": []}})
+        code, reply, err = self.run_real(w, pulls)
+        self.assertEqual((code, reply["category"], reply["count"]), (11, "lesson-not-settled", 1), (reply, err))
+
+    def test_sent_and_awaiting_its_receipt(self):
+        w = basic()
+        text = "\n".join(self.head(w, RUN) + ["lessons:", *self.DROP, "intents:", "  - kind: delete",
+                                               f"    key: {w.key()}", "    states:", "      - state: sent",
+                                               "        at: 2026-12-06T05:00:00-08:00"]) + "\n"
+        pulls = self.kaizen(w, {RUN: text})
+        code, reply, err = self.run_real(w, pulls)
+        self.assertEqual((code, reply["category"], reply["count"]), (11, "sent-awaiting-receipt", 1), (reply, err))
+
+    def test_a_refusal_the_records_hold(self):
+        w = basic()
+        text = "\n".join(self.head(w, RUN) + ["lessons:", *self.DROP, "intents:", "  - kind: delete",
+                                               f"    key: {w.key()}", "    states:", "      - state: refused",
+                                               "        at: 2026-12-06T05:00:00-08:00", "        step: 2", "        refusal: blob-changed",
+                                               "        reason: The note changed after its verdict."]) + "\n"
+        pulls = self.kaizen(w, {RUN: text})
+        code, reply, err = self.run_real(w, pulls)
+        self.assertEqual((code, reply["category"], reply["step"]), (12, "blob-changed", 2), (reply, err))
+
+    def test_the_key_grammar_is_read_from_the_real_schema(self):
+        w = basic()
+        self.kaizen(w, {RUN: self.disposition(w, RUN)})
+
+        class Args:
+            kaizen, commit = w.kaizen, w.commit
+        self.assertEqual(load_tool().pull_request_key_rule(Args).pattern, Contract.SCHEMA_PR)
 
     @staticmethod
     def disposition(w, run, judgement="delete", kept=False, evidence=None):

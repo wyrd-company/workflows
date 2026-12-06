@@ -5,7 +5,8 @@ By default it answers as lifecycle.py does for a note with one settled dispositi
 refused for good at step 2 (blob-changed) when --head-blob is not the key's blob, and act otherwise. GUARD_REPLY
 names a JSON file that overrides it: {"code": N, "reply": {...}} merges into the reply, {"raw": "text", "code": N}
 prints text as it is. GUARD_REPLIES names a JSON list used one per call instead. Each call is logged, as JSON, to
-GUARD_LOG."""
+GUARD_LOG. GUARD_BEFORE is a JSON command it runs before it answers (a writer changing the store while the guard
+works); GUARD_SLEEP, seconds it waits first."""
 import json
 import os
 import sys
@@ -20,6 +21,10 @@ i = 2
 while i < len(args):
     opts[args[i]] = args[i + 1]
     i += 2
+if os.environ.get("GUARD_SLEEP"):
+    __import__("time").sleep(float(os.environ["GUARD_SLEEP"]))
+if os.environ.get("GUARD_BEFORE"):
+    __import__("subprocess").run(json.loads(os.environ["GUARD_BEFORE"]), check=True)
 if os.environ.get("GUARD_LOG"):
     with open(os.environ["GUARD_LOG"], "a") as log:
         log.write(json.dumps({"key": key, **opts}) + "\n")

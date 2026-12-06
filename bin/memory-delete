@@ -14,19 +14,24 @@ exactly one must have <branch> checked out. --pulls is passed to lifecycle.py (t
 
 The steps (wyrd-company/kaizen docs/technical-designs/nightly-memory-processing.yml, `deletes`):
   1. Takes the lock memory-push takes, so it never runs during a push of that store.
-  2. Fetches the branch into a ref of its own, looks for a commit on it that carries
-     `Kaizen-Action: KEY` (the delete's receipt), and reads the note at the fetched head by walking
-     the exact path at both layouts, notes/<id>.md and .mnemonic/notes/<id>.md: absent only when
-     every walk ends at a missing entry, and anything but a regular file is a refusal.
+  2. Fetches the branch from the remote's one fetch URL into a ref of its own, looks for a commit on
+     it that carries `Kaizen-Action: KEY` (the delete's receipt), and reads the note at the fetched
+     head by walking the exact path at both layouts, notes/<id>.md and .mnemonic/notes/<id>.md:
+     absent only when every walk ends at a missing entry, and anything but a regular file is a
+     refusal. That is all it reads before the guard answers.
   3. Asks `lifecycle.py may-delete` at --commit whether it may delete, and holds its reply to the
      guard's contract (task 15's README, Lifecycle), one contract per decision (GUARD_CONTRACT):
-     every key present, each value of its type, the ones that must be null null, the checkout
-     and commit it was asked about, the allowed step, and the receipt it was given. A reply
-     outside it is a tool error, before anything is built or pushed.
-  4. Refuses while an unpublished commit or an uncommitted change in the store touches the note
-     or a note whose relatedTo names it, or names the note. Uncommitted changes are found by
-     comparing each note file's bytes with its index and HEAD blobs, not from `git status`, so
-     index bits that hide a change (assume-unchanged, skip-worktree) cannot hide it.
+     every key present once and no other (a member repeated at any depth is outside it), each
+     value of its type, the ones that must be null null, the checkout and commit it was asked
+     about, the allowed step, the receipt it was given, and each `holds` key of the grammar the
+     Kaizen commit's schema gives (`pull-request-key`). A reply outside it is a tool error,
+     before anything is built or pushed.
+  4. Only after the guard acts: reads every note that names the note (RELATED), and refuses while
+     an unpublished commit or an uncommitted change in the store touches the note or a note whose
+     relatedTo names it, or names the note. Uncommitted changes are found by comparing each note
+     file's mode and bytes with its index and HEAD entries, not from `git status`, so a mode-only
+     change counts and index bits that hide a change (assume-unchanged, skip-worktree) cannot hide
+     it. The store is read once more just before the push.
   5. Builds the delete commit from the fetched head's raw objects, with a temporary index and
      commit-tree, not a checked-out worktree: no filter, attribute or sparse rule can change a
      byte, and a killed run leaves nothing registered in the store. It removes the note and each
@@ -34,26 +39,29 @@ The steps (wyrd-company/kaizen docs/technical-designs/nightly-memory-processing.
      by byte offsets in the one form mnemonic writes (RELATED below); every other byte is kept.
      Subject `forget: <title>`; trailers Kaizen-Delete, Kaizen-Run (the key's run, ruling R144)
      and Kaizen-Action.
-  6. Pushes that one commit to that one ref with a lease on the parent it was built on, so the
-     push lands only if the branch is still at the head the guard judged (removed, rewound and
-     advanced alike are refused), never forced, and never with tags. It reads the branch back on
+  6. Pushes that one commit to that one ref, at the URL it fetched from, with a lease on the
+     parent it was built on, so the push lands only if the branch is still at the head the guard
+     judged (removed, rewound and advanced alike are refused), never forced, and never with tags.
+     A remote whose push URLs differ from its one fetch URL is not pushed from at all. It reads the branch back on
      GitHub before it counts the delete done. When GitHub refuses because the branch moved, it
      starts again from step 2, up to MEMORY_DELETE_ATTEMPTS times. A push whose outcome is
      unknown is settled by the next attempt's receipt lookup, never taken as done.
   7. Brings the store's branch up to the new head as memory-push does: the store's own commits
      are rebased onto it in a throwaway worktree, the work tree is moved with a two-way
      read-tree that keeps every uncommitted file, and the branch is moved only if it is still
-     where it was. It pushes none of the store's own commits; memory-push does that. A bare
-     mirror's branch is moved to the new head only if it is still at the head the tool read.
+     where it was. It pushes none of the store's own commits; memory-push does that. The tracking
+     ref (a mirror's branch itself) is moved to the new head only from a commit below it.
      Step 7 never changes the result: a store it could not move is reported in `store-update`,
      and memory-push's next run moves it.
 
-RELATED: a note names the deleted note when its front matter's relatedTo lists it. mnemonic
-writes relatedTo in one form, a block list whose items are `  - id: <id>`, `    type: <type>` and
-an optional `    vaultPath: <path>`, each a plain scalar, lines ending in \\n. A note whose front
-matter holds no backslash, no YAML tag and no copy of the note id cannot name it. Any other note
-must parse as that exact form, with only plain top-level keys, each once; one that does not is a
-refusal (step 2, related-form-unknown) and nothing is changed.
+RELATED: a note names the deleted note when mnemonic 1.0.0 reads it so: gray-matter's front matter,
+its relatedTo list. A front matter that holds no backslash, no YAML tag and no copy of the note id
+cannot name it. Any other must be made only of the lines mnemonic's writer (js-yaml) writes: a
+plain key with a one-line plain or quoted scalar, a plain key with a block list of such scalars
+indented two spaces, a plain key with a block scalar indented two spaces, and relatedTo as a block
+list whose items are `  - id: <id>`, `    type: <type>` and an optional `    vaultPath: <path>`,
+each plain; every key once, every line ending in \\n. A note in any other form is a refusal (step
+5, related-form-unknown) and nothing is changed.
 
 It prints one JSON object and exits with its decision's code:
   0  deleted   the delete commit is pushed and read back (`commit`)
@@ -62,19 +70,21 @@ It prints one JSON object and exits with its decision's code:
   12 refuse    refused for good (`terminal` true): `refusal` is blob-changed, kept-on-purpose or superseded
   2  invalid   the input, or a record the guard rests on, does not hold
   1  error     a tool error: nothing was pushed by this run
-Every reply names the `step` and a fixed `category` (CATEGORIES); it never carries a record's
-values, a note's text or a command's output, and neither does the notice. Any other exit, or
-output that is not one JSON object, is a tool error.
+Every reply names the `step` and a fixed `category` (CATEGORIES), and for a git command that
+failed its subcommand (`git`) and exit code (`exit`); it never carries a record's values, a note's
+text or a command's output, and neither does the notice. Any other exit, or output that is not
+one JSON object, is a tool error.
 
 Three-strike notice (ruling R143, from R32): each order keeps a count under the state folder.
   adds one     the guard's exit 11, and the tool's own not-knowable outcomes: fetch failed, push
-               outcome unknown, shallow or partial store, lock wait timed out, and step 6's branch
-               still moving after its attempts
+               outcome unknown, shallow or partial store, lock wait timed out, the guard not
+               answering in time, and step 6's branch still moving after its attempts
   neutral      step 4's pending-work refusal: it neither adds one nor ends the count
   ends it      every other reply: deleted, found, a final refusal, invalid, error
 When the count reaches three it sends one notice with notify-send; the order stays open and is
-tried again each hour. A notice that fails is tried again on the next counted reply. A count file
-that is not exactly {"count": n >= 0, "notified": bool}, or says notified below three, is damaged:
+tried again each hour. A notice that fails is tried again on the next reply that does not end the
+count, counted or neutral. A count file that is not exactly {"count": n >= 0, "notified": bool},
+with no member repeated, or that says notified below three, is damaged:
 it is reset to {"count": 0, "notified": false} before this reply is counted, and the reply says
 `count-reset`.
 
@@ -123,8 +133,8 @@ CATEGORIES = {
     "store-not-a-mirror": None, "no-single-store": None, "store-layout-unsupported": 4,
     "lock-held": 1,
     "fetch-failed": 2, "store-incomplete": 2, "store-read-failed": 2, "note-path-not-a-file": 2,
-    "note-at-both-paths": 2, "notes-entry-not-a-file": 2, "related-form-unknown": 2,
-    "guard-not-found": 3, "guard-timeout": 3, "guard-reply-outside-contract": 3, "guard-invalid": 3,
+    "note-at-both-paths": 2, "notes-entry-not-a-file": 5, "related-form-unknown": 5,
+    "guard-not-found": 3, "guard-timeout": 3, "kaizen-schema-unreadable": 3, "store-push-url-differs": None, "guard-reply-outside-contract": 3, "guard-invalid": 3,
     "held-by-pull-request": 3, "lesson-not-settled": 3, "copies-disagree": 3, "sent-awaiting-receipt": 3,
     "guard-not-knowable": 3, "blob-changed": 2, "kept-on-purpose": 3, "superseded": 3,
     "pending-work": 4,
@@ -166,18 +176,26 @@ GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true", "GIT_NO_REPLACE_OBJ
            "LC_ALL": "C", "GIT_OPTIONAL_LOCKS": "0", "GIT_LITERAL_PATHSPECS": "1"}
 
 
+def subcommand(args):
+    """The git subcommand of an argument list, past any `-c name=value`: named in a reply, never its output."""
+    rest = list(args)
+    while rest[:1] == ["-c"]:
+        rest = rest[2:]
+    return rest[0] if rest else None
+
+
 def git(cwd, *args, data=None, env=None, timeout=None, check=True, step=2, category="store-read-failed"):
     """Run git in cwd. Returns (code, stdout bytes, stderr text). With check, a nonzero exit raises Stop(error)
-    with the category given; git's own words never reach a reply."""
+    with the category given and the subcommand that failed; git's own words never reach a reply."""
     full = dict(os.environ, **GIT_ENV, **(env or {}))
     try:
         proc = subprocess.run(["git", "-C", cwd, *args], input=data, capture_output=True, env=full, timeout=timeout)
     except subprocess.TimeoutExpired:
         if check:
-            raise Stop("error", step, category)
+            raise Stop("error", step, category, git=subcommand(args), exit=None)
         return 124, b"", "timed out"
     if check and proc.returncode != 0:
-        raise Stop("error", step, category)
+        raise Stop("error", step, category, git=subcommand(args), exit=proc.returncode)
     return proc.returncode, proc.stdout, proc.stderr.decode("utf-8", "replace")
 
 
@@ -219,6 +237,15 @@ class Store:
             if not remote or remote == "." or merge != f"refs/heads/{branch}":
                 raise Stop("invalid", None, "store-not-tracking")
             self.remote, self.tracking, self.local = remote, f"refs/remotes/{remote}/{branch}", f"refs/heads/{branch}"
+        # Fetch, look up, push and read back all go to the one URL the remote fetches from; a remote whose push URLs
+        # differ from it (pushurl, pushInsteadOf, several URLs) is a store this tool does not push from
+        code, data, _ = git(path, "remote", "get-url", "--all", self.remote, check=False)
+        fetch_urls = data.decode("utf-8", "surrogateescape").splitlines()
+        code_push, data, _ = git(path, "remote", "get-url", "--push", "--all", self.remote, check=False)
+        push_urls = data.decode("utf-8", "surrogateescape").splitlines()
+        if code or code_push or len(fetch_urls) != 1 or push_urls != fetch_urls:
+            raise Stop("error", None, "store-push-url-differs")
+        self.url = fetch_urls[0]
 
     def complete(self):
         """A shallow or partial store cannot prove a receipt absent or read every note (R143: not knowable)."""
@@ -322,10 +349,14 @@ def read_blobs(store, oids):
 
 # -- notes -------------------------------------------------------------------------------------------------------
 
-PLAIN_KEY = re.compile(rb"([A-Za-z_][A-Za-z0-9_-]*):(?: |$)")
+KEY_LINE = re.compile(rb"([A-Za-z_][A-Za-z0-9_]*):(?: (.*))?")
 ITEM_ID = re.compile(rb"  - id: ([a-z0-9][a-z0-9-]*)")
 ITEM_TYPE = re.compile(rb"    type: ([a-z][a-z-]*)")
 ITEM_VAULT = re.compile(rb"    vaultPath: /[A-Za-z0-9/._~+@=-]*")
+BLOCK_SCALAR = re.compile(rb"[>|][1-9]?[-+]?")
+PLAIN = re.compile(rb"[^\s'\"\[\]{}&*!|>%@`#,?:\-][^\n\r]*")
+SINGLE = re.compile(rb"'(?:[^'\n\r]|'')*'")
+DOUBLE = re.compile(rb'"(?:[^"\\\n\r]|\\[^\n\r])*"')
 TAG = re.compile(rb"(?:^|[\s\[{,:-])!")
 
 
@@ -348,9 +379,23 @@ def front_matter(data):
     return nl + 1, (close if close != -1 else len(data))
 
 
+def one_line_scalar(value):
+    """A value mnemonic's writer (js-yaml) puts on one line: a plain scalar, a quoted one closed on its line, or an
+    empty list or mapping."""
+    if SINGLE.fullmatch(value) or DOUBLE.fullmatch(value) or value in (b"[]", b"{}"):
+        return True
+    return PLAIN.fullmatch(value) is not None and b": " not in value and b" #" not in value \
+        and not value.endswith(b":") and value == value.rstrip()
+
+
 def relations(data, note_id):
-    """The byte ranges of the relatedTo items naming note_id, and of the whole field: ([(a, b)], (a, b)) for a note
-    in mnemonic's exact form, ([], None) for one that cannot name it. Raises Unknown otherwise."""
+    """The byte ranges of the relatedTo items naming note_id, and of the whole field: ([(a, b)], (a, b, n)) for a
+    note mnemonic's writer could have written, ([], None) for one that cannot name it. Raises Unknown otherwise.
+
+    A front matter that holds no backslash, no tag and no copy of the id cannot name the note: no YAML reading of it
+    yields the id. Any other must be made only of the lines mnemonic writes (RELATED): a plain key with a one-line
+    scalar, a plain key with a block list of one-line scalars, a plain key with a block scalar indented two spaces,
+    and relatedTo's items; each key once. Anything else is a refusal, so no reading of it is ever guessed."""
     span = front_matter(data)
     if span is None:
         return [], None
@@ -362,48 +407,49 @@ def relations(data, note_id):
     for line in region.split(b"\n"):
         lines.append((at, line))
         at += len(line) + 1
-    seen, found, field = set(), [], None
-    i = 0
-    while i < len(lines):
+    n, seen, field, i = len(lines), set(), None, 0
+    while i < n:
         at, line = lines[i]
-        if line == b"" or line.startswith(b"#") or line.startswith(b" ") or line.startswith(b"- ") or line == b"-":
-            i += 1
-            continue
-        m = PLAIN_KEY.match(line)
+        m = KEY_LINE.fullmatch(line)
         if not m:
-            raise Unknown("a top-level line that is not a plain key")
-        name = m[1]
+            raise Unknown("a line that is not one of mnemonic's")
+        name, value = m[1], m[2]
         if name in seen:
             raise Unknown("a key given twice")
         seen.add(name)
-        if name != b"relatedTo":
-            i += 1
-            continue
-        if line != b"relatedTo:":
-            raise Unknown("relatedTo is not a block list")
-        j, items = i + 1, []
-        while j < len(lines) and lines[j][1].startswith(b" "):
-            if not ITEM_ID.fullmatch(lines[j][1]) or j + 1 >= len(lines) or not ITEM_TYPE.fullmatch(lines[j + 1][1]):
-                raise Unknown("a relatedTo item that is not mnemonic's")
-            k = j + 2
-            if k < len(lines) and lines[k][1].startswith(b"    vaultPath:"):
-                if not ITEM_VAULT.fullmatch(lines[k][1]):
-                    raise Unknown("a vaultPath that is not plain")
-                k += 1
-            item_end = lines[k][0] if k < len(lines) else end + 1
-            items.append((ITEM_ID.fullmatch(lines[j][1])[1].decode(), lines[j][0], item_end))
-            j = k
-        if not items:
-            raise Unknown("relatedTo has no items")
-        field_end = lines[j][0] if j < len(lines) else end + 1
-        # Up to the next key, only blank lines and comments: a later indented or dashed line would still be the
-        # field's (YAML lets a block list run on past them)
-        k = j
-        while k < len(lines) and (lines[k][1] == b"" or lines[k][1].startswith(b"#")):
-            k += 1
-        if k < len(lines) and not PLAIN_KEY.match(lines[k][1]):
-            raise Unknown("lines after relatedTo that may still be its items")
-        field = (at, field_end, items)
+        j = i + 1
+        if name == b"relatedTo":
+            if value is not None:
+                raise Unknown("relatedTo is not a block list")
+            items = []
+            while j < n and lines[j][1].startswith(b" "):
+                if not ITEM_ID.fullmatch(lines[j][1]) or j + 1 >= n or not ITEM_TYPE.fullmatch(lines[j + 1][1]):
+                    raise Unknown("a relatedTo item that is not mnemonic's")
+                k = j + 2
+                if k < n and lines[k][1].startswith(b"    vaultPath:"):
+                    if not ITEM_VAULT.fullmatch(lines[k][1]):
+                        raise Unknown("a vaultPath that is not plain")
+                    k += 1
+                item_end = lines[k][0] if k < n else end + 1
+                items.append((ITEM_ID.fullmatch(lines[j][1])[1].decode(), lines[j][0], item_end))
+                j = k
+            if not items:
+                raise Unknown("relatedTo has no items")
+            field = (at, lines[j][0] if j < n else end + 1, items)
+        elif value is None:
+            while j < n and lines[j][1].startswith(b"  - "):
+                if not one_line_scalar(lines[j][1][4:]):
+                    raise Unknown("a list item that is not one of mnemonic's")
+                j += 1
+            if j == i + 1:
+                raise Unknown("a key with no value")
+        elif BLOCK_SCALAR.fullmatch(value):
+            while j < n and (lines[j][1] == b"" or lines[j][1].startswith(b"  ")):
+                j += 1
+            if j == i + 1:
+                raise Unknown("an empty block scalar")
+        elif not one_line_scalar(value):
+            raise Unknown("a value that is not one of mnemonic's")
         i = j
     if field is None:
         return [], None
@@ -419,13 +465,15 @@ def drop_relation(data, note_id):
         return None
     at, field_end, count = field
     if len(spans) == count:
-        return data[:at] + data[field_end:]
-    out_, last = [], 0
-    for a, b in spans:
-        out_.append(data[last:a])
-        last = b
-    out_.append(data[last:])
-    return b"".join(out_)
+        new = data[:at] + data[field_end:]
+    else:
+        parts, last = [], 0
+        for a, b in spans:
+            parts.append(data[last:a])
+            last = b
+        parts.append(data[last:])
+        new = b"".join(parts)
+    return new
 
 
 def names(data, note_id):
@@ -480,10 +528,70 @@ def title_of(data):
 
 # -- the guard ---------------------------------------------------------------------------------------------------
 
+class Duplicate(ValueError):
+    pass
+
+
+def strict_json(text):
+    """JSON decoded only when it is one value with no member repeated at any depth and no NaN or Infinity: a reply
+    or a count that could be read two ways is never read at all."""
+    def pairs(items):
+        out_ = {}
+        for name, value in items:
+            if name in out_:
+                raise Duplicate(name)
+            out_[name] = value
+        return out_
+
+    def constant(name):
+        raise ValueError(name)
+
+    return json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
+
+
+def schema_pattern(text, name):
+    """The `pattern` of one definition in a schema written as YAML, read from its own lines: the definition's key at
+    two spaces, then `    pattern: <plain, 'single' or "double" quoted scalar>`. None when it is not there in that
+    form."""
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        if line.rstrip() != f"  {name}:":
+            continue
+        for more in lines[i + 1:]:
+            if more.strip() and not more.startswith("    "):
+                return None
+            m = re.fullmatch(r"    pattern: (.+)", more.rstrip())
+            if m:
+                value = m[1]
+                if value.startswith("'"):
+                    return value[1:-1].replace("''", "'") if re.fullmatch(r"'(?:[^']|'')*'", value) else None
+                if value.startswith('"'):
+                    try:
+                        return json.loads(value)
+                    except ValueError:
+                        return None
+                return value
+        return None
+    return None
+
+
+def pull_request_key_rule(args):
+    """The pull-request key grammar of the records the guard read: `$defs.pull-request-key.pattern` of
+    records/nightly-memory/schemas/common.schema.yml at the Kaizen commit, matched as the records' checker does
+    (jsonschema: re.search). The tool keeps no copy of it."""
+    code, data, _ = git(args.kaizen, "cat-file", "blob", f"{args.commit}:records/nightly-memory/schemas/common.schema.yml",
+                        check=False)
+    if code != 0:
+        return None
+    pattern = schema_pattern(data.decode("utf-8", "replace"), "pull-request-key")
+    try:
+        return re.compile(pattern) if pattern else None
+    except re.error:
+        return None
+
 REPLY_KEYS = ("decision", "key", "terminal", "step", "refusal", "why", "holds", "unsettled", "receipt", "ends", "path",
               "later", "ref", "tip", "conflict", "owed", "unknown", "kaizen")
 ALWAYS_NULL = ("ends", "path", "later", "ref", "tip", "owed", "unknown")
-PR_KEY = re.compile(r"pull-request/[a-z0-9][a-z0-9._/-]*/[1-9]\d*")
 
 
 def null(v):
@@ -502,8 +610,11 @@ def text_(v):
     return type(v) is str and v != ""
 
 
-def holds_list(v):
-    return type(v) is list and len(v) > 0 and all(type(x) is str and PR_KEY.fullmatch(x) is not None for x in v)
+def holds_list(rule):
+    def check(v):
+        return rule is not None and type(v) is list and len(v) > 0 \
+            and all(type(x) is str and rule.search(x) is not None for x in v)
+    return check
 
 
 def unsettled_list(v):
@@ -530,7 +641,7 @@ GUARD_CONTRACT = {
     "found": (10, {"decision": exactly("found"), "terminal": is_false, "step": null, "refusal": null, "why": text_,
                    "holds": null, "unsettled": null, "receipt": receipt_, "conflict": null}),
     "held-by-pull-request": (11, {"decision": exactly("refuse"), "terminal": is_false, "step": exactly(3),
-                                  "refusal": null, "why": text_, "holds": holds_list, "unsettled": null,
+                                  "refusal": null, "why": text_, "holds": "holds", "unsettled": null,
                                   "receipt": null, "conflict": null}),
     "lesson-not-settled": (11, {"decision": exactly("refuse"), "terminal": is_false, "step": exactly(3),
                                 "refusal": null, "why": text_, "holds": null, "unsettled": unsettled_list,
@@ -550,9 +661,10 @@ GUARD_CONTRACT = {
 }
 
 
-def classify(code, reply, args, found):
+def classify(code, reply, args, found, pr_key=None):
     """The one contract the guard's exit code and reply meet exactly, or None. Every key must be present, nothing
-    else, each rule must hold, and the reply must be about this key, checkout and commit."""
+    else, each rule must hold, and the reply must be about this key, checkout and commit. pr_key: the compiled
+    pull-request key grammar that each `holds` item must meet (pull_request_key_rule)."""
     if type(code) is not int or not isinstance(reply, dict) or set(reply) != set(REPLY_KEYS):
         return None
     if reply["key"] != args.key or not isinstance(reply["kaizen"], dict) \
@@ -565,7 +677,7 @@ def classify(code, reply, args, found):
         if exit_code != code:
             continue
         try:
-            if all(rule(reply[k]) is True for k, rule in rules.items()):
+            if all((holds_list(pr_key) if rule == "holds" else rule)(reply[k]) is True for k, rule in rules.items()):
                 matches.append(name)
         except Exception:
             continue
@@ -595,10 +707,15 @@ def guard(args, head_blob, found):
     except subprocess.TimeoutExpired:
         raise Stop("recoverable", 3, "guard-timeout")
     try:
-        reply = json.loads(proc.stdout.decode("utf-8"))
+        reply = strict_json(proc.stdout.decode("utf-8"))
     except ValueError:
         reply = None
-    name = classify(proc.returncode, reply, args, found)
+    pr_key = None
+    if isinstance(reply, dict) and reply.get("holds") is not None:
+        pr_key = pull_request_key_rule(args)
+        if pr_key is None:
+            raise Stop("error", 3, "kaizen-schema-unreadable")
+    name = classify(proc.returncode, reply, args, found, pr_key)
     if name is None:
         raise Stop("error", 3, "guard-reply-outside-contract")
     return proc.returncode, name, (reply["receipt"] if name == "found" else None)
@@ -608,16 +725,14 @@ def guard(args, head_blob, found):
 
 def fetch(store, timeout):
     """Step 2's fetch: the branch's tip on GitHub, into the tool's own ref. None when the branch is not on GitHub."""
-    code, _, _ = git(store.path, "ls-remote", "--exit-code", "--refs", store.remote, f"refs/heads/{store.branch}",
+    code, _, _ = git(store.path, "ls-remote", "--exit-code", "--refs", store.url, f"refs/heads/{store.branch}",
                      timeout=timeout, check=False)
     if code == 2:
         return None
     if code != 0:
         raise Stop("recoverable", 2, "fetch-failed")
-    mirror = ["-c", f"remote.{store.remote}.mirror=false"] if store.bare else []
-    code, _, _ = git(store.path, *mirror, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
-                     "--no-recurse-submodules", store.remote, f"+refs/heads/{store.branch}:{store.fetched}",
-                     timeout=timeout, check=False)
+    code, _, _ = git(store.path, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+                     store.url, f"+refs/heads/{store.branch}:{store.fetched}", timeout=timeout, check=False)
     if code != 0:
         raise Stop("recoverable", 2, "fetch-failed")
     return out(store.path, "rev-parse", "--verify", f"{store.fetched}^{{commit}}")
@@ -636,13 +751,13 @@ def receipt(store, tip, key):
     return None
 
 
-def plan(store, tip, note_id):
-    """Read the note and every note that names it at the tip: (path, head blob, title, {path: (mode, new bytes)}).
-    Everything is read before anything is decided."""
+def locate(store, tip, note_id):
+    """Step 2's read of the note, all the guard needs: (path, head blob, root tree). The exact path is walked at both
+    layouts; anything at it but a regular file, or a folder on it that is not a folder, is a refusal."""
     if tip is None:
-        return None, None, None, {}
+        return None, None, None
     root = out(store.path, "rev-parse", "--verify", f"{tip}^{{tree}}")
-    found, dirs = [], {}
+    found = []
     for layout in LAYOUTS:
         path = "/".join(layout) + f"/{note_id}.md"
         entry = walk(store, root, layout + (f"{note_id}.md",))
@@ -650,18 +765,25 @@ def plan(store, tip, note_id):
             if entry[1] != "blob" or entry[0] not in REGULAR:
                 raise Stop("error", 2, "note-path-not-a-file")
             found.append((path, entry))
-        dirs["/".join(layout)] = walk(store, root, layout)
+        walk(store, root, layout)   # a folder of the layout that is not a folder cannot be read as notes
     if len(found) > 1:
         raise Stop("error", 2, "note-at-both-paths")
     path, entry = found[0] if found else (None, None)
-    # Every note of both folders, recursively; an entry mnemonic could read as a note must be a regular file
+    return path, entry[2] if entry else None, root
+
+
+def related_edits(store, root, note_id, path, blob):
+    """Read after the guard acts: the note's title, and every note of both folders that names it, with its new bytes:
+    (title, {path: (mode, new bytes)}). An entry mnemonic could read as a note must be a regular file."""
     others = {}
-    for folder, entry_ in dirs.items():
-        if entry_ is None:
+    for layout in LAYOUTS:
+        folder = "/".join(layout)
+        entry = walk(store, root, layout)
+        if entry is None:
             continue
-        if entry_[1] != "tree":
-            raise Stop("error", 2, "note-path-not-a-file")
-        data = git(store.path, "ls-tree", "-r", "-z", "--full-tree", entry_[2])[1]
+        if entry[1] != "tree":
+            raise Stop("error", 5, "notes-entry-not-a-file")
+        data = git(store.path, "ls-tree", "-r", "-z", "--full-tree", entry[2], step=5)[1]
         for record in data.split(b"\0"):
             if not record:
                 continue
@@ -671,19 +793,19 @@ def plan(store, tip, note_id):
             if not full.endswith(".md") or full == path:
                 continue
             if kind != "blob" or mode not in REGULAR:
-                raise Stop("error", 2, "notes-entry-not-a-file")
+                raise Stop("error", 5, "notes-entry-not-a-file")
             others[full] = (mode, oid)
-    blobs = read_blobs(store, sorted({oid for _, oid in others.values()} | ({entry[2]} if entry else set())))
-    title = title_of(blobs[entry[2]]) if entry else None
+    blobs = read_blobs(store, sorted({oid for _, oid in others.values()} | {blob}))
+    title = title_of(blobs[blob])
     edits = {}
     for p, (mode, oid) in sorted(others.items()):
         try:
             new = drop_relation(blobs[oid], note_id)
         except Unknown:
-            raise Stop("error", 2, "related-form-unknown")
+            raise Stop("error", 5, "related-form-unknown")
         if new is not None:
             edits[p] = (mode, new)
-    return path, entry[2] if entry else None, title, edits
+    return title, edits
 
 
 def hash_files(store, paths):
@@ -742,12 +864,15 @@ def pending(store, tip, note_id, touched):
         else:
             data = git(store.path, "ls-tree", "-r", "-z", "--name-only", "--full-tree", local, step=4)[1]
         changed |= {p.decode("utf-8", "surrogateescape").strip("\n") for p in data.split(b"\0") if p.strip()}
+    # Each path's (mode, blob) at HEAD, in the index and in the work tree: any difference Git could report, a mode
+    # included, is pending work, whatever index bits would hide from status
     head = {}
     data = git(store.path, "ls-tree", "-r", "-z", "--full-tree", local, "--", *NOTE_DIRS, step=4)[1]
     for record in data.split(b"\0"):
         if record:
             meta, name = record.split(b"\t", 1)
-            head[name.decode("utf-8", "surrogateescape")] = meta.decode().split()[2]
+            mode, _, oid = meta.decode().split()
+            head[name.decode("utf-8", "surrogateescape")] = (mode, oid)
     index = {}
     data = git(store.path, "ls-files", "-s", "-z", "--full-name", "--", *NOTE_DIRS, step=4)[1]
     for record in data.split(b"\0"):
@@ -755,8 +880,16 @@ def pending(store, tip, note_id, touched):
             meta, name = record.split(b"\t", 1)
             mode, oid, stage = meta.decode().split()
             name = name.decode("utf-8", "surrogateescape")
-            index[name] = oid if stage == "0" and name not in index else "conflict"
-    work = hash_files(store, work_files(store))
+            index[name] = (mode, oid) if stage == "0" and name not in index else "conflict"
+    file_mode = git(store.path, "config", "--type=bool", "core.fileMode", check=False)[1].decode().strip() != "false"
+    work = {}
+    for p, oid in hash_files(store, work_files(store)).items():
+        executable = os.stat(os.path.join(store.path, p)).st_mode & stat.S_IXUSR
+        if file_mode:
+            mode = "100755" if executable else "100644"
+        else:
+            mode = index[p][0] if isinstance(index.get(p), tuple) else "100644"
+        work[p] = (mode, oid)
     for p in set(head) | set(index) | set(work):
         if not (head.get(p) == index.get(p) == work.get(p)):
             changed.add(p)
@@ -769,7 +902,7 @@ def pending(store, tip, note_id, touched):
         if os.path.isfile(full) and not os.path.islink(full):
             with open(full, "rb") as handle:
                 versions.append(handle.read())
-        oids = [o for o in (head.get(p), index.get(p)) if o and o != "conflict"]
+        oids = [v[1] for v in (head.get(p), index.get(p)) if isinstance(v, tuple)]
         versions += read_blobs(store, sorted(set(oids))).values()
         if index.get(p) == "conflict" or any(names(v, note_id) is not False for v in versions):
             hits.append(p)
@@ -820,9 +953,10 @@ def push(store, commit, tip, timeout):
     ref = f"refs/heads/{store.branch}"
     config = ["-c", "push.followTags=false", "-c", "push.recurseSubmodules=no", "-c", "push.gpgSign=false"]
     if store.bare:
+        # git applies the remote's settings to a push to its URL; a mirror's would push every ref
         config += ["-c", f"remote.{store.remote}.mirror=false"]
     code, data, _ = git(store.path, *config, "push", "--porcelain", "--no-follow-tags",
-                        f"--force-with-lease={ref}:{tip}", store.remote, f"{commit}:{ref}",
+                        f"--force-with-lease={ref}:{tip}", store.url, f"{commit}:{ref}",
                         timeout=timeout, check=False)
     lines = [line for line in data.decode("utf-8", "replace").splitlines() if line.count("\t") >= 2]
     if len(lines) > 1 or any(not line.split("\t")[1] == f"{commit}:{ref}" for line in lines):
@@ -837,7 +971,7 @@ def push(store, commit, tip, timeout):
         raise Stop("error", 6, "push-refused")
     if code == 0 and flag == " ":
         # Read the branch back on GitHub: the delete counts only once the branch is at its commit
-        code, data, _ = git(store.path, "ls-remote", "--exit-code", "--refs", store.remote, ref, timeout=timeout,
+        code, data, _ = git(store.path, "ls-remote", "--exit-code", "--refs", store.url, ref, timeout=timeout,
                             check=False)
         heads = [line.split("\t") for line in data.decode().splitlines()]
         if code == 0 and heads == [[commit, ref]]:
@@ -851,13 +985,20 @@ def bring_up(store, tip, target):
     """Step 7, as memory-push moves a store: never raises; returns {state}. tip: the head the tool read."""
     tree = None
     try:
-        if store.bare:
-            code = git(store.path, "update-ref", "-m", "memory-delete: the delete", store.tracking, target, tip,
-                       check=False)[0] if tip and tip != target else 0
-            return {"state": "updated" if code == 0 else "branch-moved"}
+        # The branch's tracking ref (a mirror's branch itself) moves to the new head only from a commit below it;
+        # one already at or past it is left, one moved elsewhere is reported
         current = git(store.path, "rev-parse", "--verify", "--quiet", store.tracking, check=False)[1].decode().strip()
-        if current and git(store.path, "merge-base", "--is-ancestor", current, target, check=False)[0] == 0:
-            git(store.path, "update-ref", store.tracking, target, current, check=False)
+        if current == target or current and git(store.path, "merge-base", "--is-ancestor", target, current,
+                                                 check=False)[0] == 0:
+            moved = True
+        elif current and git(store.path, "merge-base", "--is-ancestor", current, target, check=False)[0] == 0:
+            moved = git(store.path, "update-ref", "-m", "memory-delete: the delete", store.tracking, target, current,
+                        check=False)[0] == 0
+        else:
+            moved = not current and git(store.path, "update-ref", "-m", "memory-delete: the delete", store.tracking,
+                                        target, "0" * 40, check=False)[0] == 0
+        if store.bare:
+            return {"state": "updated" if moved else "branch-moved"}
         head = git(store.path, "symbolic-ref", "--quiet", "HEAD", check=False)[1].decode().strip()
         if head != store.local:
             return {"state": "skipped"}
@@ -928,12 +1069,11 @@ def attempt_all(args, store):
     note_id, blob, run = args.note_id, args.blob, args.run
     last = None
     for n in range(1, attempts + 1):
+        # Before the guard, only what it needs: the receipt and the note's blob at the head
         tip = fetch(store, timeout)
         store.complete()
         found = receipt(store, tip, args.key)
-        path, head_blob, title, edits = plan(store, tip, note_id)
-        touched = {f"{d}/{note_id}.md" for d in NOTE_DIRS} | set(edits)
-        waiting = pending(store, tip, note_id, touched)
+        path, head_blob, root = locate(store, tip, note_id)
         code, name, receipt_commit = guard(args, head_blob, found)
         base = {"attempts": n, "path": path}
         if name == "found":
@@ -945,12 +1085,20 @@ def attempt_all(args, store):
             raise Stop("recoverable", 3, name, **base)
         if name == "guard-invalid":
             raise Stop("invalid", 3, name, **base)
-        # name == act: the guard holds. Step 4.
+        # name == act: the guard holds
         if path is None or head_blob != blob or found is not None:
             raise Stop("error", 3, "guard-reply-outside-contract", **base)
+        # Steps 4 and 5, read only now: the notes that name the note, the store's pending work, the commit; and the
+        # pending work once more just before the push, so an edit made meanwhile is not pushed past
+        title, edits = related_edits(store, root, note_id, path, head_blob)
+        touched = {f"{d}/{note_id}.md" for d in NOTE_DIRS} | set(edits)
+        waiting = pending(store, tip, note_id, touched)
         if waiting:
             raise Stop("recoverable", 4, "pending-work", counted=None, pending=len(waiting), **base)
         commit = build(store, tip, note_id, path, title, edits, args.key, run)
+        waiting = pending(store, tip, note_id, touched)
+        if waiting:
+            raise Stop("recoverable", 4, "pending-work", counted=None, pending=len(waiting), **base)
         outcome = push(store, commit, tip, timeout)
         if outcome == "pushed":
             return "deleted", dict(base, commit=commit, related=len(edits), tip=tip, target=commit)
@@ -972,7 +1120,7 @@ def count(key, reply, counted):
             state = None
             try:
                 with open(path, "rb") as handle:
-                    state = json.loads(handle.read().decode("utf-8"))
+                    state = strict_json(handle.read().decode("utf-8"))
             except FileNotFoundError:
                 state = {"count": 0, "notified": False}
             except (ValueError, OSError):
@@ -1068,7 +1216,8 @@ def parse(argv):
 def main(argv):
     reply = {"tool": "memory-delete", "decision": None, "key": None, "terminal": False, "step": None,
              "refusal": None, "category": None, "commit": None, "branch": None, "path": None, "store": None,
-             "attempts": 0, "pending": None, "related": None, "store-update": None, "count": None, "notice": None}
+             "attempts": 0, "pending": None, "related": None, "store-update": None, "count": None, "notice": None,
+             "git": None, "exit": None}
     counted = False
     fd = None
     args = None
@@ -1076,10 +1225,9 @@ def main(argv):
     try:
         args = parse(argv)
         reply.update(key=args.key, branch=args.branch)
-        store = Store(args.store, args.branch, args.key) if args.store else None
+        # The store, and so its fetch ref, only once this run holds the lock: a run that never gets it touches nothing
         fd = lock()
-        if store is None:
-            store = Store(discover(args.branch), args.branch, args.key)
+        store = Store(args.store or discover(args.branch), args.branch, args.key)
         reply["store"] = store.path
         kind, result = attempt_all(args, store)
         tip, target = result.pop("tip"), result.pop("target")
