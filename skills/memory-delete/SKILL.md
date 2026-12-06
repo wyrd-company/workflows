@@ -31,6 +31,10 @@ Its commit has the subject `forget: <title>` and the trailers `Kaizen-Delete: <n
 
 The design says step 5 works in a throwaway worktree. The tool builds the same commit with a temporary index and `commit-tree`, so no checkout filter, attribute or sparse rule can change a byte and a killed run leaves no worktree registered in the store; `tests/memory-delete/test.py` checks the tree matches the same delete made by hand in a checked-out clone.
 
+## What memory servers see
+
+A mnemonic server started, or synced, after the delete no longer returns the note. A server that was already running keeps returning it from `recall` and `get` until its next `sync`, its own write or a restart: mnemonic 1.0.0 drops its session cache only on its own writes, on `sync` and on a branch switch, not when the branch's head moves under it, which is as true of memory-push's rebases (ruling R149). Its writes read the file, so `update` on the deleted note, or `relate` from or to it, fails with `No memory found` and writes nothing back. The tool has no handle on other sessions' servers and does not touch them.
+
 ## Replies
 
 One JSON object on stdout, and the exit code of its decision:
