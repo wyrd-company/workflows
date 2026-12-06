@@ -249,6 +249,14 @@ class World:
             reply = json.loads(proc.stdout)
         except ValueError:
             reply = None
+        # Every git call that failed in this run, with its error, goes with the stderr the assertions print: an
+        # unexpected failure names its own cause
+        failures = os.path.join(self.root, "git-failures.log")
+        if os.path.exists(failures):
+            with open(failures) as handle:
+                logged = handle.read()
+            os.remove(failures)
+            return proc.returncode, reply, proc.stderr.decode() + logged
         return proc.returncode, reply, proc.stderr.decode()
 
     def notices(self):
