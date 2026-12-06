@@ -839,6 +839,10 @@ def whole_documents(seed_count=400):
         "a merge key": lambda L: L[:2] + [f"<<: {{relatedTo: [{{id: {NOTE}, type: related-to}}]}}"] + L[2:],
         "no closing line": lambda L: L[:-3],
         "a colon in a plain title": lambda L: [x.replace("title: T", "title: T: colon") for x in L],
+        "a list item quoted over the lines below": lambda L: [x.replace("  - observation", "  - 'observation")
+                                                             for x in L],
+        "a list item that is a mapping": lambda L: [x.replace("  - observation", f"  - {{relatedTo: {NOTE}}}")
+                                                   for x in L],
         "a comment after a plain title": lambda L: [x.replace("title: T", "title: T # c") for x in L],
     }
     docs = []
