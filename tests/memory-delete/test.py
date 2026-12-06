@@ -61,6 +61,8 @@ def g(cwd, *args, check=True, env=None):
     proc = subprocess.run([REAL_GIT, "-C", cwd, *args], capture_output=True, env=dict(BASE_ENV, **(env or {})))
     if check and proc.returncode:
         raise AssertionError(f"git {args}: {proc.stderr.decode()}")
+    if proc.returncode:
+        return None
     return proc.stdout.decode().strip()
 
 
@@ -797,13 +799,16 @@ class Model(unittest.TestCase):
                 dirty[target] = data
             elif event == "publish" and unpublished and not dirty:
                 # memory-push: rebase the store's commits onto the remote and push them
-                g(w.store, "pull", "-q", "--rebase", "origin", w.branch)
-                g(w.store, "push", "-q", "origin", f"HEAD:{w.branch}")
-                for i in unpublished:
-                    if i in local:
-                        remote[i] = local[i]
-                unpublished.clear()
-                local = dict(remote)
+                if g(w.store, "pull", "-q", "--rebase", "origin", w.branch, check=False) is None:
+                    # The store's own commit conflicts with a writer's: memory-push fails that store too
+                    g(w.store, "rebase", "--abort")
+                else:
+                    g(w.store, "push", "-q", "origin", f"HEAD:{w.branch}")
+                    for i in unpublished:
+                        if i in local:
+                            remote[i] = local[i]
+                    unpublished.clear()
+                    local = dict(remote)
             elif event == "clean" and dirty:
                 for i in dirty:
                     full = os.path.join(w.store, w.path(i))
