@@ -311,6 +311,16 @@ class Receipt(unittest.TestCase):
         log = [json.loads(line) for line in open(w.guard_log)]
         self.assertEqual(log[-1]["--found"], tip)
 
+    def test_an_act_with_a_receipt_in_hand_is_an_error(self):
+        w = basic()
+        w.writer_commit({"x": b"x\n"}, message=f"forget: earlier\n\nKaizen-Action: {w.key()}")
+        tip = w.tip()
+        with open(os.path.join(w.root, "g.json"), "w") as handle:
+            json.dump({"code": 0, "reply": {"decision": "act", "receipt": None}}, handle)
+        code, reply, err = w.run(env={"GUARD_REPLY": os.path.join(w.root, "g.json")})
+        self.assertEqual((code, reply["step"]), (1, 3), (reply, err))
+        self.assertEqual(w.tip(), tip)
+
     def test_killed_after_its_push_the_next_run_finds_its_commit(self):
         w = basic()
         w.faults_set([{"match": " push ", "action": "kill-after"}])
@@ -418,6 +428,7 @@ class Refusals(unittest.TestCase):
                  ({"code": 10, "reply": {"decision": "found", "receipt": "HEAD"}}, 1),
                  ({"code": 11, "reply": {"decision": "refuse", "terminal": "no"}}, 1),
                  ({"code": 0, "reply": {"step": True}}, 1),
+                 ({"code": 12, "reply": {"decision": "refuse", "terminal": True, "step": 2, "refusal": ["blob-changed"]}}, 1),
                  ({"code": 127}, 1),
                  ({"code": 1, "raw": "Traceback"}, 1)]
         for override, exit_code in cases:
@@ -690,6 +701,19 @@ class Count(unittest.TestCase):
         w.faults_set([{"match": " push --porcelain", "action": "before",
                        "run": w.race_command({w.path("racer-00000003"): note("racer-00000003", body="1")})}])
         self.assertEqual(w.run(env={"MEMORY_DELETE_ATTEMPTS": "1"})[1]["count"], 1)
+
+    def test_a_broken_count_never_stops_the_reply(self):
+        for text in ("[]", "not json", '{"count": "2", "notified": false}', '{"count": -1, "notified": false}'):
+            with self.subTest(text=text):
+                w = basic()
+                env = self.guard_replies(w, [self.REFUSE])
+                folder = os.path.join(w.state, "counts")
+                os.makedirs(folder)
+                with open(os.path.join(folder, hashlib.sha256(w.key().encode()).hexdigest() + ".json"), "w") as handle:
+                    handle.write(text)
+                code, reply, err = w.run(env=env)
+                self.assertEqual((code, reply["decision"], reply["count"]), (11, "refuse", None), (reply, err))
+                self.assertIn("count could not be kept", reply["notice"])
 
     def test_a_failed_notice_is_tried_again(self):
         w = basic()

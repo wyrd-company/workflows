@@ -452,7 +452,8 @@ def contract_holds(code, reply, args):
     if code == 11:
         return decision == "refuse" and terminal is False
     if code == 12:
-        return decision == "refuse" and terminal is True and reply["refusal"] in TERMINAL \
+        return decision == "refuse" and terminal is True and isinstance(reply["refusal"], str) \
+            and reply["refusal"] in TERMINAL \
             and step == TERMINAL[reply["refusal"]]
     if code == 2:
         return decision == "invalid"
@@ -743,6 +744,9 @@ def attempt_all(args, store):
         base = {"attempts": n, "guard": reply, "path": path, "tip": tip}
         if code == 10:
             return "found", dict(base, commit=reply["receipt"] or found, why=reply["why"], target=tip)
+        if found is not None and code == 0:
+            # The guard decides a receipt first (I4): an act with a receipt in hand is outside its contract
+            raise Stop("error", 3, f"the guard answered act although {found} carries the key", **base)
         if code == 12:
             raise Stop("terminal", reply["step"], reply["why"], refusal=reply["refusal"], **base)
         if code == 11:
@@ -782,6 +786,9 @@ def count(key, reply, counted):
             handle.seek(0)
             text = handle.read()
             state = json.loads(text) if text.strip() else {"count": 0, "notified": False}
+            if not (isinstance(state, dict) and type(state.get("count")) is int and state["count"] >= 0
+                    and isinstance(state.get("notified"), bool)):
+                raise ValueError(f"{path} does not hold a count")
             if counted is None:
                 pass
             elif counted:
@@ -803,7 +810,7 @@ def count(key, reply, counted):
             handle.seek(0)
             handle.truncate()
             handle.write(json.dumps(state))
-    except (OSError, ValueError) as problem:
+    except Exception as problem:   # the count never stops the reply (R143); a broken count is reported
         reply["count"] = None
         reply["notice"] = f"the count could not be kept: {problem}"
 
