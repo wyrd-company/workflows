@@ -210,6 +210,12 @@ Mnemonic commits a project's memories to that project's branch of the `memory` r
 
 `tests/memory-push/push.sh` exercises synchronization, skipped stores, conflicts, uncommitted files, refused and concurrent pushes, multiple push destinations, failed fetches and dry runs in temporary repositories. It wraps Git to verify that pushes are never forced.
 
+## Memory delete
+
+`bin/memory-delete` carries out one `delete` work order of the nightly memory run (wyrd-company/kaizen's `nightly-memory-processing`, `deletes`): in the workspace whose store holds the note's branch, under memory-push's lock, it removes the note and every `relatedTo` entry naming it, after the Kaizen commit's `lifecycle.py may-delete` allows it and no pending work in the store touches those files. It pushes never forced, starts again when the branch moved, and brings the store up to the new head as memory-push does. The order handler and the pull-request threads run it. [skills/memory-delete](skills/memory-delete/SKILL.md) has its steps, replies and exit codes.
+
+`tests/memory-delete/test.py` exercises every refusal, the guard's reply contract, the three-strike count and the store update in temporary repositories, and a model over seeded random histories with racing writers and crashes. It wraps Git to inject faults and checks that no push is forced.
+
 ## Dependency updates
 
 A workspace that lists repositories in `/workflows/local/dependency-updates.yml` reviews their Renovate pull requests. An agent reads each update's release notes before it merges, and a fixer takes any update with findings. Without the file, nothing runs. [Setting up a workspace](skills/dependency-updates/references/setup.md) has the steps and what to check first.
