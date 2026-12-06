@@ -60,8 +60,8 @@ MUTANTS = {
                         "Push.test_the_branch_rewound_before_the_push_is_judged_again"], 0),
     "push: a lease without its commit": ([('f"--force-with-lease={ref}:{tip}"', 'f"--force-with-lease={ref}"')],
                                           ["Push.test_the_lease_names_the_head_the_guard_judged"], 0),
-    "push: push URLs not checked": ([("if code or code_push or len(fetch_urls) != 1 or push_urls != fetch_urls:",
-                                      "if code or len(fetch_urls) != 1:")],
+    "push: push URLs not checked": ([("if code_fetch or code_push or len(fetch_urls) != 1 or push_urls != fetch_urls:",
+                                      "if code_fetch or len(fetch_urls) != 1:")],
                                     ["Push.test_a_remote_whose_push_url_differs_is_not_pushed_from"], 0),
     "push: a report for another ref accepted": ([(
         'if len(lines) > 1 or any(not line.split("\\t")[1] == f"{commit}:{ref}" for line in lines):',
@@ -153,6 +153,32 @@ MUTANTS = {
     "step 7: disabled": ([('reply["store-update"] = bring_up(store, tip, target) if target else {"state": "skipped"}',
                            'reply["store-update"] = {"state": "skipped"}')], ["Model.test_histories"], 20),
     "step 7: not after a found": ([("target=tip if found else None)", "target=None)")], ["Model.test_histories"], 20),
+    "related: characters a reader may break at": ([(
+        '    readable(data[(3 if data.startswith(b"\\xef\\xbb\\xbf") else 0) + 3:end])',
+        "    pass")], ["Related.test_a_character_a_reader_may_break_at_is_a_refusal",
+                      "Related.test_the_round_3_reproduction_end_to_end", "Mnemonic.test_whole_documents"], 0),
+    "related: only a carriage return refused": ([(
+        'FORBIDDEN = re.compile("[\\x00-\\x08\\x0b-\\x1f\\x7f-\\x9f\\u2028\\u2029\\ufeff\\ufffe\\uffff\\ud800-\\udfff]")',
+        'FORBIDDEN = re.compile("[\\r]")')], ["Related.test_a_character_a_reader_may_break_at_is_a_refusal"], 0),
+    "related: an unknown type names the note": ([("items.append((ident if kind in TYPES else None,", "items.append((ident,")],
+                                                ["Related.test_an_item_of_a_type_mnemonic_skips_names_nothing"], 0),
+    "related: nested files read as notes": ([(
+        "        for name, (mode, kind, oid) in children(store, entry[2]).items():",
+        "        for name, (mode, kind, oid) in {r.split(b\"\\t\", 1)[1]: tuple(r.split(b\"\\t\", 1)[0].decode().split())"
+        " for r in git(store.path, \"ls-tree\", \"-r\", \"-z\", \"--full-tree\", entry[2])[1].split(b\"\\0\") if r}.items():")],
+        ["Related.test_a_file_below_a_notes_folder_is_not_a_note"], 0),
+    "store: URL rewriting not checked": ([('raise Stop("error", None, "store-url-rewritten")', "pass")],
+                                         ["Push.test_a_url_rewriting_rule_in_any_scope_refuses_the_store"], 0),
+    "env: the caller's git variables kept": ([(
+        'env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k in GIT_KEPT}',
+        "env = dict(os.environ)")], ["Refusals.test_the_callers_git_variables_reach_no_git_call"], 0),
+    "push: any head read back": ([("if code == 0 and heads == [[commit, ref]]:", "if code == 0:")],
+                                 ["Push.test_a_push_reported_done_but_not_on_the_branch_is_not_a_delete"], 0),
+    "pending: the disk's mode with core.fileMode false": ([("        if file_mode:\n", "        if True:\n")],
+                                                          ["Pending.test_a_mode_git_does_not_track"], 0),
+    "contract: unsettled items with any keys": ([('type(x) is dict and set(x) == {"lesson", "why"}',
+                                                  'type(x) is dict and {"lesson", "why"} <= set(x)')],
+                                                ["Contract.test_generated_replies"], 0),
     # Two broken on purpose: each must be reported invalid, never caught
     "broken: syntax": ([("def count(key, reply, counted):", "def count(key, reply, counted)")], [], 0),
     "broken: import": ([("import fcntl\n", "import fcntl_no_such_module\n")], [], 0),
