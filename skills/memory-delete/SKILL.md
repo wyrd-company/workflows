@@ -20,14 +20,20 @@ memory-delete delete/<branch>/<note id>/<blob>/<run> --kaizen <Kaizen clone> --c
 | Step | What it does | A refusal here |
 | --- | --- | --- |
 | 1 | Takes memory-push's lock (`MEMORY_PUSH_LOCK`), waiting up to `MEMORY_DELETE_LOCK_WAIT` seconds | Lock still held: refused for now |
-| 2 | Fetches the branch, looks through its whole history for a commit carrying `Kaizen-Action: <key>`, and reads the note's blob at the fetched head (`notes/<id>.md` or `.mnemonic/notes/<id>.md`) | Fetch failed, or a shallow or partial store: refused for now. The note at both paths, or not a plain file: error |
-| 3 | Asks the guard, `lifecycle.py may-delete`, at `--commit`, with the blob and any receipt it found | The guard's answer: a terminal refusal (`blob-changed` at step 2, `kept-on-purpose` or `superseded` at step 3), a refusal for now (held by an open pull request, a lesson not settled, a key sent or in conflict, records not knowable), or invalid |
-| 4 | Checks the store's unpublished commits and uncommitted, staged, untracked and ignored files against the note, every note whose `relatedTo` names it, and any pending file that names it | Pending work: refused for now, and neutral to the count |
-| 5 | Builds the delete commit from the fetched head's raw objects through a temporary index: the note removed, each related note's entry lines removed and every other byte kept | A `relatedTo` form it does not know: error, nothing changed |
-| 6 | Pushes the commit, never forced. A push GitHub refuses because the branch moved starts again at step 2 (`MEMORY_DELETE_ATTEMPTS`, default 5); a push with no answer is settled by the next attempt's receipt lookup | Still moving, or no answer, after every attempt: refused for now. Refused for another reason (a hook, branch protection): error |
+| 2 | Fetches the branch into a ref of its own, looks through its whole history for a commit carrying `Kaizen-Action: <key>`, and reads the note at the fetched head by walking the exact path at both layouts (`notes/<id>.md`, `.mnemonic/notes/<id>.md`) tree by tree. It reads every note of both folders and decides which name the deleted one (see `relatedTo` below) | Fetch failed, or a shallow or partial store: refused for now. Anything at a note path but a regular file, a folder on the path that is not a folder, the note at both paths, a note entry that is not a regular file, or a `relatedTo` it cannot read: error, nothing changed |
+| 3 | Asks the guard, `lifecycle.py may-delete`, at `--commit`, with the blob and any receipt it found, and holds its reply to the guard's contract (below) | The guard's answer: a terminal refusal (`blob-changed` at step 2, `kept-on-purpose` or `superseded` at step 3), a refusal for now (held by an open pull request, a lesson not settled, copies that disagree, sent and awaiting its receipt, not knowable), or invalid. A reply outside the contract: error |
+| 4 | Compares each note file's work-tree bytes with its index and HEAD blobs, and reads the store's unpublished commits, against the note, every note whose `relatedTo` names it, and any changed note that names it or cannot be read. It never asks `git status`, so index bits that hide a change (assume-unchanged, skip-worktree) cannot hide it | Pending work: refused for now, and neutral to the count |
+| 5 | Builds the delete commit from the fetched head's raw objects through a temporary index: the note removed, each related note's `relatedTo` items naming it removed by byte offsets, and every other byte kept | The commit not as planned: error |
+| 6 | Pushes that one commit to that one ref with `--force-with-lease=<ref>:<the head it was built on>`, so it lands only if the branch is still at the head the guard judged (removed, rewound and advanced alike are refused), with tag following off, then reads the branch back on GitHub. A refusal because the branch moved starts again at step 2 (`MEMORY_DELETE_ATTEMPTS`, default 5); a push with no answer, or one not read back, is settled by the next attempt's receipt lookup | Still moving, or no answer, after every attempt: refused for now. Refused for another reason (a hook, branch protection), or reported forced: error |
 | 7 | Brings the store's branch to the new head as memory-push does: its own commits rebased in a throwaway worktree, the work tree moved with a two-way `read-tree` that keeps uncommitted files, the branch moved only if it has not moved. It pushes none of the store's own commits; memory-push does | Never refuses: a store it could not move is reported in `store-update` and memory-push's next run moves it |
 
 Its commit has the subject `forget: <title>` and the trailers `Kaizen-Delete: <note id>`, `Kaizen-Run: <run>` (the run in the key, the run whose disposition authorized it, ruling R144) and `Kaizen-Action: <key>`, the delete's receipt.
+
+The lease is not a force: the commit's only parent is the head the lease names, so a push it lets through is a fast-forward, and a push reported as a forced update is an error.
+
+### `relatedTo`
+
+mnemonic 1.0.0 writes `relatedTo` in one form: a block list whose items are `  - id: <id>`, `    type: <type>` and an optional `    vaultPath: <path>`, each a plain scalar, every line ending in `\n`. A note whose front matter holds no backslash, no YAML tag and no copy of the note id cannot name it. Any other note must parse in that exact form, its top level only plain keys, each once, nothing but blank lines and comments between the list and the next key; one that does not is a refusal (`related-form-unknown`) and nothing is changed. The front matter is read as gray-matter reads it: after a byte-order mark and the opening `---` line (a language on that line is a refusal), up to the first `\n---`.
 
 The design says step 5 works in a throwaway worktree. The tool builds the same commit with a temporary index and `commit-tree`, so no checkout filter, attribute or sparse rule can change a byte and a killed run leaves no worktree registered in the store; `tests/memory-delete/test.py` checks the tree matches the same delete made by hand in a checked-out clone.
 
@@ -35,20 +41,24 @@ The design says step 5 works in a throwaway worktree. The tool builds the same c
 
 A mnemonic server started, or synced, after the delete no longer returns the note. A server that was already running keeps returning it from `recall` and `get` until its next `sync`, its own write or a restart: mnemonic 1.0.0 drops its session cache only on its own writes, on `sync` and on a branch switch, not when the branch's head moves under it, which is as true of memory-push's rebases (ruling R149). Its writes read the file, so `update` on the deleted note, or `relate` from or to it, fails with `No memory found` and writes nothing back. The tool has no handle on other sessions' servers and does not touch them.
 
+## The guard's contract
+
+The tool holds the guard's exit code and reply to one contract per decision (`GUARD_CONTRACT`), written from task 15's README (Lifecycle, The command) at kaizen 51192b8: every reply key present and no other, the `key` asked about, `kaizen` exactly the checkout and commit asked about, `ends`, `path`, `later`, `ref`, `tip`, `owed` and `unknown` null, `why` text, and for each decision the type, the null-ness and the value of `terminal`, `step`, `refusal`, `holds`, `unsettled`, `receipt` and `conflict`. A refusal for now has five shapes (held by pull requests, lessons not settled, copies that disagree, sent awaiting a receipt, not knowable). `found` needs a receipt commit, the one the tool passed when it passed one, and with a receipt in hand only `found`, invalid or not knowable is an answer. Anything that does not meet exactly one contract is exit 1, before a commit is built.
+
 ## Replies
 
-One JSON object on stdout, and the exit code of its decision:
+One JSON object on stdout, and the exit code of its decision. It names the `step` and a fixed `category` (`CATEGORIES` in the tool) and never carries a record's values, a note's text or any command's output; neither does the notice, which names the note by its key, `n-<12 hex digits>`.
 
 | Exit | `decision` | Means | The caller |
 | --- | --- | --- | --- |
 | 0 | `deleted` | The delete commit is pushed: `commit` | Records the receipt |
 | 10 | `found` | A receipt already exists: `commit` | Records the receipt; does not ask again |
-| 11 | `refuse`, `terminal: false` | Refused for now, at `step`, `why` (and `pending` at step 4, the guard's reply in `guard`) | Leaves the order open; tries again each hour |
+| 11 | `refuse`, `terminal: false` | Refused for now, at `step`, with its `category` (and at step 4 the number of `pending` paths) | Leaves the order open; tries again each hour |
 | 12 | `refuse`, `terminal: true` | Refused for good at `step`: `refusal` is `blob-changed`, `kept-on-purpose` or `superseded` | Records the refusal; does not try again |
 | 2 | `invalid` | The key, an option, or a record the guard rests on does not hold | Counts a failure |
 | 1 | `error` | A tool error; nothing was pushed by this run | Counts a failure |
 
-Any other exit, or output that is not one JSON object, is a tool error. The guard's own reply is checked against its documented contract (exit code, decision, key, commit, refusal and step) before the tool acts on it; a reply outside it is exit 1.
+Any other exit, or output that is not one JSON object, is a tool error.
 
 ## The three-strike notice
 
@@ -60,8 +70,10 @@ Each order keeps a count in `MEMORY_DELETE_STATE` (default `~/.local/state/memor
 | Step 4's pending-work refusal | Neutral: neither adds one nor ends it |
 | Any other reply: deleted, found, a terminal refusal, invalid, error | Ends it |
 
-At three it sends one notice with `notify-send` (`MEMORY_DELETE_NOTIFY`), and the order stays open and is tried again each hour. A notice that fails is tried again on the next counted reply.
+At three it sends one notice with `notify-send` (`MEMORY_DELETE_NOTIFY`), and the order stays open and is tried again each hour. A notice that fails is tried again on the next counted reply. A count file that is not exactly `{"count": n >= 0, "notified": true|false}`, or says notified below three, is damaged: it is reset to a count of 0 before this reply is counted, the reply says `count-reset: damaged`, and the next three counted replies send the notice.
 
 ## Tests
 
-`tests/memory-delete/test.py` runs without a network, with a stand-in guard (`stubs/guard/uv`) and a Git wrapper that injects faults (`stubs/git/git`): each refusal, the guard's contract, the count, the `relatedTo` forms, the store update, and a model over seeded random histories of writers, the store's own work, racing pushes and crashes, whose oracle builds every expected byte from the history. `MEMORY_DELETE_MODEL_SEEDS` sets how many histories (default 60). With `MEMORY_DELETE_KAIZEN` naming a Kaizen checkout, `RealGuard` runs the real guard at that checkout's HEAD; uv runs offline from its cache.
+`tests/memory-delete/test.py` runs without a network, with a stand-in guard (`stubs/guard/uv`) and a Git wrapper that injects faults (`stubs/git/git`): each refusal; the guard's contract, over more than 5,000 replies generated from a contract written apart from the tool's; the push's ref set against removal, rewinding, advancing and tags; the tree reads; `relatedTo` forms generated from quoting styles, escapes, spacing, CRLF and position; pending work hidden by index bits; the count, damaged counts included; a marker in every source that must reach no output; and a model over seeded random histories of writers, the store's own commits and hidden edits, racing pushes and crashes, whose oracle derives every byte and the store's branch from the history alone. `MEMORY_DELETE_MODEL_SEEDS` sets how many histories (default 60). With `MEMORY_DELETE_KAIZEN` naming a Kaizen checkout, `RealGuard` runs the real guard at that checkout's HEAD; uv runs offline from its cache.
+
+`tests/memory-delete/mutate.py` breaks each check in a scratch copy and runs the tests named for it, which must fail; a mutant that does not compile and import is invalid, and two broken on purpose check that. It runs 4 at a time at low priority.
