@@ -6,10 +6,13 @@ rules. A rule applies to a call whose arguments, joined with spaces, contain its
   {"action": "before", "run": [argv...]}             runs a command (a writer racing the tool), then git
   {"action": "kill-after"}                           runs git, then kills the process that called it
   {"action": "hang"}                                 sleeps past any timeout
+  {"action": "fake-forced"}                          reports a push as a forced update without running it
+  {"action": "pass"}                                 runs git (to let earlier matching calls through)
 Every call is appended to GIT_LOG."""
 import fcntl
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -41,6 +44,13 @@ action = rule["action"]
 if action == "fail":
     sys.stderr.write(rule.get("message", "fatal: injected failure") + "\n")
     sys.exit(rule.get("code", 128))
+if action == "fake-forced":
+    # Reports the push as a forced update without running it
+    spec = next(a for a in args if re.fullmatch(r"[0-9a-f]{40}:refs/heads/.+", a))
+    print(f"To fake\n+\t{spec}\t{'0' * 7}...{spec[:7]} (forced update)\nDone")
+    sys.exit(0)
+if action == "pass":
+    os.execv(real, [real, *args])
 if action == "hang":
     time.sleep(3600)
 if action == "before":
