@@ -532,6 +532,14 @@ class Tree(unittest.TestCase):
         code, reply, err = w.run()
         self.assertNothing(w, code, reply, err, "note-path-not-a-file", before)
 
+    def test_a_folder_of_the_other_layout_that_is_a_file(self):
+        # The note is where the vault keeps it; `.mnemonic` beside it is a file, so that layout cannot be read
+        w = World({NOTE: note(NOTE)}, layout="notes")
+        w.writer_commit({".mnemonic": b"not a folder\n"})
+        before = w.tip()
+        code, reply, err = w.run()
+        self.assertNothing(w, code, reply, err, "note-path-not-a-file", before)
+
     def test_a_note_at_both_paths(self):
         w = basic()
         w.writer_commit({f"notes/{NOTE}.md": note(NOTE)})
@@ -1007,7 +1015,9 @@ class Contract(unittest.TestCase):
         w = basic()
         w.writer_commit({w.path(NOTE): note(NOTE, body="changed")})
         before = w.tip()
-        code, reply, err = w.run(env=w.guard_reply({"code": 0, "reply": {}}))
+        # A reply that meets the act contract exactly: only the tool's own check of the head's blob refuses it
+        code, reply, err = w.run(env=w.guard_reply({"code": 0, "reply": {
+            "decision": "act", "terminal": False, "step": None, "refusal": None, "why": "act"}}))
         self.assertEqual((code, reply["category"]), (1, "guard-reply-outside-contract"), (reply, err))
         self.assertEqual(w.tip(), before)
 
@@ -1303,7 +1313,9 @@ class Model(unittest.TestCase):
             elif event == "clean" and dirty:
                 for i in dirty:
                     if i in hidden:
-                        g(w.store, "update-index", "--no-assume-unchanged", "--no-skip-worktree", "--", w.path(i))
+                        # One bit per call: update-index applies only the last of two such options
+                        g(w.store, "update-index", "--no-assume-unchanged", "--", w.path(i))
+                        g(w.store, "update-index", "--no-skip-worktree", "--", w.path(i))
                     if i in base:
                         g(w.store, "checkout", "--", w.path(i))
                     else:

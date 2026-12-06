@@ -60,7 +60,7 @@ MUTANTS = {
     "tree: a non-tree on the path read as absence": ([(
         'if entry[1] != "tree" or entry[0] != "040000":\n            raise Stop("error", 2, "note-path-not-a-file")',
         'if entry[1] != "tree" or entry[0] != "040000":\n            return None')],
-        ["Tree.test_a_folder_on_the_path_that_is_a_file"], 0),
+        ["Tree.test_a_folder_on_the_path_that_is_a_file", "Tree.test_a_folder_of_the_other_layout_that_is_a_file"], 0),
     "tree: both paths": ([("if len(found) > 1:", "if False:")], ["Tree.test_a_note_at_both_paths"], 0),
     "tree: a notes entry that is not a file": ([('if kind != "blob" or mode not in REGULAR:', "if False:")],
                                                ["Tree.test_a_note_entry_that_is_a_symlink_elsewhere"], 0),
