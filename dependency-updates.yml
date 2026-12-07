@@ -30,7 +30,4 @@ repos:  # each repository, and the T3 project its review threads open in
   wyrd-company/wyrd.foo: /workspace/websites/wyrd.foo
   wyrd-company/astro-template: /workspace/workspaces/astro-template
   wyrd-company/azure-key-vault-github-app-token: /workspace/workspaces/azure-key-vault-github-app-token
-  wyrd-company/workspace-ansible: /workspace/workspaces/workspace-ansible
-  wyrd-company/workspace-dotfiles: /workspace/workspaces/workspace-dotfiles
-  wyrd-company/workspace-template: /workspace/workspaces/workspace-template
   wyrd-company/workspaces-config: /workspace/workspaces/workspaces-config
