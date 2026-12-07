@@ -66,6 +66,8 @@ Fix the dependency update <pull request URL>: read and follow /workflows/main/sk
 
 The fixer reports one of: merged, escalated, or failed with the reason. Merged or escalated: [finish](#finish) once the escalation is answered. Failed: [escalate](#escalate).
 
+A fixer can report its outcome before its delegated run has finished cleanup. Treat that message as progress and wait for the delegated task's completion before finishing this thread. If a completion notification arrives after an earlier finish, handle its outcome and [finish](#finish) again: the notification starts a new turn, so the earlier settlement does not settle that turn.
+
 Set a scheduled wake to periodically check on the fixer to ensure you do not miss if the PR has been merged.
 
 ## Escalate
