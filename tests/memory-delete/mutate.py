@@ -130,7 +130,7 @@ MUTANTS = {
                                                   'return {"state": "updated"}')],
                                                 ["Deletes.test_mirror_branch_moved_before_step_7"], 0),
     "step 7: a mirror at the head reported moved": ([("            moved = True\n", "            moved = False\n")],
-                                                    ["Deletes.test_mirror_store"], 0),
+                                                    ["Deletes.test_mirror_store", "Deletes.test_mirror_already_at_the_new_head"], 0),
     "count: a guard timeout not counted": ([('raise Stop("recoverable", 3, "guard-timeout")',
                                              'raise Stop("recoverable", 3, "guard-timeout", counted=False)')],
                                            ["Count.test_a_guard_that_does_not_answer_in_time_adds_one"], 0),
@@ -179,6 +179,45 @@ MUTANTS = {
     "contract: unsettled items with any keys": ([('type(x) is dict and set(x) == {"lesson", "why"}',
                                                   'type(x) is dict and {"lesson", "why"} <= set(x)')],
                                                 ["Contract.test_generated_replies"], 0),
+    "related: the type related-to not kept": ([('TYPES = frozenset({"related-to", "explains", "example-of", "supersedes", "derives-from", "follows"})', 'TYPES = frozenset({"explains", "example-of", "supersedes", "derives-from", "follows"})')],
+                                       ["Related.test_every_relation_type_mnemonic_keeps"], 0),
+    "related: the type explains not kept": ([('TYPES = frozenset({"related-to", "explains", "example-of", "supersedes", "derives-from", "follows"})', 'TYPES = frozenset({"related-to", "example-of", "supersedes", "derives-from", "follows"})')],
+                                       ["Related.test_every_relation_type_mnemonic_keeps"], 0),
+    "related: the type example-of not kept": ([('TYPES = frozenset({"related-to", "explains", "example-of", "supersedes", "derives-from", "follows"})', 'TYPES = frozenset({"related-to", "explains", "supersedes", "derives-from", "follows"})')],
+                                       ["Related.test_every_relation_type_mnemonic_keeps"], 0),
+    "related: the type supersedes not kept": ([('TYPES = frozenset({"related-to", "explains", "example-of", "supersedes", "derives-from", "follows"})', 'TYPES = frozenset({"related-to", "explains", "example-of", "derives-from", "follows"})')],
+                                       ["Related.test_every_relation_type_mnemonic_keeps"], 0),
+    "related: the type derives-from not kept": ([('TYPES = frozenset({"related-to", "explains", "example-of", "supersedes", "derives-from", "follows"})', 'TYPES = frozenset({"related-to", "explains", "example-of", "supersedes", "follows"})')],
+                                       ["Related.test_every_relation_type_mnemonic_keeps"], 0),
+    "related: the type follows not kept": ([('TYPES = frozenset({"related-to", "explains", "example-of", "supersedes", "derives-from", "follows"})', 'TYPES = frozenset({"related-to", "explains", "example-of", "supersedes", "derives-from"})')],
+                                       ["Related.test_every_relation_type_mnemonic_keeps"], 0),
+    "related: C0 0x10 to 0x1a allowed": ([('FORBIDDEN = re.compile("[\\x00-\\x08\\x0b-\\x1f\\x7f-\\x9f\\u2028\\u2029\\ufeff\\ufffe\\uffff\\ud800-\\udfff]")', 'FORBIDDEN = re.compile("[\\x00-\\x08\\x0b-\\x0f\\x1b-\\x1f\\x7f-\\x9f\\u2028\\u2029\\ufeff\\ufffe\\uffff\\ud800-\\udfff]")')],
+                                         ["Related.test_every_character_of_the_set_and_bytes_that_are_not_utf8"], 0),
+    "related: U+FFFE and U+FFFF allowed": ([('FORBIDDEN = re.compile("[\\x00-\\x08\\x0b-\\x1f\\x7f-\\x9f\\u2028\\u2029\\ufeff\\ufffe\\uffff\\ud800-\\udfff]")', 'FORBIDDEN = re.compile("[\\x00-\\x08\\x0b-\\x1f\\x7f-\\x9f\\u2028\\u2029\\ufeff\\ud800-\\udfff]")')],
+                                           ["Related.test_every_character_of_the_set_and_bytes_that_are_not_utf8"], 0),
+    "related: the opening line not checked": ([('    readable(data[(3 if data.startswith(b"\\xef\\xbb\\xbf") else 0) + 3:end])',
+                                                "    readable(data[start:end])")],
+                                              ["Related.test_every_character_of_the_set_and_bytes_that_are_not_utf8"], 0),
+    "related: bytes that are not UTF-8 decoded with replacement": ([('text = raw.decode("utf-8")',
+                                                                     'text = raw.decode("utf-8", "replace")')],
+        ["Related.test_every_character_of_the_set_and_bytes_that_are_not_utf8"], 0),
+    "related: the deleted note's title read whatever it holds": ([(
+        '            readable(data[(3 if data.startswith(b"\\xef\\xbb\\xbf") else 0) + 3:span[1]])', "            pass")],
+        ["Related.test_the_deleted_notes_own_title_is_read_only_when_readable"], 0),
+    "store: only pushInsteadOf rules read": ([('r"^url\\..*\\.(insteadof|pushinsteadof)$"', 'r"^url\\..*\\.(pushinsteadof)$"')],
+                                             ["Push.test_a_url_rewriting_rule_in_any_scope_refuses_the_store"], 0),
+    "store: a rule matched only as the whole URL": ([("if any(url.startswith(prefix) for url in configured):",
+                                                     "if any(url == prefix for url in configured):")],
+                                                   ["Push.test_a_url_rewriting_rule_in_any_scope_refuses_the_store"], 0),
+    "store: a rule matched the wrong way round": ([("if any(url.startswith(prefix) for url in configured):",
+                                                   "if any(prefix.startswith(url) for url in configured):")],
+                                                 ["Push.test_a_url_rewriting_rule_in_any_scope_refuses_the_store"], 0),
+    "store: other checkouts of the branch not read": ([("if holders != ([] if self.bare else [os.path.realpath(path)]):",
+                                                        "if False:")],
+                                                      ["Deletes.test_a_store_whose_branch_is_checked_out_elsewhere"], 0),
+    "env: the guard given the caller's git variables": ([("                              env=clean_environment())",
+                                                          "                              env=dict(os.environ))")],
+                                                        ["Refusals.test_the_callers_git_variables_reach_no_git_call"], 0),
     # Two broken on purpose: each must be reported invalid, never caught
     "broken: syntax": ([("def count(key, reply, counted):", "def count(key, reply, counted)")], [], 0),
     "broken: import": ([("import fcntl\n", "import fcntl_no_such_module\n")], [], 0),
@@ -219,7 +258,11 @@ def main(argv):
     if argv[:1] == ["--workers"]:
         workers, argv = int(argv[1]), argv[2:]
     names = argv or list(MUTANTS)
-    folder = tempfile.mkdtemp(prefix="memory-delete-mutants.")
+    # The mutants' folder, like the tests' folders, under MEMORY_DELETE_TEST_ROOT when it is set
+    root = os.environ.get("MEMORY_DELETE_TEST_ROOT")
+    if root:
+        os.makedirs(root, exist_ok=True)
+    folder = tempfile.mkdtemp(prefix="memory-delete-mutants.", dir=root or None)
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             results = list(pool.map(lambda n: run(n, folder), names))
