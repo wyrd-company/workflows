@@ -1,0 +1,5 @@
+# Renovate pull requests reviewed in this workspace: see /workflows/main/skills/dependency-updates/SKILL.md.
+operator: boblangley
+repos:  # each repository, and the T3 project its review threads open in
+  wyrd-company/intentional: /workspace/intentional/intentional
+  wyrd-company/intentional-release: /workspace/intentional/intentional-release
