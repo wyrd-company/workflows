@@ -25,8 +25,6 @@ repos:  # each repository, and the T3 project its review threads open in
   wyrd-company/seek-cli: /workspace/tools/seek-cli
   wyrd-company/tagver: /workspace/tools/tagver
   wyrd-company/toha: /workspace/tools/toha
-  wyrd-company/intentional: /workspace/intentional/intentional
-  wyrd-company/intentional-release: /workspace/intentional/intentional-release
   wyrd-company/t3code-client: /workspace/t3code/t3code-client
   wyrd-company/stack.wyrd.team: /workspace/websites/stack.wyrd.team
   wyrd-company/wyrd.foo: /workspace/websites/wyrd.foo
