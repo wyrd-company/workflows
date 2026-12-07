@@ -10,7 +10,8 @@ records/nightly-memory/lifecycle.py answers steps 2 and 3. --store is the memory
 holds the branch: a work tree whose branch is <branch> and tracks it on GitHub, or a bare
 mirror (`git clone --mirror`) for a branch no workspace holds. Without --store the store is
 found as memory-push finds its stores: the vault clone and every worktree of the bare clone;
-exactly one must have <branch> checked out. --pulls is passed to lifecycle.py (tests).
+exactly one must have <branch> checked out. A store given with --store must also be the
+branch's only checkout: a work tree the one work tree on it, a mirror with none. --pulls is passed to lifecycle.py (tests).
 
 The steps (wyrd-company/kaizen docs/technical-designs/nightly-memory-processing.yml, `deletes`):
   1. Takes the lock memory-push takes, so it never runs during a push of that store.
@@ -37,7 +38,8 @@ The steps (wyrd-company/kaizen docs/technical-designs/nightly-memory-processing.
      byte, and a killed run leaves nothing registered in the store. It removes the note and each
      relatedTo entry naming it (the key too when the list empties), as mnemonic's forget does,
      by byte offsets in the one form mnemonic writes (RELATED below); every other byte is kept.
-     Subject `forget: <title>`; trailers Kaizen-Delete, Kaizen-Run (the key's run, ruling R144)
+     Subject `forget: <title>` (the note id when its front matter is unreadable or holds anything
+     FORBIDDEN); trailers Kaizen-Delete, Kaizen-Run (the key's run, ruling R144)
      and Kaizen-Action.
   6. Pushes that one commit to that one ref, at the URL it fetched from, with a lease on the
      parent it was built on, so the push lands only if the branch is still at the head the guard
@@ -105,6 +107,7 @@ Environment:
   MEMORY_DELETE_LOCK_WAIT     seconds to wait for the lock [300]
   MEMORY_DELETE_ATTEMPTS      attempts of steps 2 to 6 when the branch moves [5]
   MEMORY_DELETE_GIT_TIMEOUT   seconds for each network git command [120]
+  MEMORY_DELETE_GUARD_TIMEOUT seconds the guard may take before it counts as not answering [600]
   MEMORY_DELETE_STATE         the counts' folder [${XDG_STATE_HOME:-~/.local/state}/memory-delete]
   MEMORY_DELETE_NOTIFY        the notice command [notify-send]
 Commits and pushes are made by whoever runs it: a Dagu step runs it under `as-operator`, and a
@@ -146,6 +149,7 @@ CATEGORIES = {
     "fetch-failed": 2, "store-incomplete": 2, "store-read-failed": 2, "note-path-not-a-file": 2,
     "note-at-both-paths": 2, "notes-entry-not-a-file": 5, "related-form-unknown": 5,
     "guard-not-found": 3, "guard-timeout": 3, "kaizen-schema-unreadable": 3, "store-push-url-differs": None,
+    "store-branch-checked-out-elsewhere": None,
     "store-url-rewritten": None, "guard-reply-outside-contract": 3, "guard-invalid": 3,
     "held-by-pull-request": 3, "lesson-not-settled": 3, "copies-disagree": 3, "sent-awaiting-receipt": 3,
     "guard-not-knowable": 3, "blob-changed": 2, "kept-on-purpose": 3, "superseded": 3,
@@ -265,6 +269,20 @@ class Store:
             if not remote or remote == "." or merge != f"refs/heads/{branch}":
                 raise Stop("invalid", None, "store-not-tracking")
             self.remote, self.tracking, self.local = remote, f"refs/remotes/{remote}/{branch}", f"refs/heads/{branch}"
+        # The store must be the branch's only checkout: a work tree its one checkout, a mirror none at all. Another
+        # work tree on the branch would hold pending work step 4 never reads, and have its branch moved under it by
+        # step 7, as discovery's refusal of two checkouts already says
+        code, data, _ = git(path, "worktree", "list", "--porcelain", "-z", check=False)
+        if code != 0:
+            raise Stop("invalid", None, "store-branch-checked-out-elsewhere")
+        holders = []
+        for record in data.decode("utf-8", "surrogateescape").split("\0\0"):
+            fields = [f for f in record.split("\0") if f]
+            where = next((f[len("worktree "):] for f in fields if f.startswith("worktree ")), None)
+            if where is not None and f"branch refs/heads/{branch}" in fields:
+                holders.append(os.path.realpath(where))
+        if holders != ([] if self.bare else [os.path.realpath(path)]):
+            raise Stop("invalid", None, "store-branch-checked-out-elsewhere", stores=len(holders))
         # Fetch, look up, push and read back all go to the one URL the remote fetches from; a remote whose push URLs
         # differ from it (pushurl, pushInsteadOf, several URLs) is a store this tool does not push from
         code_fetch, data, _ = git(path, "remote", "get-url", "--all", self.remote, check=False)
@@ -282,7 +300,9 @@ class Store:
             if not record:
                 continue
             prefix = record.split("\n", 1)[1] if "\n" in record else ""
-            if any(url.startswith(prefix) for url in configured + fetch_urls + push_urls):
+            # A URL is only expanded by an insteadOf rule that matches it as configured, so the configured URL is the
+            # one to check: that rule refuses the store before any expansion matters
+            if any(url.startswith(prefix) for url in configured):
                 raise Stop("error", None, "store-url-rewritten")
         if code_fetch or code_push or len(fetch_urls) != 1 or push_urls != fetch_urls:
             raise Stop("error", None, "store-push-url-differs")
@@ -552,9 +572,12 @@ def names(data, note_id):
 
 def title_of(data):
     """The note's title from its front matter, for the commit subject: plain, quoted, or a folded or literal block,
-    with whitespace collapsed and control characters dropped. None if unreadable."""
+    with whitespace collapsed and control characters dropped. None (the subject takes the note id, as mnemonic's
+    title does when it cannot read a note) if unreadable, or if the front matter holds anything FORBIDDEN (R164)."""
     try:
         span = front_matter(data)
+        if span is not None:
+            readable(data[(3 if data.startswith(b"\xef\xbb\xbf") else 0) + 3:span[1]])
     except Unknown:
         return None
     if span is None:

@@ -10,7 +10,8 @@ rules. A rule applies to a call whose arguments, joined with spaces, contain its
   {"action": "fake-done"}                            reports a push as done without running it
   {"action": "fake-foreign"}                         reports a push as done on another ref without running it
   {"action": "pass"}                                 runs git (to let earlier matching calls through)
-Every call is appended to STUB_GIT_LOG."""
+Every call is appended to STUB_GIT_LOG. STUB_GIT_CONFIG_SYSTEM names a file git reads as its system-wide
+configuration."""
 import fcntl
 import json
 import os
@@ -40,6 +41,10 @@ if path and os.path.exists(path):
         handle.seek(0)
         handle.truncate()
         json.dump(rules, handle)
+if os.environ.get("STUB_GIT_CONFIG_SYSTEM"):
+    # A system-wide configuration file, set after the tool cleaned its environment, as /etc/gitconfig would be
+    os.environ["GIT_CONFIG_SYSTEM"] = os.environ["STUB_GIT_CONFIG_SYSTEM"]
+    os.environ.pop("GIT_CONFIG_NOSYSTEM", None)
 if rule is None:
     if os.environ.get("STUB_GIT_FAIL_LOG"):
         # Diagnosis: run git as a child, and log any call that fails, with its error, for the tests to read

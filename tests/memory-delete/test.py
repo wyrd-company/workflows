@@ -384,6 +384,46 @@ class Deletes(unittest.TestCase):
         self.assertEqual(g(mirror, "for-each-ref", "refs/memory-delete"), "")
         self.assertEqual(reply["store-update"], {"state": "updated"})
 
+    def test_mirror_already_at_the_new_head(self):
+        # Whatever the git version (2.56's push by URL moves a mirror's own branch, older ones do not), a mirror whose
+        # branch is already at the delete commit when step 7 runs is reported updated
+        w = basic()
+        mirror = os.path.join(w.root, "mirror.git")
+        g(w.root, "clone", "-q", "--mirror", w.remote, mirror)
+        script = (f"import subprocess as s\n"
+                  f"tip = s.run([{REAL_GIT!r}, '-C', {w.remote!r}, 'rev-parse', 'refs/heads/{w.branch}'],"
+                  f" capture_output=True, text=True, check=True).stdout.strip()\n"
+                  f"s.run([{REAL_GIT!r}, '-C', {mirror!r}, 'update-ref', 'refs/heads/{w.branch}', tip], check=True)\n")
+        w.faults_set([{"match": "ls-remote", "action": "pass"},
+                      {"match": "ls-remote", "action": "before", "run": [sys.executable, "-I", "-c", script]}])
+        code, reply, err = w.run(store=mirror)
+        self.assertEqual((code, reply["store-update"]), (0, {"state": "updated"}), (reply, err))
+        self.assertEqual(g(mirror, "rev-parse", f"refs/heads/{w.branch}"), w.tip())
+
+    def test_a_store_whose_branch_is_checked_out_elsewhere(self):
+        # The store must be the branch's only checkout: a mirror none, a work tree itself alone
+        for setup in ("a mirror with a worktree on the branch", "a second worktree forced onto the branch"):
+            with self.subTest(setup):
+                w = basic()
+                other = os.path.join(w.root, "other-worktree")
+                if setup.startswith("a mirror"):
+                    store = os.path.join(w.root, "mirror.git")
+                    g(w.root, "clone", "-q", "--mirror", w.remote, store)
+                    g(store, "worktree", "add", "-q", other, w.branch)
+                else:
+                    store = True
+                    g(w.bare, "worktree", "add", "-q", "--force", other, w.branch)
+                w.write(other, {w.path("related-one-0000000b"): note("related-one-0000000b", related=[NOTE],
+                                                                     body="edited in the other checkout")})
+                head, status = g(other, "rev-parse", "HEAD"), g(other, "status", "--porcelain")
+                every = {repo: g(repo, "for-each-ref", "--format=%(refname) %(objectname)")
+                         for repo in (w.remote, w.bare)}
+                code, reply, err = w.run(store=store)
+                self.assertEqual((code, reply["category"]), (2, "store-branch-checked-out-elsewhere"), (reply, err))
+                self.assertEqual((g(other, "rev-parse", "HEAD"), g(other, "status", "--porcelain")), (head, status))
+                for repo, refs in every.items():
+                    self.assertEqual(g(repo, "for-each-ref", "--format=%(refname) %(objectname)"), refs, repo)
+
     def test_mirror_branch_moved_before_step_7(self):
         w = basic()
         mirror = os.path.join(w.root, "mirror.git")
@@ -588,13 +628,18 @@ class Push(unittest.TestCase):
                     self.assertEqual(g(repo, "for-each-ref", "--format=%(refname) %(objectname)"), refs, repo)
 
     def test_a_url_rewriting_rule_in_any_scope_refuses_the_store(self):
-        # R165: no rule of Git's URL rewriting is predicted; one that applies to the remote, in any scope, refuses
-        for scope in ("local", "worktree", "global", "include", "chained"):
-            with self.subTest(scope):
+        # R165: no rule of Git's URL rewriting is predicted; one that applies to the remote, in any scope, refuses. Each
+        # kind of rule alone, in each scope; the system scope through the Git wrapper (STUB_GIT_CONFIG_SYSTEM), which
+        # sets GIT_CONFIG_SYSTEM after the tool cleaned its environment, as /etc/gitconfig would be read
+        cases = [(scope, kind) for scope in ("local", "worktree", "global", "include", "system")
+                 for kind in ("insteadOf", "pushInsteadOf")] + [("chained", None)]
+        for scope, kind in cases:
+            with self.subTest(scope=scope, kind=kind):
                 w = basic()
                 other = os.path.join(w.root, "other.git")
                 g(w.root, "clone", "-q", "--bare", w.remote, other)
-                key, value = f"url.{other}.pushInsteadOf", w.remote
+                key, value = f"url.{other}.{kind}", w.remote
+                env = {}
                 if scope == "local":
                     g(w.store, "config", key, value)
                 elif scope == "worktree":
@@ -609,21 +654,29 @@ class Push(unittest.TestCase):
                     g(w.root, "config", "--file", os.path.join(w.root, "included"), key, value)
                     g(w.root, "config", "--file", os.path.join(w.root, ".gitconfig"), "include.path",
                       os.path.join(w.root, "included"))
+                elif scope == "system":
+                    g(w.root, "config", "--file", os.path.join(w.root, "system"), key, value)
+                    env = {"STUB_GIT_CONFIG_SYSTEM": os.path.join(w.root, "system")}
                 else:
                     # The round 3 reproduction: the remote's URL is an alias that insteadOf expands, and a pushInsteadOf
                     # matches the expanded URL
                     g(w.store, "config", "remote.origin.url", "memalias:")
                     g(w.store, "config", f"url.{w.remote}.insteadOf", "memalias:")
-                    g(w.store, "config", key, value)
+                    g(w.store, "config", f"url.{other}.pushInsteadOf", w.remote)
                 every = {repo: g(repo, "for-each-ref", "--format=%(refname) %(objectname)")
                          for repo in (w.remote, other, w.bare)}
-                code, reply, err = w.run()
+                code, reply, err = w.run(env=env)
                 self.assertEqual((code, reply["category"]), (1, "store-url-rewritten"), (reply, err))
                 for repo, refs in every.items():
                     self.assertEqual(g(repo, "for-each-ref", "--format=%(refname) %(objectname)"), refs, repo)
-        # A rule that applies to no URL of the remote leaves the store as it is
+        # A rule whose value is a strict prefix of the remote's URL applies too; one that applies to no URL of the
+        # remote, or names the remote's URL only as the URL it rewrites to, leaves the store as it is
+        w = basic()
+        g(w.store, "config", f"url.{w.root}/other.git.insteadOf", w.remote[:-4])
+        self.assertEqual(w.run()[1]["category"], "store-url-rewritten")
         w = basic()
         g(w.store, "config", "url.https://example.invalid/.insteadOf", "git@example.invalid:")
+        g(w.store, "config", f"url.{w.remote}.insteadOf", w.remote + "-and-more")
         self.assertEqual(w.run()[0], 0)
 
     def test_a_push_reported_done_but_not_on_the_branch_is_not_a_delete(self):
@@ -821,6 +874,36 @@ class Related(unittest.TestCase):
                         with self.assertRaises(tool.Unknown):
                             tool.relations(doc, NOTE)
 
+    def test_every_character_of_the_set_and_bytes_that_are_not_utf8(self):
+        # Every code point R164 names, and invalid UTF-8, in a key's value, a list item and the opening line's rest;
+        # and the characters it allows (TAB, LF, a BOM at the start) never refused
+        tool = load_tool()
+        points = [*range(0x00, 0x09), *range(0x0b, 0x20), *range(0x7f, 0xa0), 0x2028, 0x2029, 0xfeff, 0xfffe, 0xffff]
+        invalid = [b"\xff", b"\xc3", b"\xed\xa0\x80", b"\xc0\xaf", b"\xf8\x88\x80\x80\x80", b"\x80"]
+        def doc(insert, where):
+            head, value, item = b"---", b"lifecycle: permanent", b"  - observation"
+            if where == "value":
+                value += insert
+            elif where == "item":
+                item += insert
+            else:
+                head += insert
+            return b"\n".join([head, b"title: T", b"tags:", item, value, b"---", b"body", b""])
+        for where in ("value", "item", "opening line"):
+            for cp in points:
+                with self.subTest(where=where, cp=hex(cp)):
+                    with self.assertRaises(tool.Unknown):
+                        tool.relations(doc(chr(cp).encode("utf-8", "surrogatepass"), where), NOTE)
+            for raw in invalid:
+                with self.subTest(where=where, raw=raw):
+                    with self.assertRaises(tool.Unknown):
+                        tool.relations(doc(raw, where), NOTE)
+            for ok in (b"\t", "é".encode(), "\u00a0".encode()):
+                with self.subTest(where=where, allowed=ok):
+                    if where != "opening line":
+                        self.assertEqual(tool.relations(doc(ok, where), NOTE), ([], None))
+        self.assertEqual(tool.relations(b"\xef\xbb\xbf" + doc(b"", "value"), NOTE), ([], None))
+
     def test_the_round_3_reproduction_end_to_end(self):
         crnote = (b"---\ntitle: |-\n  foo\rrelatedTo:\r  - id: " + NOTE.encode()
                   + b"\r    type: related-to\rx: y\nlifecycle: permanent\n---\nbody\n")
@@ -829,6 +912,29 @@ class Related(unittest.TestCase):
         code, reply, err = w.run()
         self.assertEqual((code, reply["step"], reply["category"]), (1, 5, "related-form-unknown"), (reply, err))
         self.assertEqual(w.tip(), before)
+
+    def test_every_relation_type_mnemonic_keeps(self):
+        # Each of the six types, naming the note beside another item, is removed; an unknown type names nothing and is
+        # left; mnemonic's reader reads no relation to the deleted note afterwards
+        def typed(note_id, items):
+            text = f"---\ntitle: Title of {note_id}\ntags:\n  - observation\nlifecycle: permanent\nrelatedTo:\n"
+            text += "".join(f"  - id: {i}\n    type: {t}\n" for i, t in items)
+            return (text + "memoryVersion: 1\n---\nbody\n").encode()
+        kinds = ["related-to", "explains", "example-of", "supersedes", "derives-from", "follows", "bogus"]
+        raw = {f"{DIR}/typed-{n:08x}.md": typed(f"typed-{n:08x}", [(NOTE, kind), ("x-00000001", "follows")])
+               for n, kind in enumerate(kinds)}
+        w = World({NOTE: note(NOTE)}, raw=raw)
+        code, reply, err = w.run()
+        self.assertEqual((code, reply["related"]), (0, 6), (reply, err))
+        after = {}
+        for n, kind in enumerate(kinds):
+            path = f"{DIR}/typed-{n:08x}.md"
+            want = raw[path] if kind == "bogus" else typed(f"typed-{n:08x}", [("x-00000001", "follows")])
+            after[path] = w.remote_file(path)
+            self.assertEqual(after[path], want, kind)
+        if mnemonic_package():
+            for path, reading in zip(after, mnemonic("read", list(after.values()))):
+                self.assertEqual(reading["related"], ["x-00000001"], path)
 
     def test_an_item_of_a_type_mnemonic_skips_names_nothing(self):
         bogus = ("---\ntitle: R\nrelatedTo:\n  - id: " + NOTE + "\n    type: bogus\n  - id: x-00000001\n"
@@ -839,6 +945,17 @@ class Related(unittest.TestCase):
         self.assertEqual(w.remote_file(f"{DIR}/rel-0000000b.md"), bogus)
         if mnemonic_package():
             self.assertEqual(mnemonic("read", [bogus])[0]["related"], ["x-00000001"])
+
+    def test_the_deleted_notes_own_title_is_read_only_when_readable(self):
+        # The note under delete, with a character R164 refuses in its front matter: mnemonic cannot read it and takes
+        # its id for its title, and so does the commit subject; the delete still goes ahead
+        for name, ch in BREAKS.items():
+            with self.subTest(name):
+                data = f"---\ntitle: foo{ch}bar\ntags:\n  - observation\n---\nbody\n".encode()
+                w = World({}, raw={f"{DIR}/{NOTE}.md": data})
+                code, reply, err = w.run()
+                self.assertEqual(code, 0, (reply, err))
+                self.assertEqual(g(w.remote, "log", "-1", "--format=%s", w.tip()), f"forget: {NOTE}")
 
     def test_a_file_below_a_notes_folder_is_not_a_note(self):
         nested = note("nested-0000000f", related=[NOTE])
@@ -1341,6 +1458,13 @@ class Refusals(unittest.TestCase):
         self.assertEqual((code, reply["category"]), (0, "deleted"), (reply, err))
         self.assertIsNone(w.remote_blob(NOTE))
         self.assertEqual(state(), before)
+        # The guard runs without them too, keeping identity
+        names = w.guard_calls()[-1]["git_env"]
+        self.assertFalse(set(names) & {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                                       "GIT_COMMON_DIR", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
+                                       "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0",
+                                       "GIT_CONFIG_VALUE_0", "GIT_CEILING_DIRECTORIES", "GIT_GLOB_PATHSPECS"}, names)
+        self.assertIn("GIT_AUTHOR_NAME", names)
 
     def test_a_run_that_never_gets_the_lock_touches_nothing(self):
         # Two runs of one order: the one waiting for the lock gives up and leaves the holder's fetch ref alone
