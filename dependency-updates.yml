@@ -1,0 +1,4 @@
+# Renovate pull requests reviewed in this workspace. See /workflows/main/skills/dependency-updates/SKILL.md.
+operator: boblangley
+repos:
+  wyrd-company/wyrd.foo: /workspace/websites/wyrd.foo
