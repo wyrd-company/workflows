@@ -1,13 +1,7 @@
-# dependency-updates
+# Dependency updates
 
-The shared `standard-dependency-updates` DAG and Trowel's `workflow_run.completed` events start a review thread for each Renovate pull request in the repositories listed in `dependency-updates.yml`, once its checks finish. Each repository's threads open in its own T3 project, titled `Renovate: <owner/repo>#<number> at <head> (<attempt>)`, one at a time, and the workflow registers `boblangley` as each thread's git operator.
+Automated Renovate reviews are disabled in this workspace. The `dependency-updates.yml` settings file is deliberately absent, so the shared workflow queues no reviews and removes its Trowel hook.
 
-- How it works: `/workflows/main/README.md`, section Dependency updates
-- What the agents follow: `/workflows/main/skills/dependency-updates/SKILL.md`
-- Trowel snippet: `/etc/trowel/conf.d/50-dependency-updates.yml`, rewritten by each daily run
-- State: `~/.local/state/dependency-updates/repos/<owner>__<repo>.json`
-- Review one repository now: `dagu enqueue --config /etc/dagu/config.yml --params-stdin /workflows/main/sub-dags/dependency-updates-handle.yml <<<'{"REPO": "<owner/repo>"}'`
+To enable reviews again, restore the settings file through a GitPR against `workspace/airlock`, following [the setup guide](/workflows/main/skills/dependency-updates/references/setup.md). The former repository configuration is available in Git history.
 
-## Repositories
-
-Started with `wyrd-company/theairlock.app` (T3 project `/workspace/airlock/theairlock.app`), the only repository here with a Renovate configuration. `wyrd-company/airlock` has none and is not listed. Add repositories once the first reviews look right.
+The shared workflow and agent instructions are described in `/workflows/main/README.md` and `/workflows/main/skills/dependency-updates/SKILL.md`. Review state is stored under `~/.local/state/dependency-updates/repos/`.
