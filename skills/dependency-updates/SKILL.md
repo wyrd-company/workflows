@@ -64,11 +64,11 @@ Check that `git operator` shows an operator: the workflow registers one for your
 Fix the dependency update <pull request URL>: read and follow /workflows/main/skills/dependency-updates/references/fixing.md. The review with the findings is <review URL>. Copy the git operator from thread <your thread id>.
 ```
 
-The fixer reports one of: merged, escalated, or failed with the reason. Merged or escalated: [finish](#finish) once the escalation is answered. Failed: [escalate](#escalate).
+The fixer reports one of: merged, escalated, or failed with the reason. A report can arrive before the delegated run finishes cleanup. On a failed report, [escalate](#escalate); otherwise treat the report as progress. End the turn without finishing, and follow the delegate's `next` instruction for its completion. When it completes, use the completion result: merged or escalated, [finish](#finish) once any escalation is answered; failed, or completed without an outcome, escalate if not already escalated. A failed or cancelled delegated run without a report is a failure too. If the fixer reported an escalation, leave it open for the operator's answer even if its completion arrives in the meantime.
 
-A fixer can report its outcome before its delegated run has finished cleanup. Treat that message as progress and wait for the delegated task's completion before finishing this thread. If a completion notification arrives after an earlier finish, handle its outcome and [finish](#finish) again: the notification starts a new turn, so the earlier settlement does not settle that turn.
+If a completion notification arrives after an earlier finish, process it and finish again only when no escalation is awaiting an answer. The notification starts a new turn, so the earlier settlement does not settle that turn. If the pull request is confirmed merged but the fixer remains running and cannot finish, stop the delegated task and finish after its termination; retain any cleanup the fixer did not complete in its ledger for cleanup.
 
-Set a scheduled wake to periodically check on the fixer to ensure you do not miss if the PR has been merged.
+If the delegated task fails to wake this thread, follow the delegate's `next` instruction to recover its result rather than polling it.
 
 ## Escalate
 
