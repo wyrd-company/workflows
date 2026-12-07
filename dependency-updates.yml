@@ -3,3 +3,4 @@ operator: boblangley
 repos:  # each repository, and the T3 project its review threads open in
   wyrd-company/intentional: /workspace/intentional/intentional
   wyrd-company/intentional-release: /workspace/intentional/intentional-release
+  wyrd-company/azure-key-vault-github-app-token: /workspace/intentional/azure-key-vault-github-app-token
