@@ -27,7 +27,6 @@ repos:  # each repository, and the T3 project its review threads open in
   wyrd-company/toha: /workspace/tools/toha
   wyrd-company/t3code-client: /workspace/t3code/t3code-client
   wyrd-company/stack.wyrd.team: /workspace/websites/stack.wyrd.team
-  wyrd-company/wyrd.foo: /workspace/websites/wyrd.foo
   wyrd-company/astro-template: /workspace/workspaces/astro-template
   wyrd-company/azure-key-vault-github-app-token: /workspace/workspaces/azure-key-vault-github-app-token
   wyrd-company/workspaces-config: /workspace/workspaces/workspaces-config
