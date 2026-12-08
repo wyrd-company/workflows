@@ -1,6 +1,6 @@
 # Renovate pull requests reviewed in this workspace: see /workflows/main/skills/dependency-updates/SKILL.md.
 operator: boblangley
 repos:  # each repository, and the T3 project its review threads open in
-  wyrd-company/intentional: /workspace/intentional/intentional
+  # wyrd-company/intentional is left out until the CLI moves to intentional-cli; its Renovate pull requests wait until then.
   wyrd-company/intentional-release: /workspace/intentional/intentional-release
   wyrd-company/azure-key-vault-github-app-token: /workspace/intentional/azure-key-vault-github-app-token
