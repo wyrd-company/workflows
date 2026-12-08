@@ -68,7 +68,13 @@ The fixer reports one of: merged, escalated, or failed with the reason. A report
 
 If a completion notification arrives after an earlier finish, process it and finish again only when no escalation is awaiting an answer. The notification starts a new turn, so the earlier settlement does not settle that turn. If the pull request is confirmed merged but the fixer remains running and cannot finish, stop the delegated task and finish after its termination; retain any cleanup the fixer did not complete in its ledger for cleanup.
 
-If the delegated task fails to wake this thread, follow the delegate's `next` instruction to recover its result rather than polling it.
+Set a one-time scheduled wake for 20 minutes after starting the fixer, bound to this thread. Record its scheduled task ID in the ledger with a cleanup command that deletes it. The wake names the pull request and delegated task ID and asks this thread to check them. At the wake:
+
+- When the pull request has merged, stop a fixer that is still running and account for its remaining ledger cleanup. [Finish](#finish) once any escalation is answered.
+- When the fixer is still running and the pull request is open, set another one-time wake for 20 minutes and end the turn. Leave any unanswered escalation open.
+- When the fixer has ended without reporting an outcome, [escalate](#escalate). Otherwise process its outcome as above.
+
+On any other completion or escalation, remove the pending scheduled wake when it is no longer needed. This backstop handles a fixer that never sends a completion; it does not replace completion notifications.
 
 ## Escalate
 
