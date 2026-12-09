@@ -129,7 +129,7 @@ KEY_RE = re.compile(rf"delete/(.+)/({NOTE_ID})/([0-9a-f]{{40}})/([^/]+)")
 RUN_RE = re.compile(r"\d{4}-\d{2}-\d{2}\.[1-9]\d*")
 BRANCH_RE = re.compile(r"main|[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
-LAYOUTS = (("notes",), (".mnemonic", "notes"))
+NOTE_DIRS = ("notes", ".mnemonic/notes")
 REGULAR = ("100644", "100755")
 TERMINAL = ("blob-changed", "kept-on-purpose", "superseded")
 ATTEMPTS = 5          # attempts of steps 2 to 6 when the branch moves
@@ -144,12 +144,12 @@ CATEGORIES = {
     "usage": None, "invalid-key": None, "invalid-option": None, "kaizen-not-a-folder": None,
     "store-not-a-mirror": None,
     "fetch-failed": 2, "store-read-failed": 2, "note-path-not-a-file": 2,
-    "note-at-both-paths": 2, "notes-entry-not-a-file": 5, "related-form-unknown": 5,
+    "note-at-both-paths": 2, "notes-entry-not-a-file": 5, "related-form-unknown": 5, "build-failed": 5,
     "guard-not-found": 3, "guard-timeout": 3, "guard-reply-unexpected": 3, "guard-invalid": 3, "guard-refused": 3,
     "held-by-pull-request": 3, "lesson-not-settled": 3, "copies-disagree": 3, "sent-awaiting-receipt": 3,
     "guard-not-knowable": 3, "blob-changed": 2, "kept-on-purpose": 3, "superseded": 3,
-    "commit-not-as-planned": 5,
-    "push-refused": 6, "push-forced": 6, "push-outcome-unknown": 6, "branch-kept-moving": 6,
+    
+    "push-refused": 6, "push-outcome-unknown": 6, "branch-kept-moving": 6,
     "internal-error": None,
 }
 
@@ -238,54 +238,27 @@ class Store:
 
 # -- trees -------------------------------------------------------------------------------------------------------
 
-def children(store, tree):
-    """The direct entries of a tree: {name bytes: (mode, type, oid)}."""
-    data = git(store.path, "ls-tree", "-z", "--full-tree", tree)[1]
-    entries = {}
-    for record in data.split(b"\0"):
-        if not record:
-            continue
+def entries(store, tip, *paths):
+    """{path: (mode, type, oid)} of what ls-tree lists at the tip for the paths given; a path ending in / lists the
+    folder's direct entries."""
+    data = git(store.path, "ls-tree", "-z", tip, "--", *paths)[1]
+    found = {}
+    for record in filter(None, data.split(b"\0")):
         meta, name = record.split(b"\t", 1)
         mode, kind, oid = meta.decode().split()
-        if name in entries:
-            raise Stop("error", 2, "store-read-failed")
-        entries[name] = (mode, kind, oid)
-    return entries
-
-
-def walk(store, root_tree, parts):
-    """The entry at an exact path, by walking each tree by exact name: None when a component is missing; raises
-    when a component before the last exists and is not a tree (a path that cannot be read as notes)."""
-    tree = root_tree
-    for n, part in enumerate(parts):
-        entry = children(store, tree).get(part.encode())
-        if entry is None:
-            return None
-        if n == len(parts) - 1:
-            return entry
-        if entry[1] != "tree" or entry[0] != "040000":
-            raise Stop("error", 2, "note-path-not-a-file")
-        tree = entry[2]
-    return None
+        found[name.decode("utf-8", "surrogateescape")] = (mode, kind, oid)
+    return found
 
 
 def read_blobs(store, oids):
-    """The bytes of each blob, read with one cat-file and each checked against its id."""
-    if not oids:
-        return {}
+    """The bytes of each blob, read with one cat-file."""
     data = git(store.path, "cat-file", "--batch", data=("\n".join(oids) + "\n").encode())[1]
     blobs, at = {}, 0
     for oid in oids:
-        nl = data.find(b"\n", at)
-        header = data[at:nl].decode("ascii", "replace").split() if nl != -1 else []
-        if len(header) != 3 or header[0] != oid or header[1] != "blob" or not header[2].isdigit():
-            raise Stop("error", 2, "store-read-failed")
-        size = int(header[2])
-        body = data[nl + 1:nl + 1 + size]
-        if len(body) != size or hashlib.sha1(b"blob %d\0" % size + body).hexdigest() != oid:
-            raise Stop("error", 2, "store-read-failed")
-        blobs[oid] = body
-        at = nl + 1 + size + 1
+        nl = data.index(b"\n", at)
+        size = int(data[at:nl].split()[2])
+        blobs[oid] = data[nl + 1:nl + 1 + size]
+        at = nl + 2 + size
     return blobs
 
 
@@ -559,45 +532,30 @@ def receipt(store, tip, key):
 
 
 def locate(store, tip, note_id):
-    """Step 2's read of the note, all the guard needs: (path, head blob, root tree). The exact path is walked at both
-    layouts; anything at it but a regular file, or a folder on it that is not a folder, is a refusal."""
+    """Step 2's read of the note, all the guard needs: (path, head blob), from both layouts. Anything at the path but a
+    regular file is a refusal."""
     if tip is None:
-        return None, None, None
-    root = out(store.path, "rev-parse", "--verify", f"{tip}^{{tree}}")
-    found = []
-    for layout in LAYOUTS:
-        path = "/".join(layout) + f"/{note_id}.md"
-        entry = walk(store, root, layout + (f"{note_id}.md",))
-        if entry is not None:
-            if entry[1] != "blob" or entry[0] not in REGULAR:
-                raise Stop("error", 2, "note-path-not-a-file")
-            found.append((path, entry))
-        walk(store, root, layout)   # a folder of the layout that is not a folder cannot be read as notes
+        return None, None
+    found = entries(store, tip, *(f"{d}/{note_id}.md" for d in NOTE_DIRS))
     if len(found) > 1:
         raise Stop("error", 2, "note-at-both-paths")
-    path, entry = found[0] if found else (None, None)
-    return path, entry[2] if entry else None, root
+    for path, (mode, kind, oid) in found.items():
+        if kind != "blob" or mode not in REGULAR:
+            raise Stop("error", 2, "note-path-not-a-file")
+        return path, oid
+    return None, None
 
 
-def related_edits(store, root, note_id, path, blob):
+def related_edits(store, tip, note_id, path, blob):
     """Read after the guard acts: the note's title, and every note of both folders that names it, with its new bytes:
-    (title, {path: (mode, new bytes)}). The notes are a folder's direct `.md` entries, as mnemonic lists them (a
-    readdir of the folder); each must be a regular file. Anything deeper is not a note to mnemonic and is left."""
+    (title, {path: (mode, new bytes)}). The notes are a folder's direct `.md` entries, as mnemonic lists them."""
     others = {}
-    for layout in LAYOUTS:
-        folder = "/".join(layout)
-        entry = walk(store, root, layout)
-        if entry is None:
+    for p, (mode, kind, oid) in entries(store, tip, *(d + "/" for d in NOTE_DIRS)).items():
+        if not p.endswith(".md") or p == path:
             continue
-        if entry[1] != "tree":
+        if kind != "blob" or mode not in REGULAR:
             raise Stop("error", 5, "notes-entry-not-a-file")
-        for name, (mode, kind, oid) in children(store, entry[2]).items():
-            full = f"{folder}/{name.decode('utf-8', 'surrogateescape')}"
-            if not full.endswith(".md") or full == path:
-                continue
-            if kind != "blob" or mode not in REGULAR:
-                raise Stop("error", 5, "notes-entry-not-a-file")
-            others[full] = (mode, oid)
+        others[p] = (mode, oid)
     blobs = read_blobs(store, sorted({oid for _, oid in others.values()} | {blob}))
     title = title_of(blobs[blob])
     edits = {}
@@ -619,15 +577,15 @@ def build(store, tip, note_id, path, title, edits, key, run):
         os.mkdir(empty)
         index = {"GIT_INDEX_FILE": os.path.join(scratch, "index"), "GIT_WORK_TREE": empty,
                  "GIT_DIR": out(store.path, "rev-parse", "--path-format=absolute", "--git-dir", step=5)}
-        git(store.path, "read-tree", tip, env=index, step=5, category="commit-not-as-planned")
+        git(store.path, "read-tree", tip, env=index, step=5, category="build-failed")
         git(store.path, "update-index", "--force-remove", "--", path, env=index, step=5,
-            category="commit-not-as-planned")
+            category="build-failed")
         for p, (mode, data) in sorted(edits.items()):
             oid = out(store.path, "hash-object", "-w", "--stdin", "--no-filters", data=data, step=5,
-                      category="commit-not-as-planned")
+                      category="build-failed")
             git(store.path, "update-index", "--cacheinfo", f"{mode},{oid},{p}", env=index, step=5,
-                category="commit-not-as-planned")
-        tree = out(store.path, "write-tree", env=index, step=5, category="commit-not-as-planned")
+                category="build-failed")
+        tree = out(store.path, "write-tree", env=index, step=5, category="build-failed")
         shown = title or note_id
         message = (f"forget: {shown}\n\nDeleted note and cleaned up {len(edits)} reference(s)\n\n"
                    f"- Note: {note_id} ({shown})\n\n"
@@ -635,17 +593,9 @@ def build(store, tip, note_id, path, title, edits, key, run):
         msg = os.path.join(scratch, "message")
         with open(msg, "w", encoding="utf-8") as handle:
             handle.write(message)
-        commit = out(store.path, "commit-tree", tree, "-p", tip, "-F", msg, step=5, category="commit-not-as-planned")
+        commit = out(store.path, "commit-tree", tree, "-p", tip, "-F", msg, step=5, category="build-failed")
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
-    # What the commit changes is exactly the plan: the note, and the related notes' new bytes, on the one parent
-    if out(store.path, "rev-parse", f"{commit}^@", step=5, category="commit-not-as-planned").split() != [tip]:
-        raise Stop("error", 5, "commit-not-as-planned")
-    data = git(store.path, "diff-tree", "-r", "-z", "--no-renames", "--name-status", tip, commit, step=5,
-               category="commit-not-as-planned")[1].split(b"\0")
-    changed = {data[i + 1].decode("utf-8", "surrogateescape"): data[i].decode() for i in range(0, len(data) - 1, 2)}
-    if changed != dict({path: "D"}, **{p: "M" for p in edits}):
-        raise Stop("error", 5, "commit-not-as-planned")
     return commit
 
 
@@ -653,30 +603,16 @@ def push(store, commit, tip):
     """Step 6: the one commit to the one ref, leased on the tip it was built on, without tags. Returns 'pushed',
     'moved' (GitHub refused: the branch is not at the tip) or 'unknown'. Raises for any other refusal."""
     ref = f"refs/heads/{store.branch}"
-    config = ["-c", "push.followTags=false", "-c", "push.recurseSubmodules=no", "-c", "push.gpgSign=false"]
-    # git applies the remote's settings to a push to its URL; a mirror's would push every ref
-    config += ["-c", f"remote.{store.remote}.mirror=false"]
-    code, data, _ = git(store.path, *config, "push", "--porcelain", "--no-follow-tags",
+    # A push to a mirror's remote would push every ref
+    code, data, _ = git(store.path, "-c", "remote.origin.mirror=false", "push", "--porcelain", "--no-follow-tags",
                         f"--force-with-lease={ref}:{tip}", store.remote, f"{commit}:{ref}",
                         timeout=GIT_TIMEOUT, check=False)
-    lines = [line for line in data.decode("utf-8", "replace").splitlines() if line.count("\t") >= 2]
-    if len(lines) > 1 or any(not line.split("\t")[1] == f"{commit}:{ref}" for line in lines):
+    if code == 0:
+        return "pushed"
+    if re.search(rb"^!\t.*\t\[rejected\] \((stale info|fetch first|non-fast-forward)\)", data, re.M):
+        return "moved"
+    if re.search(rb"^!\t", data, re.M):
         raise Stop("error", 6, "push-refused")
-    flag = lines[0][0] if lines else None
-    if flag == "+":
-        raise Stop("error", 6, "push-forced")
-    if flag == "!":
-        reason = lines[0].split("\t", 2)[2]
-        if re.match(r"\[rejected\] \((stale info|fetch first|non-fast-forward)\)", reason):
-            return "moved"
-        raise Stop("error", 6, "push-refused")
-    if code == 0 and flag == " ":
-        # Read the branch back on GitHub: the delete counts only once the branch is at its commit
-        code, data, _ = git(store.path, "ls-remote", "--exit-code", "--refs", store.remote, ref, timeout=GIT_TIMEOUT,
-                            check=False)
-        heads = [line.split("\t") for line in data.decode().splitlines()]
-        if code == 0 and heads == [[commit, ref]]:
-            return "pushed"
     return "unknown"
 
 
@@ -689,7 +625,7 @@ def attempt_all(args, store):
         # Before the guard, only what it needs: the receipt and the note's blob at the head
         tip = fetch(store)
         found = receipt(store, tip, args.key)
-        path, head_blob, root = locate(store, tip, note_id)
+        path, head_blob = locate(store, tip, note_id)
         reply = guard(args, head_blob, found)
         base = {"attempts": n, "path": path}
         if reply["decision"] == "found":
@@ -706,7 +642,7 @@ def attempt_all(args, store):
         if path is None or head_blob != blob or found is not None:
             raise Stop("error", 3, "guard-reply-unexpected", **base)
         # Step 5, read only now: the notes that name the note, and the commit
-        title, edits = related_edits(store, root, note_id, path, head_blob)
+        title, edits = related_edits(store, tip, note_id, path, head_blob)
         commit = build(store, tip, note_id, path, title, edits, args.key, run)
         outcome = push(store, commit, tip)
         if outcome == "pushed":
