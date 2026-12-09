@@ -114,7 +114,6 @@ Commits and pushes are made by whoever runs it: a Dagu step runs it under `as-op
 T3 thread under its registered operator.
 """
 
-import fcntl
 import hashlib
 import json
 import os
@@ -124,7 +123,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import time
 
 NOTE_ID = r"[a-z0-9][a-z0-9-]*-[0-9a-f]{8}"
 KEY_RE = re.compile(rf"delete/(.+)/({NOTE_ID})/([0-9a-f]{{40}})/([^/]+)")
@@ -134,6 +132,9 @@ SHA_RE = re.compile(r"[0-9a-f]{40}")
 LAYOUTS = (("notes",), (".mnemonic", "notes"))
 REGULAR = ("100644", "100755")
 TERMINAL = {"blob-changed": 2, "kept-on-purpose": 3, "superseded": 3}
+ATTEMPTS = 5          # attempts of steps 2 to 6 when the branch moves
+GIT_TIMEOUT = 120     # seconds for each network git command
+GUARD_TIMEOUT = 600   # seconds the guard may take
 EXIT = {"deleted": 0, "found": 10, "recoverable": 11, "terminal": 12, "invalid": 2, "error": 1}
 
 # Every category a reply or a notice can carry, with the step it belongs to. A test reads every Stop(...) and
@@ -142,11 +143,9 @@ CATEGORIES = {
     "deleted": 6, "found": 3,
     "usage": None, "invalid-key": None, "invalid-option": None, "kaizen-not-a-folder": None,
     "store-not-a-mirror": None,
-    "lock-held": 1,
-    "fetch-failed": 2, "store-incomplete": 2, "store-read-failed": 2, "note-path-not-a-file": 2,
+    "fetch-failed": 2, "store-read-failed": 2, "note-path-not-a-file": 2,
     "note-at-both-paths": 2, "notes-entry-not-a-file": 5, "related-form-unknown": 5,
-    "guard-not-found": 3, "guard-timeout": 3, "kaizen-schema-unreadable": 3, "store-push-url-differs": None,
-    "store-url-rewritten": None, "guard-reply-outside-contract": 3, "guard-invalid": 3,
+    "guard-not-found": 3, "guard-timeout": 3, "kaizen-schema-unreadable": 3,  "guard-reply-outside-contract": 3, "guard-invalid": 3,
     "held-by-pull-request": 3, "lesson-not-settled": 3, "copies-disagree": 3, "sent-awaiting-receipt": 3,
     "guard-not-knowable": 3, "blob-changed": 2, "kept-on-purpose": 3, "superseded": 3,
     "commit-not-as-planned": 5,
@@ -162,19 +161,6 @@ class Stop(Exception):
         super().__init__(category)
         assert category in CATEGORIES, category
         self.kind, self.step, self.category, self.more = kind, step, category, more
-
-
-def env_int(name, default):
-    value = os.environ.get(name, "")
-    if not value:
-        return default
-    if not re.fullmatch(r"[1-9]\d*", value):
-        raise Stop("invalid", None, "invalid-option")
-    return int(value)
-
-
-def state_home():
-    return os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
 
 
 # -- git ---------------------------------------------------------------------------------------------------------
@@ -212,7 +198,7 @@ def git(cwd, *args, data=None, env=None, timeout=None, check=True, step=2, categ
     with the category given and the subcommand that failed; git's own words never reach a reply."""
     full = clean_environment(env)
     try:
-        proc = subprocess.run(["git", "-C", cwd, *args], input=data, capture_output=True, env=full, timeout=timeout)
+        proc = subprocess.run(["git", "-C", cwd, *args], input=data, capture_output=True, env=full, timeout=GIT_TIMEOUT)
     except subprocess.TimeoutExpired:
         if check:
             raise Stop("error", step, category, git=subcommand(args), exit=None)
@@ -245,39 +231,6 @@ class Store:
                 or git(path, "config", "--bool", "remote.origin.mirror", check=False)[1].decode().strip() != "true":
             raise Stop("invalid", None, "store-not-a-mirror")
         self.remote = "origin"
-        # Fetch, look up, push and read back all go to the one URL the remote fetches from; a remote whose push URLs
-        # differ from it (pushurl, pushInsteadOf, several URLs) is a store this tool does not push from
-        code_fetch, data, _ = git(path, "remote", "get-url", "--all", self.remote, check=False)
-        fetch_urls = data.decode("utf-8", "surrogateescape").splitlines()
-        code_push, data, _ = git(path, "remote", "get-url", "--push", "--all", self.remote, check=False)
-        push_urls = data.decode("utf-8", "surrogateescape").splitlines()
-        # No URL rewriting at all (R165): Git's insteadOf and pushInsteadOf rules are not predicted here. A rule in any
-        # scope this store's git calls read (system, global, includes, local, worktree) that matches the remote's
-        # configured URL or the URL it expands to refuses the store.
-        _, data, _ = git(path, "config", "--get-all", f"remote.{self.remote}.url", check=False)
-        configured = data.decode("utf-8", "surrogateescape").splitlines()
-        _, data, _ = git(path, "config", "--null", "--get-regexp", r"^url\..*\.(insteadof|pushinsteadof)$",
-                            check=False)
-        for record in data.decode("utf-8", "surrogateescape").split("\0"):
-            if not record:
-                continue
-            prefix = record.split("\n", 1)[1] if "\n" in record else ""
-            # A URL is only expanded by an insteadOf rule that matches it as configured, so the configured URL is the
-            # one to check: that rule refuses the store before any expansion matters
-            if any(url.startswith(prefix) for url in configured):
-                raise Stop("error", None, "store-url-rewritten")
-        if code_fetch or code_push or len(fetch_urls) != 1 or push_urls != fetch_urls:
-            raise Stop("error", None, "store-push-url-differs")
-        self.url = fetch_urls[0]
-
-    def complete(self):
-        """A shallow or partial store cannot prove a receipt absent or read every note (R143: not knowable)."""
-        if out(self.path, "rev-parse", "--is-shallow-repository") != "false":
-            raise Stop("recoverable", 2, "store-incomplete")
-        code, data, _ = git(self.path, "config", "--get-regexp", r"^(remote\..*\.promisor|extensions\.partialclone)$",
-                            check=False)
-        if code == 0 and data.strip():
-            raise Stop("recoverable", 2, "store-incomplete")
 
     def forget_fetched(self):
         git(self.path, "update-ref", "-d", self.fetched, check=False)
@@ -708,7 +661,7 @@ def guard(args, head_blob, found):
     if args.pulls:
         cmd += ["--pulls", args.pulls]
     try:
-        proc = subprocess.run(cmd, capture_output=True, timeout=env_int("MEMORY_DELETE_GUARD_TIMEOUT", 600),
+        proc = subprocess.run(cmd, capture_output=True, timeout=GUARD_TIMEOUT,
                               env=clean_environment())
     except FileNotFoundError:
         raise Stop("error", 3, "guard-not-found")
@@ -731,16 +684,16 @@ def guard(args, head_blob, found):
 
 # -- one attempt -------------------------------------------------------------------------------------------------
 
-def fetch(store, timeout):
+def fetch(store):
     """Step 2's fetch: the branch's tip on GitHub, into the tool's own ref. None when the branch is not on GitHub."""
-    code, _, _ = git(store.path, "ls-remote", "--exit-code", "--refs", store.url, f"refs/heads/{store.branch}",
-                     timeout=timeout, check=False)
+    code, _, _ = git(store.path, "ls-remote", "--exit-code", "--refs", store.remote, f"refs/heads/{store.branch}",
+                     timeout=GIT_TIMEOUT, check=False)
     if code == 2:
         return None
     if code != 0:
         raise Stop("recoverable", 2, "fetch-failed")
     code, _, _ = git(store.path, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
-                     store.url, f"+refs/heads/{store.branch}:{store.fetched}", timeout=timeout, check=False)
+                     store.remote, f"+refs/heads/{store.branch}:{store.fetched}", timeout=GIT_TIMEOUT, check=False)
     if code != 0:
         raise Stop("recoverable", 2, "fetch-failed")
     return out(store.path, "rev-parse", "--verify", f"{store.fetched}^{{commit}}")
@@ -850,7 +803,7 @@ def build(store, tip, note_id, path, title, edits, key, run):
     return commit
 
 
-def push(store, commit, tip, timeout):
+def push(store, commit, tip):
     """Step 6: the one commit to the one ref, leased on the tip it was built on, without tags. Returns 'pushed',
     'moved' (GitHub refused: the branch is not at the tip) or 'unknown'. Raises for any other refusal."""
     ref = f"refs/heads/{store.branch}"
@@ -858,8 +811,8 @@ def push(store, commit, tip, timeout):
     # git applies the remote's settings to a push to its URL; a mirror's would push every ref
     config += ["-c", f"remote.{store.remote}.mirror=false"]
     code, data, _ = git(store.path, *config, "push", "--porcelain", "--no-follow-tags",
-                        f"--force-with-lease={ref}:{tip}", store.url, f"{commit}:{ref}",
-                        timeout=timeout, check=False)
+                        f"--force-with-lease={ref}:{tip}", store.remote, f"{commit}:{ref}",
+                        timeout=GIT_TIMEOUT, check=False)
     lines = [line for line in data.decode("utf-8", "replace").splitlines() if line.count("\t") >= 2]
     if len(lines) > 1 or any(not line.split("\t")[1] == f"{commit}:{ref}" for line in lines):
         raise Stop("error", 6, "push-refused")
@@ -873,7 +826,7 @@ def push(store, commit, tip, timeout):
         raise Stop("error", 6, "push-refused")
     if code == 0 and flag == " ":
         # Read the branch back on GitHub: the delete counts only once the branch is at its commit
-        code, data, _ = git(store.path, "ls-remote", "--exit-code", "--refs", store.url, ref, timeout=timeout,
+        code, data, _ = git(store.path, "ls-remote", "--exit-code", "--refs", store.remote, ref, timeout=GIT_TIMEOUT,
                             check=False)
         heads = [line.split("\t") for line in data.decode().splitlines()]
         if code == 0 and heads == [[commit, ref]]:
@@ -883,35 +836,16 @@ def push(store, commit, tip, timeout):
 
 # -- the run -----------------------------------------------------------------------------------------------------
 
-def lock():
-    path = os.environ.get("MEMORY_PUSH_LOCK") or os.path.join(state_home(), "memory-push.lock")
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o644)
-    deadline = time.monotonic() + env_int("MEMORY_DELETE_LOCK_WAIT", 300)
-    while True:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return fd
-        except BlockingIOError:
-            if time.monotonic() >= deadline:
-                os.close(fd)
-                raise Stop("recoverable", 1, "lock-held")
-            time.sleep(1)
-
-
 GUARD_REFUSALS = {"held-by-pull-request", "lesson-not-settled", "copies-disagree", "sent-awaiting-receipt",
                   "guard-not-knowable"}
 
 
 def attempt_all(args, store):
-    timeout = env_int("MEMORY_DELETE_GIT_TIMEOUT", 120)
-    attempts = env_int("MEMORY_DELETE_ATTEMPTS", 5)
     note_id, blob, run = args.note_id, args.blob, args.run
     last = None
-    for n in range(1, attempts + 1):
+    for n in range(1, ATTEMPTS + 1):
         # Before the guard, only what it needs: the receipt and the note's blob at the head
-        tip = fetch(store, timeout)
-        store.complete()
+        tip = fetch(store)
         found = receipt(store, tip, args.key)
         path, head_blob, root = locate(store, tip, note_id)
         code, name, receipt_commit = guard(args, head_blob, found)
@@ -931,12 +865,12 @@ def attempt_all(args, store):
         # Step 5, read only now: the notes that name the note, and the commit
         title, edits = related_edits(store, root, note_id, path, head_blob)
         commit = build(store, tip, note_id, path, title, edits, args.key, run)
-        outcome = push(store, commit, tip, timeout)
+        outcome = push(store, commit, tip)
         if outcome == "pushed":
             return "deleted", dict(base, commit=commit, related=len(edits))
         last = outcome
     raise Stop("recoverable", 6, "push-outcome-unknown" if last == "unknown" else "branch-kept-moving",
-               attempts=attempts)
+               attempts=ATTEMPTS)
 
 
 class Args:
@@ -992,14 +926,11 @@ def main(argv):
              "refusal": None, "category": None, "commit": None, "branch": None, "path": None, "store": None,
              "attempts": 0, "related": None,
              "git": None, "exit": None}
-    fd = None
     args = None
     store = None
     try:
         args = parse(argv)
         reply.update(key=args.key, branch=args.branch)
-        # The store, and so its fetch ref, only once this run holds the lock: a run that never gets it touches nothing
-        fd = lock()
         store = Store(args.store, args.branch, args.key)
         reply["store"] = store.path
         kind, result = attempt_all(args, store)
@@ -1019,8 +950,6 @@ def main(argv):
                 store.forget_fetched()
             except Exception:
                 pass
-    if fd is not None:
-        os.close(fd)
     try:
         sys.stdout.write(json.dumps(reply, indent=2, sort_keys=True) + "\n")
         sys.stdout.flush()
