@@ -61,26 +61,19 @@ def clean_environment(extra=None):
     return env
 
 
-def subcommand(args):
-    """The git subcommand of an argument list, past any `-c name=value`: named in a reply, never its output."""
-    rest = list(args)
-    while rest[:1] == ["-c"]:
-        rest = rest[2:]
-    return rest[0] if rest else None
-
-
 def git(cwd, *args, data=None, env=None, check=True, step=2, category="store-read-failed"):
     """Run git in cwd. Returns (code, stdout bytes, stderr text). With check, a nonzero exit raises Stop(error)
-    with the category given and the subcommand that failed; git's own words never reach a reply."""
+    with the category given and the subcommand that failed, and git's own words go to stderr."""
     full = clean_environment(env)
     try:
         proc = subprocess.run(["git", "-C", cwd, *args], input=data, capture_output=True, env=full, timeout=GIT_TIMEOUT)
     except subprocess.TimeoutExpired:
         if check:
-            raise Stop("error", step, category, git=subcommand(args), exit=None)
+            raise Stop("error", step, category, git=args[0], exit=None)
         return 124, b"", "timed out"
     if check and proc.returncode != 0:
-        raise Stop("error", step, category, git=subcommand(args), exit=proc.returncode)
+        sys.stderr.write(proc.stderr.decode("utf-8", "replace"))
+        raise Stop("error", step, category, git=args[0], exit=proc.returncode)
     return proc.returncode, proc.stdout, proc.stderr.decode("utf-8", "replace")
 
 
