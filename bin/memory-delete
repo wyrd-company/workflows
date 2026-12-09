@@ -131,7 +131,7 @@ BRANCH_RE = re.compile(r"main|[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 LAYOUTS = (("notes",), (".mnemonic", "notes"))
 REGULAR = ("100644", "100755")
-TERMINAL = {"blob-changed": 2, "kept-on-purpose": 3, "superseded": 3}
+TERMINAL = ("blob-changed", "kept-on-purpose", "superseded")
 ATTEMPTS = 5          # attempts of steps 2 to 6 when the branch moves
 GIT_TIMEOUT = 120     # seconds for each network git command
 GUARD_TIMEOUT = 600   # seconds the guard may take
@@ -145,7 +145,7 @@ CATEGORIES = {
     "store-not-a-mirror": None,
     "fetch-failed": 2, "store-read-failed": 2, "note-path-not-a-file": 2,
     "note-at-both-paths": 2, "notes-entry-not-a-file": 5, "related-form-unknown": 5,
-    "guard-not-found": 3, "guard-timeout": 3, "kaizen-schema-unreadable": 3,  "guard-reply-outside-contract": 3, "guard-invalid": 3,
+    "guard-not-found": 3, "guard-timeout": 3, "guard-reply-unexpected": 3, "guard-invalid": 3, "guard-refused": 3,
     "held-by-pull-request": 3, "lesson-not-settled": 3, "copies-disagree": 3, "sent-awaiting-receipt": 3,
     "guard-not-knowable": 3, "blob-changed": 2, "kept-on-purpose": 3, "superseded": 3,
     "commit-not-as-planned": 5,
@@ -488,171 +488,9 @@ def title_of(data):
 
 # -- the guard ---------------------------------------------------------------------------------------------------
 
-class Duplicate(ValueError):
-    pass
-
-
-def strict_json(text):
-    """JSON decoded only when it is one value with no member repeated at any depth and no NaN or Infinity: a reply
-    or a count that could be read two ways is never read at all."""
-    def pairs(items):
-        out_ = {}
-        for name, value in items:
-            if name in out_:
-                raise Duplicate(name)
-            out_[name] = value
-        return out_
-
-    def constant(name):
-        raise ValueError(name)
-
-    return json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
-
-
-def schema_pattern(text, name):
-    """The `pattern` of one definition in a schema written as YAML, read from its own lines: the definition's key at
-    two spaces, then `    pattern: <plain, 'single' or "double" quoted scalar>`. None when it is not there in that
-    form."""
-    lines = text.split("\n")
-    for i, line in enumerate(lines):
-        if line.rstrip() != f"  {name}:":
-            continue
-        for more in lines[i + 1:]:
-            if more.strip() and not more.startswith("    "):
-                return None
-            m = re.fullmatch(r"    pattern: (.+)", more.rstrip())
-            if m:
-                value = m[1]
-                if value.startswith("'"):
-                    return value[1:-1].replace("''", "'") if re.fullmatch(r"'(?:[^']|'')*'", value) else None
-                if value.startswith('"'):
-                    try:
-                        return json.loads(value)
-                    except ValueError:
-                        return None
-                return value
-        return None
-    return None
-
-
-def pull_request_key_rule(args):
-    """The pull-request key grammar of the records the guard read: `$defs.pull-request-key.pattern` of
-    records/nightly-memory/schemas/common.schema.yml at the Kaizen commit, matched as the records' checker does
-    (jsonschema: re.search). The tool keeps no copy of it."""
-    code, data, _ = git(args.kaizen, "cat-file", "blob", f"{args.commit}:records/nightly-memory/schemas/common.schema.yml",
-                        check=False)
-    if code != 0:
-        return None
-    pattern = schema_pattern(data.decode("utf-8", "replace"), "pull-request-key")
-    try:
-        return re.compile(pattern) if pattern else None
-    except re.error:
-        return None
-
-REPLY_KEYS = ("decision", "key", "terminal", "step", "refusal", "why", "holds", "unsettled", "receipt", "ends", "path",
-              "later", "ref", "tip", "conflict", "owed", "unknown", "kaizen")
-ALWAYS_NULL = ("ends", "path", "later", "ref", "tip", "owed", "unknown")
-
-
-def null(v):
-    return v is None
-
-
-def is_false(v):
-    return v is False
-
-
-def is_true(v):
-    return v is True
-
-
-def text_(v):
-    return type(v) is str and v != ""
-
-
-def holds_list(rule):
-    def check(v):
-        return rule is not None and type(v) is list and len(v) > 0 \
-            and all(type(x) is str and rule.search(x) is not None for x in v)
-    return check
-
-
-def unsettled_list(v):
-    return type(v) is list and len(v) > 0 and all(type(x) is dict and set(x) == {"lesson", "why"}
-                                                  and text_(x["lesson"]) and text_(x["why"]) for x in v)
-
-
-def receipt_(v):
-    return type(v) is str and SHA_RE.fullmatch(v) is not None
-
-
-def exactly(want):
-    """A rule that holds only for a value of want's own type equal to it (so True is never 1, and a str rule never
-    answers NotImplemented)."""
-    return lambda v: type(v) is type(want) and v == want
-
-
-# One contract per decision, from task 15's README (Lifecycle, The command) and may_delete at kaizen 51192b8:
-# each names its exit code and, for each reply key besides key, kaizen and the always-null ones, its rule.
-# A refusal for now has four shapes. `found` also requires the receipt the tool passed, when it passed one.
-GUARD_CONTRACT = {
-    "act": (0, {"decision": exactly("act"), "terminal": is_false, "step": null, "refusal": null, "why": text_,
-                "holds": null, "unsettled": null, "receipt": null, "conflict": null}),
-    "found": (10, {"decision": exactly("found"), "terminal": is_false, "step": null, "refusal": null, "why": text_,
-                   "holds": null, "unsettled": null, "receipt": receipt_, "conflict": null}),
-    "held-by-pull-request": (11, {"decision": exactly("refuse"), "terminal": is_false, "step": exactly(3),
-                                  "refusal": null, "why": text_, "holds": "holds", "unsettled": null,
-                                  "receipt": null, "conflict": null}),
-    "lesson-not-settled": (11, {"decision": exactly("refuse"), "terminal": is_false, "step": exactly(3),
-                                "refusal": null, "why": text_, "holds": null, "unsettled": unsettled_list,
-                                "receipt": null, "conflict": null}),
-    "copies-disagree": (11, {"decision": exactly("refuse"), "terminal": is_false, "step": null, "refusal": null,
-                             "why": text_, "holds": null, "unsettled": null, "receipt": null, "conflict": is_true}),
-    "sent-awaiting-receipt": (11, {"decision": exactly("refuse"), "terminal": is_false, "step": null, "refusal": null,
-                                   "why": text_, "holds": null, "unsettled": null, "receipt": null,
-                                   "conflict": is_false}),
-    "guard-not-knowable": (11, {"decision": exactly("refuse"), "terminal": is_false, "step": null, "refusal": null,
-                                "why": text_, "holds": null, "unsettled": null, "receipt": null, "conflict": null}),
-    **{refusal: (12, {"decision": exactly("refuse"), "terminal": is_true, "step": exactly(step),
-                      "refusal": exactly(refusal), "why": text_, "holds": null, "unsettled": null, "receipt": null,
-                      "conflict": null}) for refusal, step in TERMINAL.items()},
-    "guard-invalid": (2, {"decision": exactly("invalid"), "terminal": null, "step": null, "refusal": null,
-                          "why": text_, "holds": null, "unsettled": null, "receipt": null, "conflict": null}),
-}
-
-
-def classify(code, reply, args, found, pr_key=None):
-    """The one contract the guard's exit code and reply meet exactly, or None. Every key must be present, nothing
-    else, each rule must hold, and the reply must be about this key, checkout and commit. pr_key: the compiled
-    pull-request key grammar that each `holds` item must meet (pull_request_key_rule)."""
-    if type(code) is not int or not isinstance(reply, dict) or set(reply) != set(REPLY_KEYS):
-        return None
-    if reply["key"] != args.key or not isinstance(reply["kaizen"], dict) \
-            or reply["kaizen"] != {"dir": args.kaizen, "commit": args.commit}:
-        return None
-    if any(reply[k] is not None for k in ALWAYS_NULL):
-        return None
-    matches = []
-    for name, (exit_code, rules) in GUARD_CONTRACT.items():
-        if exit_code != code:
-            continue
-        try:
-            if all((holds_list(pr_key) if rule == "holds" else rule)(reply[k]) is True for k, rule in rules.items()):
-                matches.append(name)
-        except Exception:
-            continue
-    if len(matches) != 1:
-        return None
-    name = matches[0]
-    if found is not None and name not in ("found", "guard-invalid", "guard-not-knowable"):
-        return None   # with a receipt in hand the guard decides found first (I4)
-    if name == "found" and found is not None and reply["receipt"] != found:
-        return None
-    return name
-
-
 def guard(args, head_blob, found):
-    """Steps 2 and 3: lifecycle.py may-delete at the Kaizen commit. Returns (exit code, contract name, receipt)."""
+    """Steps 2 and 3: lifecycle.py may-delete at the Kaizen commit. Returns its reply, once its exit code matches its
+    decision and it answers for this key."""
     script = os.path.join(args.kaizen, "records", "nightly-memory", "lifecycle.py")
     cmd = ["uv", "run", "-q", "--locked", script, "may-delete", args.key, "--kaizen", args.kaizen,
            "--commit", args.commit, "--head-blob", head_blob or "absent"]
@@ -661,25 +499,33 @@ def guard(args, head_blob, found):
     if args.pulls:
         cmd += ["--pulls", args.pulls]
     try:
-        proc = subprocess.run(cmd, capture_output=True, timeout=GUARD_TIMEOUT,
-                              env=clean_environment())
+        proc = subprocess.run(cmd, capture_output=True, timeout=GUARD_TIMEOUT, env=clean_environment())
     except FileNotFoundError:
         raise Stop("error", 3, "guard-not-found")
     except subprocess.TimeoutExpired:
         raise Stop("recoverable", 3, "guard-timeout")
     try:
-        reply = strict_json(proc.stdout.decode("utf-8"))
+        reply = json.loads(proc.stdout)
     except ValueError:
         reply = None
-    pr_key = None
-    if isinstance(reply, dict) and reply.get("holds") is not None:
-        pr_key = pull_request_key_rule(args)
-        if pr_key is None:
-            raise Stop("error", 3, "kaizen-schema-unreadable")
-    name = classify(proc.returncode, reply, args, found, pr_key)
-    if name is None:
-        raise Stop("error", 3, "guard-reply-outside-contract")
-    return proc.returncode, name, (reply["receipt"] if name == "found" else None)
+    decision = reply.get("decision") if isinstance(reply, dict) else None
+    expected = {"act": 0, "found": 10, "invalid": 2}.get(decision)
+    if decision == "refuse":
+        expected = 12 if reply.get("terminal") is True else 11
+    if expected is None or proc.returncode != expected or reply.get("key") != args.key:
+        raise Stop("error", 3, "guard-reply-unexpected")
+    return reply
+
+
+def refused_for_now(reply):
+    """The category of the guard's refusal for now, from the shape of its reply."""
+    if reply.get("holds"):
+        return "held-by-pull-request"
+    if reply.get("unsettled"):
+        return "lesson-not-settled"
+    if reply.get("conflict") is not None:
+        return "copies-disagree" if reply["conflict"] else "sent-awaiting-receipt"
+    return "guard-not-knowable"
 
 
 # -- one attempt -------------------------------------------------------------------------------------------------
@@ -836,10 +682,6 @@ def push(store, commit, tip):
 
 # -- the run -----------------------------------------------------------------------------------------------------
 
-GUARD_REFUSALS = {"held-by-pull-request", "lesson-not-settled", "copies-disagree", "sent-awaiting-receipt",
-                  "guard-not-knowable"}
-
-
 def attempt_all(args, store):
     note_id, blob, run = args.note_id, args.blob, args.run
     last = None
@@ -848,20 +690,21 @@ def attempt_all(args, store):
         tip = fetch(store)
         found = receipt(store, tip, args.key)
         path, head_blob, root = locate(store, tip, note_id)
-        code, name, receipt_commit = guard(args, head_blob, found)
+        reply = guard(args, head_blob, found)
         base = {"attempts": n, "path": path}
-        if name == "found":
-            # The store is brought up to the head that holds the receipt; a receipt only the records hold moves nothing
-            return "found", dict(base, commit=receipt_commit)
-        if code == 12:
-            raise Stop("terminal", TERMINAL[name], name, refusal=name, **base)
-        if name in GUARD_REFUSALS:
-            raise Stop("recoverable", 3, name, **base)
-        if name == "guard-invalid":
-            raise Stop("invalid", 3, name, **base)
-        # name == act: the guard holds
+        if reply["decision"] == "found":
+            return "found", dict(base, commit=reply.get("receipt"))
+        if reply["decision"] == "invalid":
+            raise Stop("invalid", 3, "guard-invalid", **base)
+        if reply["decision"] == "refuse" and reply["terminal"]:
+            refusal = reply.get("refusal")
+            raise Stop("terminal", reply.get("step"), refusal if refusal in TERMINAL else "guard-refused", refusal=refusal,
+                       **base)
+        if reply["decision"] == "refuse":
+            raise Stop("recoverable", 3, refused_for_now(reply), **base)
+        # act: only for the note at the blob judged, with no earlier delete found
         if path is None or head_blob != blob or found is not None:
-            raise Stop("error", 3, "guard-reply-outside-contract", **base)
+            raise Stop("error", 3, "guard-reply-unexpected", **base)
         # Step 5, read only now: the notes that name the note, and the commit
         title, edits = related_edits(store, root, note_id, path, head_blob)
         commit = build(store, tip, note_id, path, title, edits, args.key, run)
