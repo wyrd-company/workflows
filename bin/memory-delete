@@ -121,7 +121,6 @@ import os
 import re
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import tempfile
@@ -133,7 +132,6 @@ RUN_RE = re.compile(r"\d{4}-\d{2}-\d{2}\.[1-9]\d*")
 BRANCH_RE = re.compile(r"main|[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 LAYOUTS = (("notes",), (".mnemonic", "notes"))
-NOTE_DIRS = tuple("/".join(d) for d in LAYOUTS)
 REGULAR = ("100644", "100755")
 TERMINAL = {"blob-changed": 2, "kept-on-purpose": 3, "superseded": 3}
 EXIT = {"deleted": 0, "found": 10, "recoverable": 11, "terminal": 12, "invalid": 2, "error": 1}
@@ -143,23 +141,18 @@ EXIT = {"deleted": 0, "found": 10, "recoverable": 11, "terminal": 12, "invalid":
 CATEGORIES = {
     "deleted": 6, "found": 3,
     "usage": None, "invalid-key": None, "invalid-option": None, "kaizen-not-a-folder": None,
-    "store-not-a-work-tree": None, "store-not-on-branch": None, "store-not-tracking": None,
-    "store-not-a-mirror": None, "no-single-store": None, "store-layout-unsupported": 4,
+    "store-not-a-mirror": None,
     "lock-held": 1,
     "fetch-failed": 2, "store-incomplete": 2, "store-read-failed": 2, "note-path-not-a-file": 2,
     "note-at-both-paths": 2, "notes-entry-not-a-file": 5, "related-form-unknown": 5,
     "guard-not-found": 3, "guard-timeout": 3, "kaizen-schema-unreadable": 3, "store-push-url-differs": None,
-    "store-branch-checked-out-elsewhere": None,
     "store-url-rewritten": None, "guard-reply-outside-contract": 3, "guard-invalid": 3,
     "held-by-pull-request": 3, "lesson-not-settled": 3, "copies-disagree": 3, "sent-awaiting-receipt": 3,
     "guard-not-knowable": 3, "blob-changed": 2, "kept-on-purpose": 3, "superseded": 3,
-    "pending-work": 4,
     "commit-not-as-planned": 5,
     "push-refused": 6, "push-forced": 6, "push-outcome-unknown": 6, "branch-kept-moving": 6,
     "internal-error": None,
 }
-STORE_UPDATE = ("updated", "unchanged", "skipped", "rebase-conflict", "rebase-failed", "merge-check-failed",
-                "work-tree-collision", "branch-moved", "failed")
 NOTICE_TEXT = "memory-delete has refused this order for now three times in a row; the order stays open."
 
 
@@ -243,46 +236,17 @@ def valid_branch(name):
 # -- the store ---------------------------------------------------------------------------------------------------
 
 class Store:
-    """One memory store and how its branch tracks GitHub. bare: a mirror, whose refs/heads/<branch> is the tracking
-    ref and which holds no work of its own. The branch is fetched into a ref of the tool's own (`fetched`), which
-    no other writer moves."""
+    """The nightly run's mirror of wyrd-company/memory (`git clone --mirror`): no work tree, and nothing of its own
+    to keep. The branch is fetched into a ref of the tool's own (`fetched`), which no other writer moves."""
 
     def __init__(self, path, branch, key):
         self.path, self.branch = path, branch
         self.fetched = f"refs/memory-delete/{hashlib.sha256(key.encode()).hexdigest()[:20]}"
-        if not os.path.isdir(path):
-            raise Stop("invalid", None, "store-not-a-work-tree")
-        self.bare = git(path, "rev-parse", "--is-bare-repository", check=False)[1].decode().strip() == "true"
-        if self.bare:
-            if git(path, "config", "--bool", "remote.origin.mirror", check=False)[1].decode().strip() != "true":
-                raise Stop("invalid", None, "store-not-a-mirror")
-            self.remote, self.tracking, self.local = "origin", f"refs/heads/{branch}", None
-        else:
-            code, data, _ = git(path, "rev-parse", "--show-toplevel", check=False)
-            if code != 0 or os.path.realpath(data.decode().strip()) != os.path.realpath(path):
-                raise Stop("invalid", None, "store-not-a-work-tree")
-            head = git(path, "symbolic-ref", "--quiet", "HEAD", check=False)[1].decode().strip()
-            if head != f"refs/heads/{branch}":
-                raise Stop("invalid", None, "store-not-on-branch")
-            remote = git(path, "config", f"branch.{branch}.remote", check=False)[1].decode().strip()
-            merge = git(path, "config", f"branch.{branch}.merge", check=False)[1].decode().strip()
-            if not remote or remote == "." or merge != f"refs/heads/{branch}":
-                raise Stop("invalid", None, "store-not-tracking")
-            self.remote, self.tracking, self.local = remote, f"refs/remotes/{remote}/{branch}", f"refs/heads/{branch}"
-        # The store must be the branch's only checkout: a work tree its one checkout, a mirror none at all. Another
-        # work tree on the branch would hold pending work step 4 never reads, and have its branch moved under it by
-        # step 7, as discovery's refusal of two checkouts already says
-        code, data, _ = git(path, "worktree", "list", "--porcelain", "-z", check=False)
-        if code != 0:
-            raise Stop("invalid", None, "store-branch-checked-out-elsewhere")
-        holders = []
-        for record in data.decode("utf-8", "surrogateescape").split("\0\0"):
-            fields = [f for f in record.split("\0") if f]
-            where = next((f[len("worktree "):] for f in fields if f.startswith("worktree ")), None)
-            if where is not None and f"branch refs/heads/{branch}" in fields:
-                holders.append(os.path.realpath(where))
-        if holders != ([] if self.bare else [os.path.realpath(path)]):
-            raise Stop("invalid", None, "store-branch-checked-out-elsewhere", stores=len(holders))
+        if not os.path.isdir(path) \
+                or git(path, "rev-parse", "--is-bare-repository", check=False)[1].decode().strip() != "true" \
+                or git(path, "config", "--bool", "remote.origin.mirror", check=False)[1].decode().strip() != "true":
+            raise Stop("invalid", None, "store-not-a-mirror")
+        self.remote = "origin"
         # Fetch, look up, push and read back all go to the one URL the remote fetches from; a remote whose push URLs
         # differ from it (pushurl, pushInsteadOf, several URLs) is a store this tool does not push from
         code_fetch, data, _ = git(path, "remote", "get-url", "--all", self.remote, check=False)
@@ -319,40 +283,6 @@ class Store:
 
     def forget_fetched(self):
         git(self.path, "update-ref", "-d", self.fetched, check=False)
-
-
-def discover(branch):
-    """The stores memory-push pushes, the one with the branch checked out (memory-push's discovery)."""
-    vault = os.environ.get("MEMORY_PUSH_VAULT") or os.environ.get("VAULT_PATH") or \
-        os.path.join(os.path.expanduser("~"), "mnemonic-vault")
-    bare = os.environ.get("MEMORY_PUSH_BARE") or "/repos/memory.git"
-    paths = []
-    if os.path.exists(os.path.join(vault, ".git")):
-        paths.append(vault)
-    if os.path.isfile(os.path.join(bare, "HEAD")):
-        code, data, _ = git(bare, "worktree", "list", "--porcelain", check=False)
-        if code != 0:
-            raise Stop("error", None, "no-single-store")
-        path, is_bare = None, False
-        for line in data.decode("utf-8", "surrogateescape").split("\n") + [""]:
-            if line.startswith("worktree "):
-                path, is_bare = line[len("worktree "):], False
-            elif line == "bare":
-                is_bare = True
-            elif line == "":
-                if path and not is_bare:
-                    paths.append(path)
-                path, is_bare = None, False
-    holders = []
-    for path in dict.fromkeys(os.path.realpath(p) for p in paths):
-        if not os.path.isdir(path):
-            continue
-        code, data, _ = git(path, "symbolic-ref", "--quiet", "HEAD", check=False)
-        if code == 0 and data.decode().strip() == f"refs/heads/{branch}":
-            holders.append(path)
-    if len(holders) != 1:
-        raise Stop("invalid", None, "no-single-store", stores=len(holders))
-    return holders[0]
 
 
 # -- trees -------------------------------------------------------------------------------------------------------
@@ -559,15 +489,6 @@ def drop_relation(data, note_id):
         parts.append(data[last:])
         new = b"".join(parts)
     return new
-
-
-def names(data, note_id):
-    """True, False, or None when it cannot be told (RELATED), for a version of a pending note."""
-    try:
-        spans, _ = relations(data, note_id)
-    except Unknown:
-        return None
-    return bool(spans)
 
 
 def title_of(data):
@@ -893,107 +814,6 @@ def related_edits(store, root, note_id, path, blob):
     return title, edits
 
 
-def hash_files(store, paths):
-    """The blob id of each work-tree file's raw bytes (no filters)."""
-    if not paths:
-        return {}
-    data = git(store.path, "hash-object", "--no-filters", "--stdin-paths",
-               data=("\n".join(paths) + "\n").encode("utf-8", "surrogateescape"), step=4)[1]
-    ids = data.decode().split()
-    if len(ids) != len(paths):
-        raise Stop("error", 4, "store-read-failed")
-    return dict(zip(paths, ids))
-
-
-def work_files(store):
-    """Every file under the work tree's note folders, read from disk, never from git's view of them; a folder or
-    file that is not a real folder or a regular file is a layout this tool does not read."""
-    files = []
-    for layout in LAYOUTS:
-        here = store.path
-        for part in layout:
-            here = os.path.join(here, part)
-            try:
-                mode = os.lstat(here).st_mode
-            except FileNotFoundError:
-                break
-            if not stat.S_ISDIR(mode):
-                raise Stop("error", 4, "store-layout-unsupported")
-        else:
-            for folder, dirnames, filenames in os.walk(here):
-                for name in dirnames + filenames:
-                    full = os.path.join(folder, name)
-                    mode = os.lstat(full).st_mode
-                    if name in dirnames and not stat.S_ISDIR(mode) or name in filenames and not stat.S_ISREG(mode):
-                        raise Stop("error", 4, "store-layout-unsupported")
-                    if name in filenames:
-                        files.append(os.path.relpath(full, store.path).replace(os.sep, "/"))
-    return files
-
-
-def pending(store, tip, note_id, touched):
-    """Step 4: the store's unpublished commits and uncommitted changes that touch a file the delete changes, or
-    that name the note. Each note file's work-tree bytes are compared with its index and HEAD blobs, so no index
-    bit can hide a change. Read in full before it is compared."""
-    if store.bare:
-        return []
-    local = out(store.path, "rev-parse", "--verify", f"{store.local}^{{commit}}", step=4)
-    changed = set()
-    if tip is not None:
-        data = git(store.path, "log", "--no-renames", "--format=", "--name-only", "-z", "--diff-merges=separate",
-                   f"{tip}..{local}", step=4)[1]
-        changed |= {p.decode("utf-8", "surrogateescape").strip("\n") for p in data.split(b"\0") if p.strip()}
-        base = git(store.path, "merge-base", local, tip, check=False)[1].decode().strip()
-        if base:
-            data = git(store.path, "diff", "--no-renames", "--name-only", "-z", base, local, step=4)[1]
-        else:
-            data = git(store.path, "ls-tree", "-r", "-z", "--name-only", "--full-tree", local, step=4)[1]
-        changed |= {p.decode("utf-8", "surrogateescape").strip("\n") for p in data.split(b"\0") if p.strip()}
-    # Each path's (mode, blob) at HEAD, in the index and in the work tree: any difference Git could report, a mode
-    # included, is pending work, whatever index bits would hide from status
-    head = {}
-    data = git(store.path, "ls-tree", "-r", "-z", "--full-tree", local, "--", *NOTE_DIRS, step=4)[1]
-    for record in data.split(b"\0"):
-        if record:
-            meta, name = record.split(b"\t", 1)
-            mode, _, oid = meta.decode().split()
-            head[name.decode("utf-8", "surrogateescape")] = (mode, oid)
-    index = {}
-    data = git(store.path, "ls-files", "-s", "-z", "--full-name", "--", *NOTE_DIRS, step=4)[1]
-    for record in data.split(b"\0"):
-        if record:
-            meta, name = record.split(b"\t", 1)
-            mode, oid, stage = meta.decode().split()
-            name = name.decode("utf-8", "surrogateescape")
-            index[name] = (mode, oid) if stage == "0" and name not in index else "conflict"
-    file_mode = git(store.path, "config", "--type=bool", "core.fileMode", check=False)[1].decode().strip() != "false"
-    work = {}
-    for p, oid in hash_files(store, work_files(store)).items():
-        executable = os.stat(os.path.join(store.path, p)).st_mode & stat.S_IXUSR
-        if file_mode:
-            mode = "100755" if executable else "100644"
-        else:
-            mode = index[p][0] if isinstance(index.get(p), tuple) else "100644"
-        work[p] = (mode, oid)
-    for p in set(head) | set(index) | set(work):
-        if not (head.get(p) == index.get(p) == work.get(p)):
-            changed.add(p)
-    hits = sorted(p for p in changed if p in touched)
-    for p in sorted(changed - set(hits)):
-        if not any(p.startswith(d + "/") for d in NOTE_DIRS):
-            continue
-        versions = []
-        full = os.path.join(store.path, p)
-        if os.path.isfile(full) and not os.path.islink(full):
-            with open(full, "rb") as handle:
-                versions.append(handle.read())
-        oids = [v[1] for v in (head.get(p), index.get(p)) if isinstance(v, tuple)]
-        versions += read_blobs(store, sorted(set(oids))).values()
-        if index.get(p) == "conflict" or any(names(v, note_id) is not False for v in versions):
-            hits.append(p)
-    return sorted(hits)
-
-
 def build(store, tip, note_id, path, title, edits, key, run):
     """Step 5: the delete commit on the tip, from its raw objects through a temporary index."""
     scratch = tempfile.mkdtemp(prefix="memory-delete.")
@@ -1037,9 +857,8 @@ def push(store, commit, tip, timeout):
     'moved' (GitHub refused: the branch is not at the tip) or 'unknown'. Raises for any other refusal."""
     ref = f"refs/heads/{store.branch}"
     config = ["-c", "push.followTags=false", "-c", "push.recurseSubmodules=no", "-c", "push.gpgSign=false"]
-    if store.bare:
-        # git applies the remote's settings to a push to its URL; a mirror's would push every ref
-        config += ["-c", f"remote.{store.remote}.mirror=false"]
+    # git applies the remote's settings to a push to its URL; a mirror's would push every ref
+    config += ["-c", f"remote.{store.remote}.mirror=false"]
     code, data, _ = git(store.path, *config, "push", "--porcelain", "--no-follow-tags",
                         f"--force-with-lease={ref}:{tip}", store.url, f"{commit}:{ref}",
                         timeout=timeout, check=False)
@@ -1062,68 +881,6 @@ def push(store, commit, tip, timeout):
         if code == 0 and heads == [[commit, ref]]:
             return "pushed"
     return "unknown"
-
-
-# -- step 7 ------------------------------------------------------------------------------------------------------
-
-def bring_up(store, tip, target):
-    """Step 7, as memory-push moves a store: never raises; returns {state}. tip: the head the tool read."""
-    tree = None
-    try:
-        # The branch's tracking ref (a mirror's branch itself) moves to the new head only from a commit below it;
-        # one already at or past it is left, one moved elsewhere is reported
-        current = git(store.path, "rev-parse", "--verify", "--quiet", store.tracking, check=False)[1].decode().strip()
-        if current == target or current and git(store.path, "merge-base", "--is-ancestor", target, current,
-                                                 check=False)[0] == 0:
-            moved = True
-        elif current and git(store.path, "merge-base", "--is-ancestor", current, target, check=False)[0] == 0:
-            moved = git(store.path, "update-ref", "-m", "memory-delete: the delete", store.tracking, target, current,
-                        check=False)[0] == 0
-        else:
-            moved = not current and git(store.path, "update-ref", "-m", "memory-delete: the delete", store.tracking,
-                                        target, "0" * 40, check=False)[0] == 0
-        if store.bare:
-            return {"state": "updated" if moved else "branch-moved"}
-        head = git(store.path, "symbolic-ref", "--quiet", "HEAD", check=False)[1].decode().strip()
-        if head != store.local:
-            return {"state": "skipped"}
-        old = out(store.path, "rev-parse", "--verify", f"{store.local}^{{commit}}")
-        if old == target or git(store.path, "merge-base", "--is-ancestor", target, old, check=False)[0] == 0:
-            return {"state": "unchanged"}
-        ahead = int(out(store.path, "rev-list", "--count", f"{target}..{old}"))
-        if ahead == 0:
-            new = target
-        else:
-            tree = tempfile.mkdtemp(prefix="memory-delete-rebase.")
-            os.rmdir(tree)
-            git(store.path, "worktree", "add", "--quiet", "--detach", tree, old)
-            code, _, _ = git(tree, "rebase", "--quiet", "--rebase-merges", target, check=False)
-            if code != 0:
-                conflicts = git(tree, "diff", "--name-only", "--diff-filter=U", check=False)[1].split()
-                git(tree, "rebase", "--abort", check=False)
-                return {"state": "rebase-conflict" if conflicts else "rebase-failed"}
-            new = out(tree, "rev-parse", "HEAD")
-            merges = out(store.path, "rev-list", "--merges", "--max-count=1", f"{target}..{old}")
-            if merges:
-                base = out(store.path, "merge-base", old, target)
-                expected = out(store.path, "merge-tree", "--write-tree", f"--merge-base={base}", old, target,
-                               check=False).split("\n")[0]
-                if expected != out(store.path, "rev-parse", f"{new}^{{tree}}"):
-                    return {"state": "merge-check-failed"}
-        code, _, _ = git(store.path, "read-tree", "-m", "-u", old, new, check=False)
-        if code != 0:
-            return {"state": "work-tree-collision"}
-        code, _, _ = git(store.path, "update-ref", "-m", "memory-delete: bring up to the delete", store.local,
-                         new, old, check=False)
-        if code != 0:
-            return {"state": "branch-moved"}
-        return {"state": "updated"}
-    except Exception:   # step 7 never decides or masks the result
-        return {"state": "failed"}
-    finally:
-        if tree:
-            git(store.path, "worktree", "remove", "--force", tree, check=False)
-            shutil.rmtree(tree, ignore_errors=True)
 
 
 # -- the run -----------------------------------------------------------------------------------------------------
@@ -1163,7 +920,7 @@ def attempt_all(args, store):
         base = {"attempts": n, "path": path}
         if name == "found":
             # The store is brought up to the head that holds the receipt; a receipt only the records hold moves nothing
-            return "found", dict(base, commit=receipt_commit, tip=tip, target=tip if found else None)
+            return "found", dict(base, commit=receipt_commit)
         if code == 12:
             raise Stop("terminal", TERMINAL[name], name, refusal=name, **base)
         if name in GUARD_REFUSALS:
@@ -1173,20 +930,12 @@ def attempt_all(args, store):
         # name == act: the guard holds
         if path is None or head_blob != blob or found is not None:
             raise Stop("error", 3, "guard-reply-outside-contract", **base)
-        # Steps 4 and 5, read only now: the notes that name the note, the store's pending work, the commit; and the
-        # pending work once more just before the push, so an edit made meanwhile is not pushed past
+        # Step 5, read only now: the notes that name the note, and the commit
         title, edits = related_edits(store, root, note_id, path, head_blob)
-        touched = {f"{d}/{note_id}.md" for d in NOTE_DIRS} | set(edits)
-        waiting = pending(store, tip, note_id, touched)
-        if waiting:
-            raise Stop("recoverable", 4, "pending-work", counted=None, pending=len(waiting), **base)
         commit = build(store, tip, note_id, path, title, edits, args.key, run)
-        waiting = pending(store, tip, note_id, touched)
-        if waiting:
-            raise Stop("recoverable", 4, "pending-work", counted=None, pending=len(waiting), **base)
         outcome = push(store, commit, tip, timeout)
         if outcome == "pushed":
-            return "deleted", dict(base, commit=commit, related=len(edits), tip=tip, target=commit)
+            return "deleted", dict(base, commit=commit, related=len(edits))
         last = outcome
     raise Stop("recoverable", 6, "push-outcome-unknown" if last == "unknown" else "branch-kept-moving",
                attempts=attempts)
@@ -1279,7 +1028,7 @@ def parse(argv):
             args.key = word
         else:
             raise Stop("invalid", None, "usage")
-    if args.key is None or args.kaizen is None or args.commit is None:
+    if args.key is None or args.kaizen is None or args.commit is None or args.store is None:
         raise Stop("invalid", None, "usage")
     m = KEY_RE.fullmatch(args.key)
     if not m:
@@ -1301,7 +1050,7 @@ def parse(argv):
 def main(argv):
     reply = {"tool": "memory-delete", "decision": None, "key": None, "terminal": False, "step": None,
              "refusal": None, "category": None, "commit": None, "branch": None, "path": None, "store": None,
-             "attempts": 0, "pending": None, "related": None, "store-update": None, "count": None, "notice": None,
+             "attempts": 0, "related": None, "count": None, "notice": None,
              "git": None, "exit": None}
     counted = False
     fd = None
@@ -1312,12 +1061,10 @@ def main(argv):
         reply.update(key=args.key, branch=args.branch)
         # The store, and so its fetch ref, only once this run holds the lock: a run that never gets it touches nothing
         fd = lock()
-        store = Store(args.store or discover(args.branch), args.branch, args.key)
+        store = Store(args.store, args.branch, args.key)
         reply["store"] = store.path
         kind, result = attempt_all(args, store)
-        tip, target = result.pop("tip"), result.pop("target")
         reply.update(result, decision=kind, step=CATEGORIES[kind], category=kind)
-        reply["store-update"] = bring_up(store, tip, target) if target else {"state": "skipped"}
         code = EXIT[kind]
     except Stop as stop:
         reply.update(stop.more)
