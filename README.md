@@ -212,11 +212,9 @@ Mnemonic commits a project's memories to that project's branch of the `memory` r
 
 ## Memory delete
 
-`bin/memory-delete` carries out one `delete` work order of the nightly memory run (wyrd-company/kaizen's `nightly-memory-processing`, `deletes`): in the workspace whose store holds the note's branch, under memory-push's lock, it removes the note and every `relatedTo` entry naming it, after the Kaizen commit's `lifecycle.py may-delete` allows it and no pending work in the store touches those files. It pushes never forced, starts again when the branch moved, and brings the store up to the new head as memory-push does. The order handler and the pull-request threads run it. [skills/memory-delete](skills/memory-delete/SKILL.md) has its steps, replies and exit codes.
+`bin/memory-delete` deletes one note for the nightly memory run (wyrd-company/kaizen's `nightly-memory-processing`): from the run's mirror of `wyrd-company/memory`, once the run's lifecycle guard allows it, it removes the note and every `relatedTo` entry naming it, commits with the delete's action key as a trailer, and pushes with a lease. [skills/memory-delete](skills/memory-delete/SKILL.md) has its arguments, exit codes and known limit.
 
-A known limit (ruling R171): mnemonic takes no lock, so a relation to the deleted note that a running mnemonic server writes in the store after the tool's last pending-work check, and before step 7 brings the store up, is kept as the store's own work: step 7 rebases it onto the delete, and memory-push later publishes it as a relation to a note that no longer exists. The tool cannot close that window. The next run's listing sees the changed note and judges it again.
-
-`tests/memory-delete/test.py` exercises every refusal, the guard's reply contract, the push's ref set, the `relatedTo` grammar (checked against mnemonic 1.0.0's own reading and writing through `tests/memory-delete/oracle.mjs`), hidden pending work, the three-strike count and the store update in temporary repositories, and a model over seeded random histories with racing writers and crashes. It wraps Git to inject faults and checks that no push is forced. `tests/memory-delete/mutate.py` breaks each check and shows its tests fail.
+`tests/memory-delete/test.py` runs it against temporary repositories, over notes mnemonic wrote.
 
 ## Dependency updates
 
