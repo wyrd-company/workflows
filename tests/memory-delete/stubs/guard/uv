@@ -1,57 +1,38 @@
 #!/usr/bin/env -S python3 -I
-"""Stands in for `uv run ... lifecycle.py may-delete`, the guard of steps 2 and 3, with no network.
+"""Stands in for `uv run ... lifecycle.py may-delete`, the delete tool's guard, with no network.
 
-By default it answers as lifecycle.py does for a note with one settled disposition: found when --found is given,
-refused for good at step 2 (blob-changed) when --head-blob is not the key's blob, and act otherwise. GUARD_REPLY
-names a JSON file that overrides it: {"code": N, "reply": {...}} merges into the reply, {"raw": "text", "code": N}
-prints text as it is. GUARD_REPLIES names a JSON list used one per call instead. Each call is logged, as JSON, to
-GUARD_LOG, with the names of the GIT_* variables it was given. GUARD_BEFORE is a JSON command it runs before it answers (a writer changing the store while the guard
-works); GUARD_SLEEP, seconds it waits first."""
+It answers as lifecycle.py does for a note with one settled disposition: found when --found is given, refused for
+good (blob-changed) when --head-blob is not the key's blob, and act otherwise. GUARD_REPLY names a JSON file,
+{"code": N, "reply": {...}} merged into its reply or {"raw": "text", "code": N} printed as it is. GUARD_BEFORE names a
+JSON file holding a command it runs, once, before it answers (a writer pushing while the guard works). Each call is
+logged to GUARD_LOG, as JSON, with the names of the GIT_* variables it was given."""
 import json
 import os
+import subprocess
 import sys
 
-argv = sys.argv[1:]
-assert argv[:4] == ["run", "-q", "--locked", argv[3]] and argv[3].endswith("records/nightly-memory/lifecycle.py"), argv
-args = argv[4:]
-assert args[0] == "may-delete", args
-key = args[1]
-opts = {}
-i = 2
-while i < len(args):
-    opts[args[i]] = args[i + 1]
-    i += 2
-if os.environ.get("GUARD_SLEEP"):
-    __import__("time").sleep(float(os.environ["GUARD_SLEEP"]))
-if os.environ.get("GUARD_BEFORE"):
-    __import__("subprocess").run(json.loads(os.environ["GUARD_BEFORE"]), check=True)
-if os.environ.get("GUARD_LOG"):
-    with open(os.environ["GUARD_LOG"], "a") as log:
-        log.write(json.dumps({"key": key, **opts,
-                              "git_env": sorted(k for k in os.environ if k.startswith("GIT_"))}) + "\n")
-blob = key.split("/")[-2]
+args = sys.argv[sys.argv.index("may-delete") + 1:]
+key, opts = args[0], dict(zip(args[1::2], args[2::2]))
+before = os.environ.get("GUARD_BEFORE")
+if before and os.path.exists(before):
+    with open(before) as handle:
+        command = json.load(handle)
+    os.remove(before)
+    subprocess.run(command, check=True)
+with open(os.environ["GUARD_LOG"], "a") as log:
+    log.write(json.dumps({**opts, "git_env": sorted(k for k in os.environ if k.startswith("GIT_"))}) + "\n")
 reply = dict.fromkeys(("decision", "key", "terminal", "step", "refusal", "why", "holds", "unsettled", "receipt",
                        "ends", "path", "later", "ref", "tip", "conflict", "owed", "unknown"))
 reply.update(key=key, terminal=False, kaizen={"dir": opts["--kaizen"], "commit": opts["--commit"]})
 if "--found" in opts:
     reply.update(decision="found", receipt=opts["--found"], why="found"); code = 10
-elif opts["--head-blob"] != blob:
+elif opts["--head-blob"] != key.split("/")[-2]:
     reply.update(decision="refuse", terminal=True, step=2, refusal="blob-changed", why="blob changed"); code = 12
 else:
     reply.update(decision="act", why="every check holds"); code = 0
-override = None
-if os.environ.get("GUARD_REPLIES"):
-    path = os.environ["GUARD_REPLIES"]
-    with open(path) as handle:
-        queue = json.load(handle)
-    if queue:
-        override = queue.pop(0)
-        with open(path, "w") as handle:
-            json.dump(queue, handle)
-elif os.environ.get("GUARD_REPLY"):
+if os.environ.get("GUARD_REPLY"):
     with open(os.environ["GUARD_REPLY"]) as handle:
         override = json.load(handle)
-if override is not None:
     if "raw" in override:
         sys.stdout.write(override["raw"])
         sys.exit(override.get("code", 0))
