@@ -1,158 +1,35 @@
 #!/usr/bin/env -S python3 -I
-"""Deletes one memory note under a delete order's action key, as the nightly memory run's `deletes` says.
+"""Deletes one memory note from the nightly memory run's mirror of wyrd-company/memory, when the lifecycle guard allows it.
 
 Usage:
-  memory-delete KEY --kaizen DIR --commit SHA [--store DIR] [--pulls FILE]
+  memory-delete KEY --kaizen DIR --commit SHA --store MIRROR [--pulls FILE]
 
-KEY is the order's action key, delete/<branch>/<note id>/<blob>/<run>. --kaizen is a clone of
-wyrd-company/kaizen that holds --commit, the commit whose orders the caller read; its
-records/nightly-memory/lifecycle.py answers steps 2 and 3. --store is the memory store that
-holds the branch: a work tree whose branch is <branch> and tracks it on GitHub, or a bare
-mirror (`git clone --mirror`) for a branch no workspace holds. Without --store the store is
-found as memory-push finds its stores: the vault clone and every worktree of the bare clone;
-exactly one must have <branch> checked out. A store given with --store must also be the
-branch's only checkout: a work tree the one work tree on it, a mirror with none. --pulls is passed to lifecycle.py (tests).
-
-The steps (wyrd-company/kaizen docs/technical-designs/nightly-memory-processing.yml, `deletes`):
-  1. Takes the lock memory-push takes, so it never runs during a push of that store.
-  2. Fetches the branch from the remote's one fetch URL into a ref of its own, looks for a commit on
-     it that carries `Kaizen-Action: KEY` (the delete's receipt), and reads the note at the fetched
-     head by walking the exact path at both layouts, notes/<id>.md and .mnemonic/notes/<id>.md:
-     absent only when every walk ends at a missing entry, and anything but a regular file is a
-     refusal. That is all it reads before the guard answers.
-  3. Asks `lifecycle.py may-delete` at --commit whether it may delete, and holds its reply to the
-     guard's contract (task 15's README, Lifecycle), one contract per decision (GUARD_CONTRACT):
-     every key present once and no other (a member repeated at any depth is outside it), each
-     value of its type, the ones that must be null null, the checkout and commit it was asked
-     about, the allowed step, the receipt it was given, and each `holds` key of the grammar the
-     Kaizen commit's schema gives (`pull-request-key`). A reply outside it is a tool error,
-     before anything is built or pushed.
-  4. Only after the guard acts: reads every note that names the note (RELATED), and refuses while
-     an unpublished commit or an uncommitted change in the store touches the note or a note whose
-     relatedTo names it, or names the note. Uncommitted changes are found by comparing each note
-     file's mode and bytes with its index and HEAD entries, not from `git status`, so a mode-only
-     change counts and index bits that hide a change (assume-unchanged, skip-worktree) cannot hide
-     it. The store is read once more just before the push.
-  5. Builds the delete commit from the fetched head's raw objects, with a temporary index and
-     commit-tree, not a checked-out worktree: no filter, attribute or sparse rule can change a
-     byte, and a killed run leaves nothing registered in the store. It removes the note and each
-     relatedTo entry naming it (the key too when the list empties), as mnemonic's forget does,
-     by byte offsets in the one form mnemonic writes (RELATED below); every other byte is kept.
-     Subject `forget: <title>` (the note id when its front matter is unreadable or holds anything
-     FORBIDDEN); trailers Kaizen-Delete, Kaizen-Run (the key's run, ruling R144)
-     and Kaizen-Action.
-  6. Pushes that one commit to that one ref, at the URL it fetched from, with a lease on the
-     parent it was built on, so the push lands only if the branch is still at the head the guard
-     judged (removed, rewound and advanced alike are refused), never forced, and never with tags.
-     A remote whose push URLs differ from its one fetch URL is not pushed from at all, nor is a store
-     where any insteadOf or pushInsteadOf rule, in any scope its git calls read, matches the remote's
-     URL as configured or as expanded (ruling R165: Git's URL rewriting is not predicted). It reads the branch back on
-     GitHub before it counts the delete done. When GitHub refuses because the branch moved, it
-     starts again from step 2, up to MEMORY_DELETE_ATTEMPTS times. A push whose outcome is
-     unknown is settled by the next attempt's receipt lookup, never taken as done.
-  7. Brings the store's branch up to the new head as memory-push does: the store's own commits
-     are rebased onto it in a throwaway worktree, the work tree is moved with a two-way
-     read-tree that keeps every uncommitted file, and the branch is moved only if it is still
-     where it was. It pushes none of the store's own commits; memory-push does that. The tracking
-     ref (a mirror's branch itself) is moved to the new head only from a commit below it.
-     Step 7 never changes the result: a store it could not move is reported in `store-update`,
-     and memory-push's next run moves it.
-
-RELATED: a note names the deleted note when mnemonic 1.0.0 reads it so: gray-matter's front matter,
-its relatedTo list, each item of one of the six types mnemonic keeps (TYPES; an item of another
-type names nothing and is left). The notes are a notes folder's direct `.md` entries, as mnemonic
-lists them. First, any note whose front matter holds a character a YAML reader may take for a line
-break or refuse (FORBIDDEN: CR, NEL, LS, PS, a BOM not at the start, every other control character
-but TAB and LF, bytes that are not UTF-8; ruling R164) is a refusal, whatever it says. Then a front
-matter that holds no backslash, no YAML tag and no copy of the note id cannot name it. Any other
-must be made only of the lines mnemonic's writer (js-yaml) writes: a plain key with a one-line plain
-or quoted scalar, a plain key with a block list of such scalars indented two spaces, a plain key with
-a block scalar indented two spaces, and relatedTo as a block list whose items are `  - id: <id>`,
-`    type: <type>` and an optional `    vaultPath: <path>`, each plain; every key once, every line
-ending in \\n. A note in any other form is a refusal (step 5, related-form-unknown) and nothing is
-changed.
-
-Every git call, and the guard, runs without the caller's GIT_* variables (GIT_DIR, GIT_WORK_TREE,
-GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY, GIT_CONFIG_* and the rest), keeping only identity and transport
-(GIT_KEPT), so no caller can point a call at another repository, index or configuration.
-
-It prints one JSON object and exits with its decision's code:
-  0  deleted   the delete commit is pushed and read back (`commit`)
-  10 found     a receipt for the key exists (`commit`): not done again
-  11 refuse    refused for now (`terminal` false): the order stays open and is tried again
-  12 refuse    refused for good (`terminal` true): `refusal` is blob-changed, kept-on-purpose or superseded
-  2  invalid   the input, or a record the guard rests on, does not hold
-  1  error     a tool error: nothing was pushed by this run
-Every reply names the `step` and a fixed `category` (CATEGORIES), and for a git command that
-failed its subcommand (`git`) and exit code (`exit`); it never carries a record's values, a note's
-text or a command's output, and neither does the notice. Any other exit, or output that is not
-one JSON object, is a tool error.
-
-Three-strike notice (ruling R143, from R32): each order keeps a count under the state folder.
-  adds one     the guard's exit 11, and the tool's own not-knowable outcomes: fetch failed, push
-               outcome unknown, shallow or partial store, lock wait timed out, the guard not
-               answering in time, and step 6's branch still moving after its attempts
-  neutral      step 4's pending-work refusal: it neither adds one nor ends the count
-  ends it      every other reply: deleted, found, a final refusal, invalid, error
-When the count reaches three it sends one notice with notify-send; the order stays open and is
-tried again each hour. A notice that fails is tried again on the next reply that does not end the
-count, counted or neutral. A count file that is not exactly {"count": n >= 0, "notified": bool},
-with no member repeated, or that says notified below three, is damaged:
-it is reset to {"count": 0, "notified": false} before this reply is counted, and the reply says
-`count-reset`.
-
-Environment:
-  MEMORY_PUSH_VAULT, VAULT_PATH, MEMORY_PUSH_BARE  where the stores are, as memory-push reads them
-  MEMORY_PUSH_LOCK            the lock file [${XDG_STATE_HOME:-~/.local/state}/memory-push.lock]
-  MEMORY_DELETE_LOCK_WAIT     seconds to wait for the lock [300]
-  MEMORY_DELETE_ATTEMPTS      attempts of steps 2 to 6 when the branch moves [5]
-  MEMORY_DELETE_GIT_TIMEOUT   seconds for each network git command [120]
-  MEMORY_DELETE_GUARD_TIMEOUT seconds the guard may take before it counts as not answering [600]
-  MEMORY_DELETE_STATE         the counts' folder [${XDG_STATE_HOME:-~/.local/state}/memory-delete]
-  MEMORY_DELETE_NOTIFY        the notice command [notify-send]
-Commits and pushes are made by whoever runs it: a Dagu step runs it under `as-operator`, and a
-T3 thread under its registered operator.
+KEY is the delete's action key, delete/<branch>/<note id>/<blob>/<run>. DIR is a Kaizen checkout that holds SHA, whose
+records/nightly-memory/lifecycle.py answers `may-delete`. MIRROR is a `git clone --mirror` of wyrd-company/memory.
+--pulls is passed to lifecycle.py. It prints one JSON object; skills/memory-delete/SKILL.md has the exit codes.
 """
 
-import hashlib
+import argparse
 import itertools
 import json
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
+import traceback
 
 NOTE_ID = r"[a-z0-9][a-z0-9-]*-[0-9a-f]{8}"
-KEY_RE = re.compile(rf"delete/(.+)/({NOTE_ID})/([0-9a-f]{{40}})/([^/]+)")
-RUN_RE = re.compile(r"\d{4}-\d{2}-\d{2}\.[1-9]\d*")
-BRANCH_RE = re.compile(r"main|[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*")
+BRANCH = r"main|[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*"
+KEY_RE = re.compile(rf"delete/({BRANCH})/({NOTE_ID})/([0-9a-f]{{40}})/(\d{{4}}-\d{{2}}-\d{{2}}\.[1-9]\d*)")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 NOTE_DIRS = ("notes", ".mnemonic/notes")
 REGULAR = ("100644", "100755")
-TERMINAL = ("blob-changed", "kept-on-purpose", "superseded")
 ATTEMPTS = 5          # attempts of steps 2 to 6 when the branch moves
 GIT_TIMEOUT = 120     # seconds for each network git command
 GUARD_TIMEOUT = 600   # seconds the guard may take
 EXIT = {"deleted": 0, "found": 10, "recoverable": 11, "terminal": 12, "invalid": 2, "error": 1}
-
-# Every category a reply or a notice can carry, with the step it belongs to. A test reads every Stop(...) and
-# category in this file and fails on one this table does not list.
-CATEGORIES = {
-    "deleted": 6, "found": 3,
-    "usage": None, "invalid-key": None, "invalid-option": None, "kaizen-not-a-folder": None,
-    "store-not-a-mirror": None,
-    "fetch-failed": 2, "store-read-failed": 2, "note-path-not-a-file": 2,
-    "note-at-both-paths": 2, "notes-entry-not-a-file": 5, "related-form-unknown": 5, "build-failed": 5,
-    "guard-not-found": 3, "guard-timeout": 3, "guard-reply-unexpected": 3, "guard-invalid": 3, "guard-refused": 3,
-    "held-by-pull-request": 3, "lesson-not-settled": 3, "copies-disagree": 3, "sent-awaiting-receipt": 3,
-    "guard-not-knowable": 3, "blob-changed": 2, "kept-on-purpose": 3, "superseded": 3,
-    
-    "push-refused": 6, "push-outcome-unknown": 6, "branch-kept-moving": 6,
-    "internal-error": None,
-}
 
 
 class Stop(Exception):
@@ -160,7 +37,6 @@ class Stop(Exception):
 
     def __init__(self, kind, step, category, **more):
         super().__init__(category)
-        assert category in CATEGORIES, category
         self.kind, self.step, self.category, self.more = kind, step, category, more
 
 
@@ -174,16 +50,15 @@ GIT_KEPT = frozenset({"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE", 
                       "GIT_ASKPASS"})
 
 
+GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1",
+           "LC_ALL": "C", "GIT_OPTIONAL_LOCKS": "0", "GIT_LITERAL_PATHSPECS": "1"}
+
+
 def clean_environment(extra=None):
     """os.environ without the caller's GIT_* variables (GIT_KEPT aside), with the tool's own and `extra` set."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k in GIT_KEPT}
-    env.update(GIT_ENV)
-    env.update(extra or {})
+    env.update(GIT_ENV, **(extra or {}))
     return env
-
-
-GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1",
-           "LC_ALL": "C", "GIT_OPTIONAL_LOCKS": "0", "GIT_LITERAL_PATHSPECS": "1"}
 
 
 def subcommand(args):
@@ -194,7 +69,7 @@ def subcommand(args):
     return rest[0] if rest else None
 
 
-def git(cwd, *args, data=None, env=None, timeout=None, check=True, step=2, category="store-read-failed"):
+def git(cwd, *args, data=None, env=None, check=True, step=2, category="store-read-failed"):
     """Run git in cwd. Returns (code, stdout bytes, stderr text). With check, a nonzero exit raises Stop(error)
     with the category given and the subcommand that failed; git's own words never reach a reply."""
     full = clean_environment(env)
@@ -213,28 +88,17 @@ def out(cwd, *args, **kw):
     return git(cwd, *args, **kw)[1].decode("utf-8", "surrogateescape").strip()
 
 
-def valid_branch(name):
-    code = subprocess.run(["git", "check-ref-format", "--branch", name], capture_output=True).returncode
-    return code == 0 and BRANCH_RE.fullmatch(name) is not None
-
-
 # -- the store ---------------------------------------------------------------------------------------------------
 
 class Store:
-    """The nightly run's mirror of wyrd-company/memory (`git clone --mirror`): no work tree, and nothing of its own
-    to keep. The branch is fetched into a ref of the tool's own (`fetched`), which no other writer moves."""
+    """The nightly run's mirror of wyrd-company/memory (`git clone --mirror`)."""
 
-    def __init__(self, path, branch, key):
-        self.path, self.branch = path, branch
-        self.fetched = f"refs/memory-delete/{hashlib.sha256(key.encode()).hexdigest()[:20]}"
+    def __init__(self, path, branch):
+        self.path, self.branch, self.remote = path, branch, "origin"
         if not os.path.isdir(path) \
                 or git(path, "rev-parse", "--is-bare-repository", check=False)[1].decode().strip() != "true" \
                 or git(path, "config", "--bool", "remote.origin.mirror", check=False)[1].decode().strip() != "true":
             raise Stop("invalid", None, "store-not-a-mirror")
-        self.remote = "origin"
-
-    def forget_fetched(self):
-        git(self.path, "update-ref", "-d", self.fetched, check=False)
 
 
 # -- trees -------------------------------------------------------------------------------------------------------
@@ -280,7 +144,7 @@ TAG = re.compile(rb"(?:^|[\s\[{,:-])!")
 
 
 class Unknown(Exception):
-    """A note whose relatedTo cannot be proven to name the deleted note or not (RELATED)."""
+    """A note whose relatedTo cannot be proven to name the deleted note or not."""
 
 
 def front_matter(data):
@@ -317,7 +181,7 @@ def relations(data, note_id):
     note mnemonic's writer could have written, ([], None) for one that cannot name it. Raises Unknown otherwise.
 
     A front matter that holds no backslash, no tag and no copy of the id cannot name the note: no YAML reading of it
-    yields the id. Any other must be made only of the lines mnemonic writes (RELATED): a plain key with a one-line
+    yields the id. Any other must be made only of the lines mnemonic writes: a plain key with a one-line
     scalar, a plain key with a block list of one-line scalars, a plain key with a block scalar indented two spaces,
     and relatedTo's items; each key once. Anything else is a refusal, so no reading of it is ever guessed."""
     span = front_matter(data)
@@ -387,7 +251,7 @@ def relations(data, note_id):
 
 def drop_relation(data, note_id):
     """The note's bytes without the relatedTo items naming note_id, and without the field when none is left; None
-    when it names no such item. Raises Unknown (RELATED)."""
+    when it names no such item. Raises Unknown."""
     spans, field = relations(data, note_id)
     if not spans:
         return None
@@ -463,18 +327,18 @@ def refused_for_now(reply):
 # -- one attempt -------------------------------------------------------------------------------------------------
 
 def fetch(store):
-    """Step 2's fetch: the branch's tip on GitHub, into the tool's own ref. None when the branch is not on GitHub."""
+    """Step 2's fetch: the branch's tip on GitHub, or None when the branch is not on GitHub."""
     code, _, _ = git(store.path, "ls-remote", "--exit-code", "--refs", store.remote, f"refs/heads/{store.branch}",
-                     timeout=GIT_TIMEOUT, check=False)
+                     check=False)
     if code == 2:
         return None
     if code != 0:
         raise Stop("recoverable", 2, "fetch-failed")
     code, _, _ = git(store.path, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
-                     store.remote, f"+refs/heads/{store.branch}:{store.fetched}", timeout=GIT_TIMEOUT, check=False)
+                     store.remote, f"+refs/heads/{store.branch}:refs/heads/{store.branch}", check=False)
     if code != 0:
         raise Stop("recoverable", 2, "fetch-failed")
-    return out(store.path, "rev-parse", "--verify", f"{store.fetched}^{{commit}}")
+    return out(store.path, "rev-parse", "--verify", f"refs/heads/{store.branch}^{{commit}}")
 
 
 def receipt(store, tip, key):
@@ -565,7 +429,7 @@ def push(store, commit, tip):
     # A push to a mirror's remote would push every ref
     code, data, _ = git(store.path, "-c", "remote.origin.mirror=false", "push", "--porcelain", "--no-follow-tags",
                         f"--force-with-lease={ref}:{tip}", store.remote, f"{commit}:{ref}",
-                        timeout=GIT_TIMEOUT, check=False)
+                        check=False)
     if code == 0:
         return "pushed"
     if re.search(rb"^!\t.*\t\[rejected\] \((stale info|fetch first|non-fast-forward)\)", data, re.M):
@@ -593,8 +457,7 @@ def attempt_all(args, store):
             raise Stop("invalid", 3, "guard-invalid", **base)
         if reply["decision"] == "refuse" and reply["terminal"]:
             refusal = reply.get("refusal")
-            raise Stop("terminal", reply.get("step"), refusal if refusal in TERMINAL else "guard-refused", refusal=refusal,
-                       **base)
+            raise Stop("terminal", reply.get("step"), refusal or "guard-refused", refusal=refusal, **base)
         if reply["decision"] == "refuse":
             raise Stop("recoverable", 3, refused_for_now(reply), **base)
         # act: only for the note at the blob judged, with no earlier delete found
@@ -611,91 +474,49 @@ def attempt_all(args, store):
                attempts=ATTEMPTS)
 
 
-class Args:
-    pass
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        print(message, file=sys.stderr)
+        raise Stop("invalid", None, "usage")
 
 
 def parse(argv):
-    args = Args()
-    args.key = args.kaizen = args.commit = args.store = args.pulls = None
-    rest = list(argv)
-    if rest and rest[0] in ("-h", "--help"):
-        print(__doc__)
-        sys.exit(0)
-    names_ = {"--kaizen": "kaizen", "--commit": "commit", "--store": "store", "--pulls": "pulls"}
-    while rest:
-        word = rest.pop(0)
-        name, eq, value = word.partition("=")
-        if name in names_:
-            if not eq:
-                if not rest:
-                    raise Stop("invalid", None, "usage")
-                value = rest.pop(0)
-            if getattr(args, names_[name]) is not None:
-                raise Stop("invalid", None, "usage")
-            setattr(args, names_[name], value)
-        elif word.startswith("-"):
-            raise Stop("invalid", None, "usage")
-        elif args.key is None:
-            args.key = word
-        else:
-            raise Stop("invalid", None, "usage")
-    if args.key is None or args.kaizen is None or args.commit is None or args.store is None:
-        raise Stop("invalid", None, "usage")
+    parser = Parser(prog="memory-delete", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("key")
+    for name in ("--kaizen", "--commit", "--store"):
+        parser.add_argument(name, required=True)
+    parser.add_argument("--pulls")
+    args = parser.parse_args(argv)
     m = KEY_RE.fullmatch(args.key)
-    if not m:
+    if not m or not SHA_RE.fullmatch(args.commit):
         raise Stop("invalid", None, "invalid-key")
     args.branch, args.note_id, args.blob, args.run = m.groups()
-    if not RUN_RE.fullmatch(args.run):
-        # Its run is the Kaizen-Run trailer (R144): a segment that is not a run would be misread by `listing`
-        raise Stop("invalid", None, "invalid-key")
-    if not valid_branch(args.branch):
-        raise Stop("invalid", None, "invalid-key")
-    if not SHA_RE.fullmatch(args.commit):
-        raise Stop("invalid", None, "invalid-option")
     args.kaizen = os.path.realpath(args.kaizen)
-    if not os.path.isdir(args.kaizen):
-        raise Stop("invalid", None, "kaizen-not-a-folder")
     return args
 
 
 def main(argv):
-    reply = {"tool": "memory-delete", "decision": None, "key": None, "terminal": False, "step": None,
-             "refusal": None, "category": None, "commit": None, "branch": None, "path": None, "store": None,
-             "attempts": 0, "related": None,
+    reply = {"tool": "memory-delete", "decision": None, "key": None, "terminal": False, "step": None, "refusal": None,
+             "category": None, "commit": None, "branch": None, "path": None, "attempts": 0, "related": None,
              "git": None, "exit": None}
-    args = None
-    store = None
     try:
         args = parse(argv)
         reply.update(key=args.key, branch=args.branch)
-        store = Store(args.store, args.branch, args.key)
-        reply["store"] = store.path
-        kind, result = attempt_all(args, store)
-        reply.update(result, decision=kind, step=CATEGORIES[kind], category=kind)
+        kind, result = attempt_all(args, Store(args.store, args.branch))
+        reply.update(result, decision=kind, step=6 if kind == "deleted" else 3, category=kind)
         code = EXIT[kind]
     except Stop as stop:
         reply.update(stop.more)
         reply.update(decision={"recoverable": "refuse", "terminal": "refuse"}.get(stop.kind, stop.kind),
                      terminal=stop.kind == "terminal", step=stop.step, category=stop.category)
         code = EXIT[stop.kind]
-    except Exception:   # a crash is a tool error with one reply, never a traceback or its text
+    except Exception:
+        traceback.print_exc()
         reply.update(decision="error", category="internal-error")
         code = EXIT["error"]
-    finally:
-        if store is not None:
-            try:
-                store.forget_fetched()
-            except Exception:
-                pass
-    try:
-        sys.stdout.write(json.dumps(reply, indent=2, sort_keys=True) + "\n")
-        sys.stdout.flush()
-    except OSError:
-        return 3
+    print(json.dumps(reply, indent=2, sort_keys=True))
     return code
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     sys.exit(main(sys.argv[1:]))
