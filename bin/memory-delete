@@ -153,17 +153,15 @@ CATEGORIES = {
     "push-refused": 6, "push-forced": 6, "push-outcome-unknown": 6, "branch-kept-moving": 6,
     "internal-error": None,
 }
-NOTICE_TEXT = "memory-delete has refused this order for now three times in a row; the order stays open."
 
 
 class Stop(Exception):
-    """Ends the run with one reply. kind: recoverable, terminal, invalid or error. counted: for a recoverable
-    reply, whether it adds one to the order's count (R143); None is neutral."""
+    """Ends the run with one reply. kind: recoverable, terminal, invalid or error."""
 
-    def __init__(self, kind, step, category, counted=True, **more):
+    def __init__(self, kind, step, category, **more):
         super().__init__(category)
         assert category in CATEGORIES, category
-        self.kind, self.step, self.category, self.counted, self.more = kind, step, category, counted, more
+        self.kind, self.step, self.category, self.more = kind, step, category, more
 
 
 def env_int(name, default):
@@ -941,64 +939,6 @@ def attempt_all(args, store):
                attempts=attempts)
 
 
-def count(key, reply, counted):
-    """The order's count of counted refusals (R143), and its one notice at three. Never changes or stops the reply;
-    a damaged count is reset and said so."""
-    folder = os.environ.get("MEMORY_DELETE_STATE") or os.path.join(state_home(), "memory-delete")
-    name = hashlib.sha256(key.encode()).hexdigest()
-    path = os.path.join(folder, "counts", name + ".json")
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path + ".lock", "a") as lock_handle:
-            fcntl.flock(lock_handle, fcntl.LOCK_EX)
-            state = None
-            try:
-                with open(path, "rb") as handle:
-                    state = strict_json(handle.read().decode("utf-8"))
-            except FileNotFoundError:
-                state = {"count": 0, "notified": False}
-            except (ValueError, OSError):
-                state = None
-            valid = isinstance(state, dict) and set(state) == {"count", "notified"} \
-                and type(state["count"]) is int and state["count"] >= 0 and type(state["notified"]) is bool \
-                and not (state["notified"] and state["count"] < 3)
-            if not valid:
-                state = {"count": 0, "notified": False}
-                reply["count-reset"] = "damaged"
-            if counted is None:
-                pass
-            elif counted:
-                state["count"] += 1
-            else:
-                state = {"count": 0, "notified": False}
-            reply["count"] = state["count"]
-            if state["count"] >= 3 and not state["notified"]:
-                try:
-                    proc = subprocess.run([os.environ.get("MEMORY_DELETE_NOTIFY") or "notify-send", "--title",
-                                           "A memory delete keeps being refused", "--message",
-                                           f"{NOTICE_TEXT} Note {note_key(key)}. Step {reply.get('step')}: "
-                                           f"{reply.get('category')}."],
-                                          capture_output=True, timeout=60)
-                    state["notified"] = proc.returncode == 0
-                    reply["notice"] = "sent" if proc.returncode == 0 else "failed"
-                except (OSError, subprocess.TimeoutExpired):
-                    reply["notice"] = "failed"
-            fd, temp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=name, suffix=".tmp")
-            with os.fdopen(fd, "w") as handle:
-                handle.write(json.dumps(state))
-            os.replace(temp, path)
-    except Exception:   # the count never stops the reply (R143); a count it cannot keep is reported
-        reply["count"] = None
-        reply["notice"] = reply.get("notice") or "count-not-kept"
-
-
-def note_key(key):
-    """The note's published key, n- and 12 hex digits of SHA-256 of <branch>:<note id> (`publication`): a notice
-    leaves the workspace, so it never names a note by its id."""
-    m = KEY_RE.fullmatch(key)
-    return "n-" + hashlib.sha256(f"{m[1]}:{m[2]}".encode()).hexdigest()[:12]
-
-
 class Args:
     pass
 
@@ -1050,9 +990,8 @@ def parse(argv):
 def main(argv):
     reply = {"tool": "memory-delete", "decision": None, "key": None, "terminal": False, "step": None,
              "refusal": None, "category": None, "commit": None, "branch": None, "path": None, "store": None,
-             "attempts": 0, "related": None, "count": None, "notice": None,
+             "attempts": 0, "related": None,
              "git": None, "exit": None}
-    counted = False
     fd = None
     args = None
     store = None
@@ -1071,7 +1010,6 @@ def main(argv):
         reply.update(decision={"recoverable": "refuse", "terminal": "refuse"}.get(stop.kind, stop.kind),
                      terminal=stop.kind == "terminal", step=stop.step, category=stop.category)
         code = EXIT[stop.kind]
-        counted = stop.counted if stop.kind == "recoverable" else False
     except Exception:   # a crash is a tool error with one reply, never a traceback or its text
         reply.update(decision="error", category="internal-error")
         code = EXIT["error"]
@@ -1081,8 +1019,6 @@ def main(argv):
                 store.forget_fetched()
             except Exception:
                 pass
-    if args is not None:
-        count(args.key, reply, counted)
     if fd is not None:
         os.close(fd)
     try:
