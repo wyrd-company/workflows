@@ -115,6 +115,7 @@ T3 thread under its registered operator.
 """
 
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -297,22 +298,9 @@ def front_matter(data):
     return nl + 1, (close if close != -1 else len(data))
 
 
-# Characters a YAML reader may take for a line break, or refuses, or reads otherwise (R164). mnemonic 1.0.0 reads
-# front matter with js-yaml 3.15.2, which follows YAML 1.2: it breaks lines at LF and CR (is_EOL), and refuses
-# PATTERN_NON_PRINTABLE (C0 controls but TAB, LF and CR; DEL; C1 controls but NEL; U+FFFE, U+FFFF; lone surrogates).
-# YAML 1.1 also breaks lines at NEL, LS and PS. Refused here: CR, NEL, LS, PS, a BOM anywhere but the file's start
-# (gray-matter strips that one), and every other control character but TAB and LF; and bytes that are not UTF-8.
-FORBIDDEN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\ufeff\ufffe\uffff\ud800-\udfff]")
-
-
-def readable(raw):
-    """Raise Unknown when the front matter's bytes hold anything FORBIDDEN, or are not UTF-8."""
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        raise Unknown("bytes that are not UTF-8")
-    if FORBIDDEN.search(text):
-        raise Unknown("a character a YAML reader may break a line at, or read otherwise")
+# A control character other than TAB and LF in a front matter that could name the note is a refusal: a YAML reader
+# may break a line at it, or refuse it
+CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 
 def one_line_scalar(value):
@@ -337,9 +325,10 @@ def relations(data, note_id):
         return [], None
     start, end = span
     region = data[start:end]
-    readable(data[(3 if data.startswith(b"\xef\xbb\xbf") else 0) + 3:end])   # the opening line's rest, and the region
     if b"\\" not in region and not TAG.search(region) and note_id.encode() not in region:
         return [], None
+    if CONTROL.search(region.decode("utf-8", "replace")):
+        raise Unknown("a control character")
     lines, at = [], start
     for line in region.split(b"\n"):
         lines.append((at, line))
@@ -416,46 +405,16 @@ def drop_relation(data, note_id):
 
 
 def title_of(data):
-    """The note's title from its front matter, for the commit subject: plain, quoted, or a folded or literal block,
-    with whitespace collapsed and control characters dropped. None (the subject takes the note id, as mnemonic's
-    title does when it cannot read a note) if unreadable, or if the front matter holds anything FORBIDDEN (R164)."""
-    try:
-        span = front_matter(data)
-        if span is not None:
-            readable(data[(3 if data.startswith(b"\xef\xbb\xbf") else 0) + 3:span[1]])
-    except Unknown:
-        return None
-    if span is None:
-        return None
-    text = [line.decode("utf-8", "replace").rstrip("\r") for line in data[span[0]:span[1]].split(b"\n")]
-    for i, line in enumerate(text):
-        m = re.fullmatch(r"title[ \t]*:(.*)", line)
-        if not m:
-            continue
-        value = m[1].strip()
-        follow = []
-        for more in text[i + 1:]:
-            if more[:1] in (" ", "\t"):
-                follow.append(more.strip())
-            else:
-                break
-        if re.fullmatch(r"[>|][-+]?", value):
-            title = " ".join(follow)
-        elif value.startswith('"'):
-            try:
-                title = json.loads(" ".join([value] + follow))
-            except ValueError:
-                return None
-        elif value.startswith("'"):
-            joined = " ".join([value] + follow)
-            if not re.fullmatch(r"'(?:[^']|'')*'", joined):
-                return None
-            title = joined[1:-1].replace("''", "'")
-        else:
-            title = " ".join([value] + follow)
-        title = "".join(ch for ch in str(title) if ch.isprintable() or ch.isspace())
-        title = " ".join(title.split())
-        return title or None
+    """The note's title for the commit subject, or None (the subject then takes the note id)."""
+    lines = data.decode("utf-8", "replace").split("\n---", 1)[0].split("\n")[1:]
+    for i, line in enumerate(lines):
+        if line.startswith("title:"):
+            value = line[6:].strip()
+            if value[:1] in (">", "|"):
+                value = " ".join(itertools.takewhile(lambda more: more.startswith("  "), lines[i + 1:]))
+            elif value[:1] in ("'", '"'):
+                value = value[1:-1].replace("''", "'")
+            return " ".join("".join(c for c in value if c.isprintable() or c.isspace()).split()) or None
     return None
 
 
