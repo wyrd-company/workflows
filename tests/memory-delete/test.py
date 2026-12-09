@@ -57,7 +57,8 @@ def fixtures(folder):
 
 
 def g(cwd, *args, env=None):
-    proc = subprocess.run([REAL_GIT, "-C", cwd, *args], capture_output=True, env=dict(BASE_ENV, HOME=TMP, **(env or {})))
+    proc = subprocess.run([REAL_GIT, "-C", cwd, *args], capture_output=True,
+                          env=dict(BASE_ENV, HOME=TMP, **(env or {})))
     if proc.returncode:
         raise AssertionError(f"git {args}: {proc.stderr.decode()}")
     return proc.stdout.decode().strip()
@@ -110,7 +111,8 @@ class World:
         return g(self.remote, "rev-parse", f"refs/heads/{BRANCH}")
 
     def refs(self):
-        return dict(line.split() for line in g(self.remote, "for-each-ref", "--format=%(refname) %(objectname)").splitlines())
+        listed = g(self.remote, "for-each-ref", "--format=%(refname) %(objectname)")
+        return dict(line.split() for line in listed.splitlines())
 
     def remote_blob(self, note_id):
         out = g(self.remote, "ls-tree", f"refs/heads/{BRANCH}", "--", self.path(note_id))
@@ -134,7 +136,7 @@ class World:
             json.dump({k: v.decode() for k, v in files.items()}, handle)
         script = ("import json,os,subprocess as s,sys\nw,spec,b,g=sys.argv[1:5]\n"
                   "for p,t in json.load(open(spec)).items():\n"
-                  "    os.makedirs(os.path.dirname(os.path.join(w,p)),exist_ok=True); open(os.path.join(w,p),'w').write(t)\n"
+                  "    f=os.path.join(w,p); os.makedirs(os.path.dirname(f),exist_ok=True); open(f,'w').write(t)\n"
                   "s.run([g,'-C',w,'add','-A','-f'],check=True)\n"
                   "s.run([g,'-C',w,'commit','-qm','remember: racing writer'],check=True)\n"
                   "s.run([g,'-C',w,'push','-q','origin','HEAD:'+b],check=True)\n")
@@ -192,17 +194,17 @@ class Deletes(Case):
                 commit = w.tip()
                 self.assertEqual(reply["commit"], commit)
                 self.assertEqual(g(w.remote, "rev-parse", f"{commit}^@"), before)
-                self.assertEqual({r: v for r, v in w.refs().items() if refs.get(r) != v}, {f"refs/heads/{BRANCH}": commit})
-                self.assertEqual(set(w.refs()), set(refs))
+                self.assertEqual(w.refs(), dict(refs, **{f"refs/heads/{BRANCH}": commit}))
                 self.assertIsNone(w.remote_blob(NOTE))
                 for note_id, data in dict(notes, **forgotten).items():
                     if note_id != NOTE:
                         self.assertEqual(w.remote_file(w.path(note_id)), data, note_id)
                 message = g(w.remote, "log", "-1", "--format=%B", commit)
-                self.assertTrue(message.startswith("forget: Deleting: a note's title, long enough that mnemonic's writer "
-                                                   "folds it across more than one line of YAML\n"), message)
+                self.assertTrue(message.startswith("forget: Deleting: a note's title, long enough that mnemonic's "
+                                                   "writer folds it across more than one line of YAML\n"), message)
                 trailers = g(w.remote, "log", "-1", "--format=%(trailers:only,unfold)", commit).splitlines()
-                self.assertEqual(trailers, [f"Kaizen-Delete: {NOTE}", f"Kaizen-Run: {RUN}", f"Kaizen-Action: {w.key()}"])
+                self.assertEqual(trailers,
+                                 [f"Kaizen-Delete: {NOTE}", f"Kaizen-Run: {RUN}", f"Kaizen-Action: {w.key()}"])
 
     def test_only_a_mirror_is_taken(self):
         w = World()
@@ -233,7 +235,7 @@ class Receipt(Case):
 class Push(Case):
     def test_a_branch_that_moved_meanwhile_is_judged_again(self):
         w = World()
-        code, reply, err = w.run(env=w.before_guard({w.path("racing-00000014"): "---\ntitle: Racing\n---\nRacing\n".encode()}))
+        code, reply, err = w.run(env=w.before_guard({w.path("racing-00000014"): b"---\ntitle: Racing\n---\nRacing\n"}))
         self.assertEqual((code, reply["category"], reply["attempts"]), (0, "deleted", 2), (reply, err))
         self.assertIsNone(w.remote_blob(NOTE))
         self.assertIsNotNone(w.remote_blob("racing-00000014"))
@@ -267,8 +269,8 @@ class Push(Case):
 
 class Guard(Case):
     def test_refusals(self):
-        cases = [({"code": 12, "reply": {"decision": "refuse", "terminal": True, "step": 3, "refusal": "kept-on-purpose"}},
-                  12, "kept-on-purpose"),
+        kept = {"decision": "refuse", "terminal": True, "step": 3, "refusal": "kept-on-purpose"}
+        cases = [({"code": 12, "reply": kept}, 12, "kept-on-purpose"),
                  ({"code": 11, "reply": {"decision": "refuse", "holds": ["pull-request/kaizen/1"]}}, 11,
                   "held-by-pull-request"),
                  ({"code": 11, "reply": {"decision": "refuse", "conflict": True}}, 11, "copies-disagree"),
@@ -382,9 +384,9 @@ class RealGuard(Case):
             f"  branch: {BRANCH}", f"  path: {w.path(NOTE)}", f"  blob: {w.blob}", "  judgement: delete",
             "  misfiled: false", "  fix-failed: false", "  related: []", "  confidence: high",
             "  reason: The advice in this test note is no longer true.", "  lessons:", f"    - {NOTE}#1",
-            "lessons:", f"  - id: {NOTE}#1", "    state: drop", "    evidence:", "      - part: The advice in this test note",
-            "        source: verdict", "        quote: no longer true", "intents:", "  - kind: delete",
-            f"    key: delete/{BRANCH}/{NOTE}/{w.blob}/{run}"]
+            "lessons:", f"  - id: {NOTE}#1", "    state: drop", "    evidence:",
+            "      - part: The advice in this test note", "        source: verdict", "        quote: no longer true",
+            "intents:", "  - kind: delete", f"    key: delete/{BRANCH}/{NOTE}/{w.blob}/{run}"]
         return "\n".join(lines) + "\n"
 
     def run_real(self, w, runs):

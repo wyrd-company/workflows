@@ -1,5 +1,6 @@
 #!/usr/bin/env -S python3 -I
-"""Deletes one memory note from the nightly memory run's mirror of wyrd-company/memory, when the lifecycle guard allows it.
+"""Deletes one memory note from the nightly memory run's mirror of wyrd-company/memory, when the lifecycle guard
+allows it.
 
 Usage:
   memory-delete KEY --kaizen DIR --commit SHA --store MIRROR [--pulls FILE]
@@ -14,7 +15,6 @@ import itertools
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -394,32 +394,20 @@ def related_edits(store, tip, note_id, path, blob):
 
 def build(store, tip, note_id, path, title, edits, key, run):
     """Step 5: the delete commit on the tip, from its raw objects through a temporary index."""
-    scratch = tempfile.mkdtemp(prefix="memory-delete.")
-    try:
-        empty = os.path.join(scratch, "tree")
-        os.mkdir(empty)
-        index = {"GIT_INDEX_FILE": os.path.join(scratch, "index"), "GIT_WORK_TREE": empty,
-                 "GIT_DIR": out(store.path, "rev-parse", "--path-format=absolute", "--git-dir", step=5)}
+    with tempfile.TemporaryDirectory(prefix="memory-delete.") as scratch:
+        index = {"GIT_INDEX_FILE": os.path.join(scratch, "index"), "GIT_WORK_TREE": scratch}
         git(store.path, "read-tree", tip, env=index, step=5, category="build-failed")
-        git(store.path, "update-index", "--force-remove", "--", path, env=index, step=5,
-            category="build-failed")
+        git(store.path, "update-index", "--force-remove", "--", path, env=index, step=5, category="build-failed")
         for p, (mode, data) in sorted(edits.items()):
-            oid = out(store.path, "hash-object", "-w", "--stdin", "--no-filters", data=data, step=5,
-                      category="build-failed")
+            oid = out(store.path, "hash-object", "-w", "--stdin", data=data, step=5, category="build-failed")
             git(store.path, "update-index", "--cacheinfo", f"{mode},{oid},{p}", env=index, step=5,
                 category="build-failed")
         tree = out(store.path, "write-tree", env=index, step=5, category="build-failed")
-        shown = title or note_id
-        message = (f"forget: {shown}\n\nDeleted note and cleaned up {len(edits)} reference(s)\n\n"
-                   f"- Note: {note_id} ({shown})\n\n"
-                   f"Kaizen-Delete: {note_id}\nKaizen-Run: {run}\nKaizen-Action: {key}\n")
-        msg = os.path.join(scratch, "message")
-        with open(msg, "w", encoding="utf-8") as handle:
-            handle.write(message)
-        commit = out(store.path, "commit-tree", tree, "-p", tip, "-F", msg, step=5, category="build-failed")
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
-    return commit
+    shown = title or note_id
+    message = (f"forget: {shown}\n\nDeleted note and cleaned up {len(edits)} reference(s)\n\n"
+               f"- Note: {note_id} ({shown})\n\n"
+               f"Kaizen-Delete: {note_id}\nKaizen-Run: {run}\nKaizen-Action: {key}\n")
+    return out(store.path, "commit-tree", tree, "-p", tip, data=message.encode(), step=5, category="build-failed")
 
 
 def push(store, commit, tip):
