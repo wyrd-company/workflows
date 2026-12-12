@@ -1,0 +1,39 @@
+#!/bin/sh
+# Prepares the Kaizen checkout the memory run runs, for kaizen-memory-run's first step.
+# Usage: KAIZEN=<folder> MODE=nightly|test kaizen-memory-run-code
+#
+# A nightly run runs `main` as it is on GitHub, in the run's own clone, which its review and its run report are
+# committed in and pushed from: cloned once, then fetched and reset to origin/main at each start, so a commit an
+# earlier night could not push is dropped (its records are made again by the run that lists its notes again). It
+# refuses a checkout that is not on main or has changes, so it never resets anyone's work. A test run runs the
+# checkout it is given as it is, as from a branch, and changes nothing in it. Either way it says which commit runs.
+set -eu
+dir=${KAIZEN:?KAIZEN names the Kaizen checkout}
+mode=${MODE:-}
+url=${KAIZEN_URL:-git@github.com:wyrd-company/kaizen.git}
+
+case "$mode" in
+  nightly | test) ;;
+  *) echo "kaizen-memory-run-code: MODE is nightly or test, not '$mode'" >&2; exit 2 ;;
+esac
+
+if [ "$mode" = nightly ]; then
+  if [ ! -e "$dir" ]; then
+    git clone --quiet --branch main "$url" "$dir"
+  fi
+  branch=$(git -C "$dir" symbolic-ref --quiet --short HEAD || true)
+  if [ "$branch" != main ] || [ -n "$(git -C "$dir" status --porcelain)" ]; then
+    echo "kaizen-memory-run-code: $dir is not a clean checkout of main; a nightly run resets it, so it stops" >&2
+    exit 1
+  fi
+  git -C "$dir" fetch --quiet origin main
+  dropped=$(git -C "$dir" rev-list --count origin/main..HEAD)
+  if [ "$dropped" != 0 ]; then
+    echo "kaizen-memory-run-code: dropping $dropped commit(s) an earlier run did not push" >&2
+  fi
+  git -C "$dir" reset --quiet --hard origin/main
+elif [ ! -f "$dir/run/run.py" ]; then
+  echo "kaizen-memory-run-code: $dir holds no run/run.py" >&2
+  exit 1
+fi
+echo "kaizen-memory-run-code: running $dir at $(git -C "$dir" rev-parse HEAD 2>/dev/null || echo "no commit") ($mode)" >&2
