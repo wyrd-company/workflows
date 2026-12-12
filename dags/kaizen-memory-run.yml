@@ -23,6 +23,9 @@ params:
   # The operator a nightly run commits as (as-operator). Never name this param OPERATOR: Dagu would export it to
   # every step, and the git shim would then commit as that handle everywhere
   - HANDLE: boblangley
+  # The delete tool stages 1 and 8 run, `bin/memory-delete`. It is on this repository's epic/nightly-memory branch until
+  # go-live, when main's checkout, the default, has it; until then name a checkout of that branch to delete anything
+  - KAIZEN_MEMORY_DELETE: /workflows/main/bin/memory-delete
 
 type: chain
 # Never two runs at once: a run reads the heads and the record the last one left
@@ -60,9 +63,10 @@ steps:
     run: task --dir "${KAIZEN}" memory-run -- stage routes --work "${WORK}"
     continue_on: {failure: true}
 
-  # 1. Reconcile every unfinished pull-request action, and delete the notes its merge settled (not built yet)
+  # 1. Reconcile every unfinished pull-request action, and delete the notes its merge settled (a nightly run commits the
+  # outcomes and pushes the deletes as the operator; a test run lists what it would do)
   - id: pull_request_outcomes
-    run: task --dir "${KAIZEN}" memory-run -- stage pull-request-outcomes --work "${WORK}"
+    run: task --dir "${KAIZEN}" memory-run -- stage pull-request-outcomes --work "${WORK}" --operator "${HANDLE}"
     continue_on: {failure: true}
 
   # 2. Record the heads of every branch the run scans
@@ -110,9 +114,14 @@ steps:
     run: task --dir "${KAIZEN}" memory-run -- stage review --work "${WORK}" --operator "${HANDLE}"
     continue_on: {failure: true, skipped: true}
 
-  # 8. Carry out every open intent of every disposition: pull-request threads and deletes (not built yet) ...
-  - id: pull_requests_and_deletes
-    run: task --dir "${KAIZEN}" memory-run -- stage pull-requests-and-deletes --work "${WORK}"
+  # 8. Carry out every open intent of every disposition: pull-request threads (not built yet) ...
+  - id: pull_requests
+    run: task --dir "${KAIZEN}" memory-run -- stage pull-requests --work "${WORK}"
+    continue_on: {failure: true}
+
+  # 8. ... deletes (a nightly run pushes them and commits their states as the operator; a test run lists them) ...
+  - id: deletes
+    run: task --dir "${KAIZEN}" memory-run -- stage deletes --work "${WORK}" --operator "${HANDLE}"
     continue_on: {failure: true}
 
   # 8. ... and issues and comments, written, reviewed and filed (a test run files nothing)

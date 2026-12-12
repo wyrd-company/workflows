@@ -12,14 +12,15 @@ The stages are the kaizen repository's code. Each step of this workflow runs `ru
 | `start` | The run, in Kaizen's record, or a test run in a copy of it; its work folder |
 | `collect` | The analysis store, with the memory saves the session summaries read |
 | `routes` | Each catalog target's project, read through every T3 link |
-| `pull_request_outcomes` | 1. Reconcile every unfinished pull-request action (not built yet: recorded so) |
+| `pull_request_outcomes` | 1. Reconcile every unfinished pull-request action, and delete the notes its merge settled, committed and pushed as the operator |
 | `heads` | 2. The heads of every branch scanned |
 | `news_feed` | 3. GitHub events |
 | `listing`, `session_summaries` | 4. Every note to judge, with its origin and the session that saved it |
 | `verdicts` | 5. A verdict for each note |
 | `vetting` | 6. Each target's lessons vetted |
 | `review` | 7. Review, and each note's disposition, committed as the operator |
-| `pull_requests_and_deletes` | 8. Pull-request threads and deletes (not built yet: recorded so) |
+| `pull_requests` | 8. Pull-request threads (not built yet: recorded so) |
+| `deletes` | 8. Every open delete, of every disposition, pushed and committed as the operator; a test run lists them |
 | `issues` | 8. Issues and comments: every open one written, reviewed and filed; a test run files nothing |
 | `links` | 9. The links to other environments that are unreachable or due to expire |
 | `brief` | 10. The brief, posted; the run marked complete; the run report committed |
@@ -55,7 +56,7 @@ The run's threads settle themselves; the brief names any left for a person, as o
 dagu start kaizen-memory-run
 ```
 
-It runs `main` of the kaizen repository in the run's own clone, `/workspace/.kaizen-data/kaizen`: cloned on the first run, then reset to `origin/main` at each start. It stops when that clone is not a clean checkout of `main`. Its review and its run report are committed there and pushed to `main` as `HANDLE` (`as-operator`), and its record is backed up to the bucket.
+It runs `main` of the kaizen repository in the run's own clone, `/workspace/.kaizen-data/kaizen`: cloned on the first run, then reset to `origin/main` at each start. It stops when that clone is not a clean checkout of `main`. Its review and its run report are committed there and pushed to `main` as `HANDLE` (`as-operator`), and its record is backed up to the bucket. Its deletes run the delete tool the param `KAIZEN_MEMORY_DELETE` names, by default `/workflows/main/bin/memory-delete`; until go-live the tool is on this repository's `epic/nightly-memory` branch, and a run whose param names no tool records each delete's attempt and leaves it open.
 
 ## What it needs
 
