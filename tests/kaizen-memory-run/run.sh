@@ -76,21 +76,22 @@ steps() {   # each step's state, in order, as "id:state"
 }
 stage_calls() { sed -n 's/^stage \([a-z-]*\).*/\1/p' "$kaizen/calls.log" | tr '\n' ' ' | sed 's/ $//'; }
 
-all="collect routes pull-request-outcomes heads news-feed listing session-summaries verdicts vetting review pull-requests-and-deletes issues links"
+all="collect routes pull-request-outcomes heads news-feed listing session-summaries verdicts vetting review pull-requests deletes issues links"
 
 # Every stage ends done
 check "a good night ends succeeded" succeeded "$(dagu_run test good-night "" "" 0)"
 check "every stage runs, in the design's order" "$all" "$(stage_calls)"
 check "the last step finishes the run with the operator" "finish --work $kaizen/work --operator boblangley" "$(tail -n 1 "$kaizen/calls.log")"
 check "a start passes the mode and the Dagu run" "start --mode test --dagu-run good-night --since  --until  --record  --store " "$(sed -n 1p "$kaizen/calls.log")"
+check "stage 1, the deletes and the issues commit and push as the operator" "3" "$(grep -cE '^stage (pull-request-outcomes|deletes|issues) --work [^ ]+ --operator boblangley$' "$kaizen/calls.log")"
 check "a good night notifies nobody" "no" "$([ -e "$tmp/notify.log" ] && echo yes || echo no)"
 
 # heads fails: the stages that need it are skipped, the rest go on, and the last step runs and fails the run
 check "a failed stage ends the night failed" failed "$(dagu_run test bad-night "listing session-summaries verdicts vetting review" heads 1)"
 check "the stages that need a failed one are skipped, and the rest run" \
-    "code:succeeded start:succeeded collect:succeeded routes:succeeded pull_request_outcomes:succeeded heads:failed news_feed:succeeded listing:skipped session_summaries:skipped verdicts:skipped vetting:skipped review:skipped pull_requests_and_deletes:succeeded issues:succeeded links:succeeded brief:failed" \
+    "code:succeeded start:succeeded collect:succeeded routes:succeeded pull_request_outcomes:succeeded heads:failed news_feed:succeeded listing:skipped session_summaries:skipped verdicts:skipped vetting:skipped review:skipped pull_requests:succeeded deletes:succeeded issues:succeeded links:succeeded brief:failed" \
     "$(steps bad-night)"
-check "a skipped stage's step runs nothing" "collect routes pull-request-outcomes heads news-feed pull-requests-and-deletes issues links" "$(stage_calls)"
+check "a skipped stage's step runs nothing" "collect routes pull-request-outcomes heads news-feed pull-requests deletes issues links" "$(stage_calls)"
 check "the last step runs after a failure" "finish" "$(tail -n 1 "$kaizen/calls.log" | cut -d' ' -f1)"
 notice="$(cat "$tmp/notify.log" 2>/dev/null || true)"
 check "the failure handler names the Dagu run" "yes" "$(grep -q 'Dagu run bad-night of kaizen-memory-run failed' <<<"$notice" && echo yes || echo no)"
