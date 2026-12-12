@@ -128,7 +128,7 @@ steps:
   - id: issues
     preconditions:
       - condition: task --dir "${KAIZEN}" memory-run -- ready issues --work "${WORK}"
-    run: task --dir "${KAIZEN}" memory-run -- stage issues --work "${WORK}"
+    run: task --dir "${KAIZEN}" memory-run -- stage issues --work "${WORK}" --operator "${HANDLE}"
     continue_on: {failure: true, skipped: true}
 
   # 9. Keep the links to other environments alive: list each that is unreachable or due to expire

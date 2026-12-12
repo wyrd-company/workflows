@@ -83,7 +83,7 @@ check "a good night ends succeeded" succeeded "$(dagu_run test good-night "" "" 
 check "every stage runs, in the design's order" "$all" "$(stage_calls)"
 check "the last step finishes the run with the operator" "finish --work $kaizen/work --operator boblangley" "$(tail -n 1 "$kaizen/calls.log")"
 check "a start passes the mode and the Dagu run" "start --mode test --dagu-run good-night --since  --until  --record  --store " "$(sed -n 1p "$kaizen/calls.log")"
-check "stage 1 and the deletes commit and push as the operator" "2" "$(grep -cE '^stage (pull-request-outcomes|deletes) --work [^ ]+ --operator boblangley$' "$kaizen/calls.log")"
+check "stage 1, the deletes and the issues commit and push as the operator" "3" "$(grep -cE '^stage (pull-request-outcomes|deletes|issues) --work [^ ]+ --operator boblangley$' "$kaizen/calls.log")"
 check "a good night notifies nobody" "no" "$([ -e "$tmp/notify.log" ] && echo yes || echo no)"
 
 # heads fails: the stages that need it are skipped, the rest go on, and the last step runs and fails the run
