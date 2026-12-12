@@ -1,0 +1,130 @@
+# The nightly memory run (`nightly-memory-processing` in the kaizen repository): every memory note added or changed
+# since the last run given one verdict, vetted, reviewed and disposed of, and reported in a brief posted to the Kaizen
+# forum. The stages are the kaizen repository's code: each step runs `run/run.py` in a checkout of it, and that runs
+# the stage's own command. This workflow orders them, in the design's order (`high-level-overview`). A failed stage
+# stops the stages that need it; the last step runs whatever happened, posts the brief and ends the run failed when a
+# stage failed. MODE=test is the design's test run. No schedule yet: task 41 adds it. See wiki/kaizen-memory-run.md.
+description: The nightly memory run, its stages in order, ending with the brief; MODE=test for a test run
+
+params:
+  # nightly, or test: a test run over a window, on a copy of the record, that publishes nothing but its brief,
+  # marked as a test, and commits nothing
+  - MODE: nightly
+  # A test run's window, as RFC 3339 times; empty: the 24 hours before its start
+  - SINCE: ""
+  - UNTIL: ""
+  # A test run's copy of the record (default /workspace/.kaizen-data/test-runs/<Dagu run>.sqlite), and its scratch
+  # analysis store, which may be kept from one test run to the next (default: one in its work folder)
+  - TEST_RECORD: ""
+  - TEST_STORE: ""
+  # The kaizen checkout whose code runs. A nightly run's own clone, which it resets to origin/main and commits its
+  # records in; a test run may name any checkout, such as a branch's worktree, which it runs as it is
+  - KAIZEN: /workspace/.kaizen-data/kaizen
+  # The operator a nightly run commits as (as-operator). Never name this param OPERATOR: Dagu would export it to
+  # every step, and the git shim would then commit as that handle everywhere
+  - HANDLE: boblangley
+
+type: chain
+# Never two runs at once: a run reads the heads and the record the last one left
+overlap_policy: skip
+# The thread stages wait up to two hours for each round of their threads
+timeout_sec: 43200
+
+env:
+  # Dagu gives steps only the variables it sets. ClickHouse, GitHub over SSH and the operator's pushes use the
+  # Wyrwood SSH agent; the buckets' keys, NATS and the model proxy come from OpenBao through the Wyrwood socket.
+  - SSH_AUTH_SOCK: /run/wyrwood/ssh-agent.sock
+  - BAO_ADDR: ${BAO_ADDR}
+
+steps:
+  - id: code
+    run: kaizen-memory-run-code
+
+  # Starts the run in the record, or a test run in a copy of it, and makes the run's work folder
+  - id: start
+    run: >-
+      task --dir "${KAIZEN}" memory-run -- start --mode "${MODE}" --dagu-run "${DAG_RUN_ID}"
+      --since "${SINCE}" --until "${UNTIL}" --record "${TEST_RECORD}" --store "${TEST_STORE}"
+    output: WORK
+
+  # The analysis store, with the memory saves the session summaries read
+  - id: collect
+    run: task --dir "${KAIZEN}" memory-run -- stage collect --work "${WORK}"
+    continue_on: {failure: true}
+
+  # Each catalog target's project, read through every T3 link; its thread's calls keep the links alive (stage 9)
+  - id: routes
+    run: task --dir "${KAIZEN}" memory-run -- stage routes --work "${WORK}"
+    continue_on: {failure: true}
+
+  # 1. Reconcile every unfinished pull-request action, and delete the notes its merge settled (not built yet)
+  - id: pull_request_outcomes
+    run: task --dir "${KAIZEN}" memory-run -- stage pull-request-outcomes --work "${WORK}"
+    continue_on: {failure: true}
+
+  # 2. Record the heads of every branch the run scans
+  - id: heads
+    run: task --dir "${KAIZEN}" memory-run -- stage heads --work "${WORK}"
+    continue_on: {failure: true}
+
+  # 3. Capture the news feed: GitHub events
+  - id: news_feed
+    run: task --dir "${KAIZEN}" memory-run -- stage news-feed --work "${WORK}"
+    continue_on: {failure: true}
+
+  # 4. List every note added or changed since the last run, with its origin ...
+  - id: listing
+    preconditions:
+      - condition: task --dir "${KAIZEN}" memory-run -- ready listing --work "${WORK}"
+    run: task --dir "${KAIZEN}" memory-run -- stage listing --work "${WORK}"
+    continue_on: {failure: true, skipped: true}
+
+  # 4. ... and a summary of the session that saved it
+  - id: session_summaries
+    preconditions:
+      - condition: task --dir "${KAIZEN}" memory-run -- ready session-summaries --work "${WORK}"
+    run: task --dir "${KAIZEN}" memory-run -- stage session-summaries --work "${WORK}"
+    continue_on: {failure: true, skipped: true}
+
+  # 5. Give each note a verdict
+  - id: verdicts
+    preconditions:
+      - condition: task --dir "${KAIZEN}" memory-run -- ready verdicts --work "${WORK}"
+    run: task --dir "${KAIZEN}" memory-run -- stage verdicts --work "${WORK}"
+    continue_on: {failure: true, skipped: true}
+
+  # 6. Vet the lessons of each target
+  - id: vetting
+    preconditions:
+      - condition: task --dir "${KAIZEN}" memory-run -- ready vetting --work "${WORK}"
+    run: task --dir "${KAIZEN}" memory-run -- stage vetting --work "${WORK}"
+    continue_on: {failure: true, skipped: true}
+
+  # 7. Review every verdict and vetting decision, and write each note's disposition (a nightly run commits them)
+  - id: review
+    preconditions:
+      - condition: task --dir "${KAIZEN}" memory-run -- ready review --work "${WORK}"
+    run: task --dir "${KAIZEN}" memory-run -- stage review --work "${WORK}" --operator "${HANDLE}"
+    continue_on: {failure: true, skipped: true}
+
+  # 8. Carry out every open intent of every disposition (not built yet; a test run never carries one out)
+  - id: intents
+    run: task --dir "${KAIZEN}" memory-run -- stage intents --work "${WORK}"
+    continue_on: {failure: true}
+
+  # 9. Keep the links to other environments alive: list each that is unreachable or due to expire
+  - id: links
+    run: task --dir "${KAIZEN}" memory-run -- stage links --work "${WORK}"
+    continue_on: {failure: true}
+
+  # 10. Render and post the brief, and mark the run complete; a nightly run commits its run report. Runs whatever
+  # happened before it, and fails when a stage failed or the brief, the report or the backup did not land
+  - id: brief
+    run: task --dir "${KAIZEN}" memory-run -- finish --work "${WORK}" --operator "${HANDLE}"
+
+handler_on:
+  failure:
+    run: >-
+      notify-send --title "kaizen-memory-run failed (${MODE})" --priority high --message
+      "Dagu run ${DAG_RUN_ID} of kaizen-memory-run failed: a stage failed, or its brief, run report or record
+      backup did not land. The brief, when posted, names the stage; the run's log says which step."
