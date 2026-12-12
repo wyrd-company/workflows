@@ -110,10 +110,17 @@ steps:
     run: task --dir "${KAIZEN}" memory-run -- stage review --work "${WORK}" --operator "${HANDLE}"
     continue_on: {failure: true, skipped: true}
 
-  # 8. Carry out every open intent of every disposition (not built yet; a test run never carries one out)
-  - id: intents
-    run: task --dir "${KAIZEN}" memory-run -- stage intents --work "${WORK}"
+  # 8. Carry out every open intent of every disposition: pull-request threads and deletes (not built yet) ...
+  - id: pull_requests_and_deletes
+    run: task --dir "${KAIZEN}" memory-run -- stage pull-requests-and-deletes --work "${WORK}"
     continue_on: {failure: true}
+
+  # 8. ... and issues and comments, written, reviewed and filed (a test run files nothing)
+  - id: issues
+    preconditions:
+      - condition: task --dir "${KAIZEN}" memory-run -- ready issues --work "${WORK}"
+    run: task --dir "${KAIZEN}" memory-run -- stage issues --work "${WORK}"
+    continue_on: {failure: true, skipped: true}
 
   # 9. Keep the links to other environments alive: list each that is unreachable or due to expire
   - id: links
