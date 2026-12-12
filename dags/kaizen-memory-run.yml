@@ -35,6 +35,9 @@ env:
   # Wyrwood SSH agent; the buckets' keys, NATS and the model proxy come from OpenBao through the Wyrwood socket.
   - SSH_AUTH_SOCK: /run/wyrwood/ssh-agent.sock
   - BAO_ADDR: ${BAO_ADDR}
+  # The homelab's root certificate, as /etc/environment gives a login shell: without it `t3 environment list` cannot
+  # reach any linked environment from a step, and reports every link unreachable (stage 9)
+  - NODE_EXTRA_CA_CERTS: /usr/local/share/ca-certificates/homelab-root.crt
 
 steps:
   - id: code
