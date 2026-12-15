@@ -19,7 +19,7 @@ The stages are the kaizen repository's code. Each step of this workflow runs `ru
 | `verdicts` | 5. A verdict for each note |
 | `vetting` | 6. Each target's lessons vetted |
 | `review` | 7. Review, and each note's disposition, committed as the operator |
-| `pull_requests` | 8. Pull-request threads (not built yet: recorded so) |
+| `pull_requests` | 8. Every open pull request's order, pushed as the operator and sent to the dispatcher thread of the workspace that owns its target, which starts the thread that opens it; a test run lists the orders. Needs `routes` |
 | `deletes` | 8. Every open delete, of every disposition, pushed and committed as the operator; a test run lists them |
 | `issues` | 8. Issues and comments: every open one written, reviewed and filed; a test run files nothing |
 | `links` | 9. The links to other environments that are unreachable or due to expire |

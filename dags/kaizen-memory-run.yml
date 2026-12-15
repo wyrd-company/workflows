@@ -114,10 +114,12 @@ steps:
     run: task --dir "${KAIZEN}" memory-run -- stage review --work "${WORK}" --operator "${HANDLE}"
     continue_on: {failure: true, skipped: true}
 
-  # 8. Carry out every open intent of every disposition: pull-request threads (not built yet) ...
+  # 8. Carry out every open intent of every disposition: each open pull request's order, pushed as the operator and sent to the dispatcher thread of the workspace that owns its target, which starts the pull request's thread (a test run lists the orders) ...
   - id: pull_requests
-    run: task --dir "${KAIZEN}" memory-run -- stage pull-requests --work "${WORK}"
-    continue_on: {failure: true}
+    preconditions:
+      - condition: task --dir "${KAIZEN}" memory-run -- ready pull-requests --work "${WORK}"
+    run: task --dir "${KAIZEN}" memory-run -- stage pull-requests --work "${WORK}" --operator "${HANDLE}"
+    continue_on: {failure: true, skipped: true}
 
   # 8. ... deletes (a nightly run pushes them and commits their states as the operator; a test run lists them) ...
   - id: deletes
