@@ -76,7 +76,7 @@ steps() {   # each step's state, in order, as "id:state"
 }
 stage_calls() { sed -n 's/^stage \([a-z-]*\).*/\1/p' "$kaizen/calls.log" | tr '\n' ' ' | sed 's/ $//'; }
 
-all="collect heads news-feed listing session-summaries verdicts"
+all="collect heads news-feed listing session-summaries verdicts conversions"
 
 # Every stage ends done
 check "a good night ends succeeded" succeeded "$(dagu_run "$kaizen" good-night "" "" 0)"
@@ -87,9 +87,9 @@ check "no step names an operator" "0" "$(grep -c -- '--operator' "$kaizen/calls.
 check "a good night notifies nobody" "no" "$([ -e "$tmp/notify.log" ] && echo yes || echo no)"
 
 # heads fails: the stages that need it are skipped, the rest go on, and the last step runs and fails the run
-check "a failed stage ends the night failed" failed "$(dagu_run "$kaizen" bad-night "listing session-summaries verdicts" heads 1)"
+check "a failed stage ends the night failed" failed "$(dagu_run "$kaizen" bad-night "listing session-summaries verdicts conversions" heads 1)"
 check "the stages that need a failed one are skipped, and the rest run" \
-    "code:succeeded start:succeeded collect:succeeded heads:failed news_feed:succeeded listing:skipped session_summaries:skipped verdicts:skipped brief:failed" \
+    "code:succeeded start:succeeded collect:succeeded heads:failed news_feed:succeeded listing:skipped session_summaries:skipped verdicts:skipped conversions:skipped brief:failed" \
     "$(steps bad-night)"
 check "a skipped stage's step runs nothing" "collect heads news-feed" "$(stage_calls)"
 check "the last step runs after a failure" "finish" "$(tail -n 1 "$kaizen/calls.log" | cut -d' ' -f1)"
