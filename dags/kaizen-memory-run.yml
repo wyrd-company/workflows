@@ -89,4 +89,5 @@ handler_on:
     run: >-
       notify-send --title "kaizen-memory-run failed" --priority high --message
       "Dagu run ${DAG_RUN_ID} of kaizen-memory-run failed: a stage failed, or its brief or record backup did not
-      land. The brief, when posted, names the stage; the run's log says which step."
+      land. The brief names a stage that failed before it was posted; a failure of the conversions, after it, is in
+      the run's log and Kaizen's record."
