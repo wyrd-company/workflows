@@ -6,7 +6,7 @@ set -euo pipefail
 
 config_path="${DOCKER_PRUNE_CONFIG:-/etc/workspace/config.yml}"
 s6_rc_dir="${DOCKER_PRUNE_S6_RC_DIR:-/etc/s6-overlay/s6-rc.d/docker-in-docker}"
-docker_host="${DOCKER_PRUNE_HOST:-unix:///var/run/docker.sock}"
+readonly docker_host="unix:///var/run/docker.sock"
 until_filter="${DOCKER_PRUNE_UNTIL:-168h}"
 dry_run="${DOCKER_PRUNE_DRY_RUN:-}"
 mode="prune"

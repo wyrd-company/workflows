@@ -54,7 +54,7 @@ mkdir -p "$c1"
 printf 'workspace: ws\ndocker: docker-in-docker\n' > "$c1/config.yml"
 DOCKER_PRUNE_CONFIG="$c1/config.yml" DOCKER_PRUNE_S6_RC_DIR="$c1/absent" docker-prune --check \
     || fail "c1: --check should pass for docker-in-docker"
-DOCKER_HOST="tcp://127.0.0.1:2375" DOCKER_CONTEXT="external-prod" \
+DOCKER_HOST="tcp://127.0.0.1:2375" DOCKER_CONTEXT="external-prod" DOCKER_PRUNE_HOST="tcp://127.0.0.1:2375" \
     DOCKER_LOG="$c1/docker.log" DOCKER_PRUNE_CONFIG="$c1/config.yml" DOCKER_PRUNE_S6_RC_DIR="$c1/absent" \
     docker-prune >/dev/null
 expected_c1=$(cat <<'EOF'
