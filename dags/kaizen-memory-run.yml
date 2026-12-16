@@ -1,9 +1,10 @@
 # The nightly memory run (`nightly-memory-processing` in the kaizen repository): every memory note added or changed
-# since the last run given one verdict, and reported in a brief posted to the Kaizen forum for the operator to act on
-# by hand. The stages are the kaizen repository's code: each step runs `run/run.py` in a checkout of it, and that runs
+# since the last run given one verdict, and reported in a brief posted to the Kaizen forum; for each lesson a verdict
+# converts, the verdict thread that judged it starts a thread that raises its issue, and the pull request where one is
+# due. The operator acts on the other verdicts by hand. The stages are the kaizen repository's code: each step runs `run/run.py` in a checkout of it, and that runs
 # the stage's own command. This workflow orders them, in the design's order (`the-run`). A failed stage stops the
 # stages that need it; the last step runs whatever happened, posts the brief and ends the run failed when a stage
-# failed. The run commits and pushes nothing. Not scheduled: started by hand. See wiki/kaizen-memory-run.md.
+# failed. The run itself commits, pushes and files nothing; the conversion threads raise the issues. Not scheduled: started by hand. See wiki/kaizen-memory-run.md.
 description: The nightly memory run, its stages in order, ending with the brief
 
 params:
@@ -70,8 +71,16 @@ steps:
     run: task --dir "${KAIZEN}" memory-run -- stage verdicts --work "${WORK}"
     continue_on: {failure: true, skipped: true}
 
-  # Render and post the brief, mark the run complete and back the record up. Runs whatever happened before it, and
-  # fails when a stage failed or the brief or the backup did not land
+  # The brief posted, so it has its id, then a thread for each lesson to convert, started by the verdict thread that
+  # judged it
+  - id: conversions
+    preconditions:
+      - condition: task --dir "${KAIZEN}" memory-run -- ready conversions --work "${WORK}"
+    run: task --dir "${KAIZEN}" memory-run -- stage conversions --work "${WORK}"
+    continue_on: {failure: true, skipped: true}
+
+  # Post the brief when the conversions did not, mark the run complete (also when the conversions failed) and back the
+  # record up. Runs whatever happened before it, and fails when a stage failed or the brief or the backup did not land
   - id: brief
     run: task --dir "${KAIZEN}" memory-run -- finish --work "${WORK}"
 
