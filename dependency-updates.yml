@@ -1,0 +1,6 @@
+# Renovate pull requests reviewed in this workspace: see /workflows/main/skills/dependency-updates/SKILL.md. Start narrow, and widen once reviews look right.
+operator: boblangley
+repos:  # each repository, and the T3 project its review threads open in
+  wyrd-company/telepathy: /workspace/telepathy/telepathy
+  wyrd-company/akashic-garden: /workspace/akashic-garden/akashic-garden
+  wyrd-company/bandersnatch: /workspace/bandersnatch/bandersnatch
