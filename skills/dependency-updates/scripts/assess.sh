@@ -26,6 +26,15 @@ if [[ -n $question && ! -f $question ]]; then
   exit 2
 fi
 
+for discussion_file in pr-comments.json pr-reviews.json pr-review-comments.json; do
+  if [[ ! -s $material/$discussion_file ]] ||
+     ! jq -e -s 'length == 1 and (.[0] | type == "array" and length > 0 and all(.[]; type == "array" and all(.[]; type == "object")))' \
+       "$material/$discussion_file" >/dev/null; then
+    echo "assess.sh: missing or invalid GitHub response in $discussion_file" >&2
+    exit 1
+  fi
+done
+
 prompt=$(cat "$here/assets/reader.md")
 if [[ -n $question ]]; then
   prompt+=$'\n\n## The question\n\n'"$(cat "$question")"
