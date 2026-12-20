@@ -2,6 +2,8 @@
 # Assess a dependency update's untrusted material with a read-only reader.
 #
 # Usage: assess.sh <material folder> [question file]
+# The material folder must contain pr-comments.json, pr-reviews.json and
+# pr-review-comments.json, each containing the complete paginated API response.
 #
 # The reader is a Claude session given only the Read, Grep and Glob tools, in
 # restricted mode, inside the material folder: it can read the material and
@@ -11,7 +13,7 @@
 #
 # Environment:
 #   ASSESS_MODEL  the reader's model (default: claude-sonnet-5-5)
-# Exit: 0 assessed; 1 the reader failed or returned no assessment; 2 usage.
+# Exit: 0 assessed; 1 invalid discussion files or no assessment; 2 usage.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)

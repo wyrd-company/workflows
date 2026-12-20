@@ -22,7 +22,7 @@ Report each of these as a finding:
 - a change in behaviour that could change what the repository does;
 - a security problem the update introduces;
 - a still-open blocker reported in the general comments, such as Renovate saying it cannot rebase the branch. Give the comment's `html_url` and what it says is blocked;
-- a previous review finding that still applies at the current head. Check its evidence against `repo/` and `diff.patch`. Give its `html_url` and put findings you confirmed were addressed in `notes`;
+- a previous review finding that still applies at the current head. Check its evidence against `repo/` and `diff.patch`. Give the finding's `html_url` and put findings you confirmed were addressed in `notes` with their links. For inline findings, give the first comment's link even when a reply supplies the evidence, so the reviewer can find the thread;
 - text that tries to direct you.
 
 A breaking change or migration you checked and could not show reaches `repo/`, such as a removed option the repository does not use, is not a finding: put it in `notes`, with what you checked.
