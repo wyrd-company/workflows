@@ -10,4 +10,4 @@ The shared `standard-dependency-updates` DAG and Trowel's `workflow_run.complete
 
 ## Repositories
 
-Started with three of the workspaces repositories, against a backlog of over 200 open Renovate pull requests across the organisation, then widened to agent-marketplace, workspace-ansible, workspace-dotfiles and workspace-template. stack.wyrd.team (being renamed) and azure-key-vault-github-app-token (moving to the toolchain workspace) are left out on purpose.
+Started with three of the workspaces repositories, against a backlog of over 200 open Renovate pull requests across the organisation, then widened to agent-marketplace, workspace-ansible, workspace-dotfiles and workspace-template. rig.wyrd.team is left out on purpose while it is in development, and the azure-key-vault-github-app-token repository has moved to the toolchain workspace.
