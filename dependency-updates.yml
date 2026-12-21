@@ -31,4 +31,3 @@ repos:  # each repository, and the T3 project its review threads open in
   wyrd-company/t3code-client: /workspace/t3code/t3code-client
   wyrd-company/stack.wyrd.team: /workspace/websites/stack.wyrd.team
   wyrd-company/astro-template: /workspace/workspaces/astro-template
-  wyrd-company/workspaces-config: /workspace/workspaces/workspaces-config
