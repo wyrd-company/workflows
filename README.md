@@ -8,6 +8,16 @@ This is the `main` branch of the `workflows` repo. It contains:
 - a [toha](https://github.com/wyrd-company/toha) template for initializing new workspace branches
 - sub-dag tests
 
+## Inspect run history
+
+In a standard workspace, run this as the workspace user to inspect the Dagu service's history:
+
+```sh
+env -u DAGU_HOME -u XDG_CONFIG_HOME -u XDG_DATA_HOME HOME=/home/vscode dagu --context local history --config /etc/dagu/config.yml
+```
+
+Add a DAG name or filters such as `--last 24h` and `--status failed` to narrow the results; `dagu history --help` lists the filters. The service uses `/home/vscode` and `/etc/dagu/config.yml`; the explicit configuration also skips example DAGs. If the service has a custom home, data directory, or configuration, use its settings instead.
+
 ## Standard workflows
 
 Complete workflows for every workspace live in [`standard/`](standard/). [`bin/workspace-standard`](bin/workspace-standard) installs copies under `/workflows/local/dags/_standard/` and records the source commit in `.commit`. Edit the source workflow in `main` to change a copy.
