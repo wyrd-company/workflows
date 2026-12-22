@@ -17,6 +17,8 @@ In a standard workspace, run this as the workspace user to inspect a copy of the
   set -eu
   snapshot=$(mktemp -d /tmp/dagu-history.XXXXXXXX)
   trap 'rm -rf "$snapshot"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM HUP
   mkdir -p "$snapshot/data"
   cp -RL /home/vscode/.local/share/dagu/data/dag-runs "$snapshot/data/"
   printf 'skip_examples: true\nauth:\n  mode: none\n' > "$snapshot/config.yml"
@@ -24,7 +26,7 @@ In a standard workspace, run this as the workspace user to inspect a copy of the
 )
 ```
 
-Add a DAG name or filters such as `--last 24h` and `--status failed` to the `dagu` command to narrow the results; `dagu history --help` lists the filters. The copy needs enough space in `/tmp` for the service's run history, and runs changing during the copy may not appear consistently. If the service uses a custom data directory, replace the source path with its `dag-runs` directory.
+By default, Dagu shows at most 100 runs from the last 30 days. Add a DAG name or filters such as `--last 24h` and `--status failed` to the `dagu` command to narrow the results; `dagu history --help` lists the filters and limits. The copy needs enough space in `/tmp` for the service's run history, and runs changing during the copy may not appear consistently. If the service uses a custom data directory, replace the source path with its `dag-runs` directory.
 
 ## Standard workflows
 
