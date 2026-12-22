@@ -14,5 +14,7 @@ Make and test each code or configuration change in an isolated worktree of the r
 
 ## Close out triage
 
-- If a concrete change could prevent the failure from recurring, use `t3_thread_launch` to start an independent top-level thread in the T3 project that owns the change. Select that project explicitly and create an isolated worktree from the owning repository's default branch. Give the thread the cause, incident and log references, the prevention goal, the verification criterion and the guardrails above. If a prevention thread already owns the change, link to it. Record the prevention thread's link in the triage report.
-- Once recovery is verified for all affected work in this thread, report the evidence and settle this triage thread with `t3_thread_organize` using `action: "settle"`. Any prevention work continues independently after settlement. If any affected work still needs recovery or a scheduled wake, keep the triage thread open.
+Once recovery is verified for all affected work in this thread, close out in this order. Keep the triage thread open while any affected work still needs recovery or a scheduled wake.
+
+1. If a concrete change could prevent the failure from recurring, use `t3_thread_launch` to start an independent top-level thread in the T3 project that owns the change. Select that project explicitly and create an isolated worktree from the owning repository's default branch. Give the thread the cause, incident and log references, the prevention goal, the verification criterion and the guardrails above. If a prevention thread already owns the change, link to it.
+2. Report the recovery evidence and any prevention thread's link, then settle this triage thread with `t3_thread_organize` using `action: "settle"`. The prevention thread continues independently.
