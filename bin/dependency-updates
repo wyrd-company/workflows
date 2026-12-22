@@ -707,7 +707,7 @@ def decide(cfg, url, head, base, base_sha):
         return REFUSED, "a check is still running"
     if any(b not in ("pass", "skipping") for b in buckets):
         return REFUSED, "a check did not pass"
-    # Require an approved verdict on the assessed head from an allowed reviewer.
+    # GitHub decides whether requests on earlier heads block the ref update.
     reviews = gh_json(["api", "--paginate", "--slurp", f"repos/{repo}/pulls/{number}/reviews"], repo)
     latest = {}
     for r in sorted((r for page in reviews for r in page), key=lambda r: r.get("submitted_at") or ""):
