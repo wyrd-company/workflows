@@ -40,6 +40,7 @@ cat > "$kaizen/stub.sh" <<'SH'
 # SKIP: stages whose needs did not end done; FAIL: the stage that fails; FINISH: the last step's exit
 . "$(dirname "$0")/stub.conf"
 echo "$*" >> "$(dirname "$0")/calls.log"
+[ -z "${KYNES_TOKEN:-}" ] || echo "$1 $2 $KYNES_TOKEN" >> "$(dirname "$0")/tokens.log"
 case "$1" in
   start) mkdir -p "$(dirname "$0")/work"; echo "$(dirname "$0")/work" ;;
   ready) case " $SKIP " in *" $2 "*) exit 1 ;; esac ;;
@@ -51,7 +52,11 @@ cat > "$tmp/stubs/notify-send" <<SH
 #!/bin/sh
 echo "\$*" >> "$tmp/notify.log"
 SH
-chmod +x "$tmp/stubs/notify-send"
+cat > "$tmp/stubs/bao" <<SH
+#!/bin/sh
+[ "\$*" = "kv get -field=token kv/workspace/kynes/kaizen-memory-run" ] && cat "$tmp/token" 2>/dev/null
+SH
+chmod +x "$tmp/stubs/notify-send" "$tmp/stubs/bao"
 
 cat > "$tmp/dagu/config.yaml" <<YML
 paths:
@@ -66,7 +71,7 @@ YML
 dagu_run() {   # the checkout, the run id, then the stub's settings
     local checkout="$1" id="$2"
     printf 'SKIP="%s"\nFAIL="%s"\nFINISH="%s"\n' "$3" "$4" "$5" > "$kaizen/stub.conf"
-    rm -f "$kaizen/calls.log" "$tmp/notify.log"
+    rm -f "$kaizen/calls.log" "$kaizen/tokens.log" "$tmp/notify.log"
     DAGU_HOME="$tmp/dagu" dagu start --config "$tmp/dagu/config.yaml" --run-id "$id" "$root/dags/kaizen-memory-run.yml" -- \
         KAIZEN="$checkout" > "$tmp/$id.out" 2>&1 && echo succeeded || echo failed
 }
@@ -79,12 +84,20 @@ stage_calls() { sed -n 's/^stage \([a-z-]*\).*/\1/p' "$kaizen/calls.log" | tr '\
 all="collect heads news-feed listing session-summaries verdicts conversions"
 
 # Every stage ends done
+echo kynes.test > "$tmp/token"
 check "a good night ends succeeded" succeeded "$(dagu_run "$kaizen" good-night "" "" 0)"
 check "every stage runs, in the design's order" "$all" "$(stage_calls)"
 check "the last step finishes the run" "finish --work $kaizen/work" "$(tail -n 1 "$kaizen/calls.log")"
 check "a start passes the Dagu run" "start --dagu-run good-night" "$(sed -n 1p "$kaizen/calls.log")"
 check "no step names an operator" "0" "$(grep -c -- '--operator' "$kaizen/calls.log" || true)"
 check "a good night notifies nobody" "no" "$([ -e "$tmp/notify.log" ] && echo yes || echo no)"
+check "the conversions stage alone gets the Kynes token" "stage conversions kynes.test" "$(cat "$kaizen/tokens.log" 2>/dev/null)"
+
+# The token cannot be read: the conversions stage runs without it
+rm "$tmp/token"
+check "a night without the token ends succeeded" succeeded "$(dagu_run "$kaizen" no-token "" "" 0)"
+check "and runs every stage" "$all" "$(stage_calls)"
+check "with no token" "no" "$([ -e "$kaizen/tokens.log" ] && echo yes || echo no)"
 
 # heads fails: the stages that need it are skipped, the rest go on, and the last step runs and fails the run
 check "a failed stage ends the night failed" failed "$(dagu_run "$kaizen" bad-night "listing session-summaries verdicts conversions" heads 1)"
