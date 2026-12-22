@@ -59,7 +59,7 @@ memory-push: 4 store(s): 2 ok, 1 skipped, 1 failed
 | See what a run would do | `dagu start standard-memory-push -- DRY_RUN=1` or `memory-push --dry-run`. It fetches, so it updates each store's remote-tracking ref (`refs/remotes/origin/...`), but changes no branch, file or remote |
 | Run it now | `dagu start standard-memory-push` |
 | Fix a `FAILED` store | Read its line: the run prints why. Every night retries it, so a store that stays failed (a conflict, a merge commit, a collision, a missing push permission) fails every night until fixed |
-| Fix an empty or corrupt Git object | Pause writers and back up the entire affected checkout, including Git metadata and any separate common Git directory. Diagnose with `git fsck --full` and test recovery on a private copy. Keep the damaged objects and recover exact replacements from a trusted clone or backup. Check the recovered copy with `git fsck --full` and `git status` before repairing the live store or replaying the run |
+| Fix an empty or corrupt Git object | Follow [Recover a corrupt Git object](#recover-a-corrupt-git-object) |
 | Fix a conflict | In the store: `git fetch`, `git rebase @{u}`, resolve, `git rebase --continue`. The next run pushes it |
 | Fix `uncommitted files collide` | Commit or move the named file in the store, which the thread that is writing it should do. The next run retries |
 | Publish a store that has no upstream | `git push -u origin <branch>` from the store, as its operator. It is a deliberate step: a branch with no upstream may be a handoff nobody wants published |
@@ -67,3 +67,10 @@ memory-push: 4 store(s): 2 ok, 1 skipped, 1 failed
 Unattended it runs as `wyrd-automation[bot]`. Dagu's base config sets `OPERATOR=automation`, and the credential helper there turns the stores' `git@github.com:` remote into HTTPS. The bot needs push access to `wyrd-company/memory`. A run that fails on every store with a permission error is that grant missing.
 
 The test is `tests/memory-push/push.sh`. It builds temporary repositories for the remote, the bare clone with worktrees and the vault. It covers up to date, ahead, behind, conflict, no upstream, detached HEAD, uncommitted files, collisions, refused and concurrent pushes, multiple push destinations, failed fetches, corrupt Git objects and dry runs.
+
+## Recover a corrupt Git object
+
+1. Pause writers, including scheduled pushes, and back up the entire affected checkout and its Git metadata. Include the common Git directory for a linked worktree. Keep the backup intact and use a separate copy for recovery.
+2. For a linked worktree, point the copy's `.git` file at the copied worktree Git directory, update that directory's `gitdir` back-pointer to the copy's `.git` file, and make sure its `commondir` resolves to the copied common directory. Before changing anything with Git, run `git -C "$copy" rev-parse --path-format=absolute --show-toplevel --git-dir --git-common-dir --git-path index --git-path objects`. Confirm that all five paths and any object alternates are inside the private copy, with independent files.
+3. Run `git fsck --full` in the copy to identify damaged objects. Move corrupt loose object files out of the copy's object database into a quarantine directory. Recover exact replacements from a trusted clone or backup and verify their object IDs. If any replacement is unavailable, stop and report the missing object IDs to the operator. Leave the live store intact.
+4. Run `git fsck --full` and `git status` on the recovered copy and verify that the backup's refs, index entries and worktree files are preserved. Apply only the verified object replacements to the live store and repeat the checks there before replaying the run.
