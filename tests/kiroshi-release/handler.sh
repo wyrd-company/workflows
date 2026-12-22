@@ -38,6 +38,7 @@ run() {
     cat >"$dir/base.yml" <<EOB
 env:
   - STUB_STATE: $stub
+  - STUB_T3_STATUS: ${STUB_T3_STATUS:-completed}
   - NTFY_TOPIC: sample-topic
   - XDG_STATE_HOME: $dir/xdg
   - PATH: $root/tests/kiroshi-release/stubs:$main/tests/reactions/stubs:$main/bin:${PATH}
@@ -52,9 +53,9 @@ paths:
   log_dir: $dir/logs
 EOB
     (cd "$dir" && DAGU_HOME="$dir/dagu-home" dagu start --config "$dir/config.yml" "$root/dags/kiroshi-release.yml" -- \
-        WATCH=kiroshi-t3code-stable TAG="$tag" VERSION="${tag#v}" \
+        WATCH=kiroshi-t3code-stable TAG="$tag" VERSION="${tag#v}" PRERELEASE=false \
         URL="https://github.com/pingdotgg/t3code/releases/tag/$tag" \
-        PROJECT="$project" OPERATOR_SOURCE=source-thread "$@" >/dev/null 2>&1) || true
+        PROJECT="$project" OPERATOR_SOURCE=source-thread WAIT_SEC=30 POLL_SEC=1 "$@" >/dev/null 2>&1) || true
     status=$(DAGU_HOME="$dir/dagu-home" dagu status --config "$dir/config.yml" "$root/dags/kiroshi-release.yml" 2>/dev/null)
 }
 step() { grep -Eq "$1 .*\\[$2\\]|$1 \\[$2\\]" <<<"$status"; }
@@ -67,10 +68,32 @@ check "titled for the release" grep -q -- '--title Refresh and plan Kiroshi rele
 check "copying the operator from the source thread" grep -q 'git operator set --from source-thread' "$stub/start.message"
 check "naming the latest semver pinned version (0.1.17 over 0.1.9)" grep -Fq 'is T3 Code 0.1.17 (`main/release-inputs/v0.1.17.json`)' "$stub/start.message"
 check "and covering every release since it" grep -Fq 'cover every stable release after 0.1.17 up to v0.1.18' "$stub/start.message"
+check "specifying boot,unit,browser for stock-reference.mjs" grep -Fq 'scripts/stock-reference.mjs` check and build (with `--checks boot,unit,browser`' "$stub/start.message"
+check "specifying typecheck,boot,unit,browser for kiroshi-build.mjs" grep -Fq 'scripts/kiroshi-build.mjs` check and build with `--checks typecheck,boot,unit,browser`' "$stub/start.message"
 check "and leaving no unexpanded template variables" bash -c '! grep -q "\${" "$1"' _ "$stub/start.message"
 check "and the run that started it" grep -Eq 'Started by Dagu run kiroshi-release/[0-9A-Za-z-]+ \(watch kiroshi-t3code-stable\)' "$stub/start.message"
 check "and notifies with the thread" grep -Fq -- '--url https://t3/thread-0' "$stub/notify.log"
 check "and names Kiroshi in the notification title" grep -Fq 'T3 Code v0.1.18 released (Kiroshi)' "$stub/notify.log"
+check "and waits for the planning thread to finish" step done succeeded
+
+STUB_T3_STATUS=failed run failed-thread v0.1.18
+check "a failed planning thread still sends the start notification" grep -Fq -- '--url https://t3/thread-0' "$stub/notify.log"
+check "and fails the handler wait step" step done failed
+check "failing the DAG run" grep -q 'Result: Failed' <<<"$status"
+check "and alerting through handler_on.failure" grep -Fq 'kiroshi-release failed for v0.1.18' "$stub/notify.log"
+
+run prerelease-nightly-replay v0.1.18-nightly.20261222.6600 PRERELEASE=true
+check "rejects nightly prerelease replay" grep -q 'Result: Failed' <<<"$status"
+check "starts no thread for nightly prerelease" test ! -e "$stub/start.argv"
+check "and alerts on nightly prerelease rejection" grep -Fq 'kiroshi-release failed for v0.1.18-nightly.20261222.6600' "$stub/notify.log"
+
+run prerelease-flag-replay v0.1.18 PRERELEASE=true
+check "rejects stable-looking tag marked PRERELEASE=true" grep -q 'Result: Failed' <<<"$status"
+check "starts no thread when PRERELEASE=true" test ! -e "$stub/start.argv"
+
+run non-stable-tag-replay v0.1.18-rc.1 PRERELEASE=unknown
+check "rejects non-vX.Y.Z tag even when PRERELEASE is unknown" grep -q 'Result: Failed' <<<"$status"
+check "starts no thread for non-vX.Y.Z tag" test ! -e "$stub/start.argv"
 
 INPUTS="0.1.17 0.1.19-nightly.20261222.6600" run prerelease-ignored v0.1.18
 check "ignores prerelease release inputs when finding latest stable pin" step plan succeeded
