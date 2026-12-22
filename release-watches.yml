@@ -79,3 +79,13 @@ watches:
     run: agent-release-digest
     params:
       TOOL: T3 Code
+
+  - name: gh-pr-artifact-digest
+    repo: github/gh-pr-artifact
+    source: [feed]
+    match:
+      tag: '^v\d+\.\d+\.\d+$'
+      prerelease: false
+    run: agent-release-digest
+    params:
+      TOOL: gh-pr-artifact

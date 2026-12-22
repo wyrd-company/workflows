@@ -20,3 +20,4 @@ through `/etc/trowel/conf.d/50-release-watch.yml`, which each poll updates.
 | `codex-digest` | `openai/codex` (feed, stable tags) | [agent-release-digest](agent-release-digest.md) | Find what a Codex release changes for how our agents work |
 | `dagu-digest` | `dagucloud/dagu` (feed, stable tags) | [agent-release-digest](agent-release-digest.md) | Find what a Dagu release changes for how our agents work |
 | `t3code-digest` | `pingdotgg/t3code` (feed, stable tags) | [agent-release-digest](agent-release-digest.md) | Find what a T3 Code release changes for how our agents work |
+| `gh-pr-artifact-digest` | `github/gh-pr-artifact` (feed, stable tags) | [agent-release-digest](agent-release-digest.md) | Track breaking CLI or preview API changes in `gh-pr-artifact` |
