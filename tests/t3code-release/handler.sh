@@ -24,6 +24,7 @@ run() {
     case_name=$1
     local tag=$2; shift 2
     local dir="$scratch/$case_name"
+    local -x DAGU_HOME="$dir/dagu"
     stub="$dir/stub" project="$dir/t3code-client"
     mkdir -p "$stub" "$project/main/packages/t3code-lib"
     # PIN= runs with no package.json
@@ -44,6 +45,13 @@ paths:
   data_dir: $dir/data
   log_dir: $dir/logs
 EOB
+    # Dagu defaults its event store from DAGU_HOME, independently of log_dir.
+    event_store=$(dagu config --config "$dir/config.yml" --values --format json |
+        jq -er '.[] | select(.key == "paths.event_store_dir") | .value')
+    if [[ "$event_store" != "$DAGU_HOME/logs/admin/events" ]]; then
+        echo "Refusing to run test DAG: event store is outside the test Dagu home: $event_store" >&2
+        exit 1
+    fi
     (cd "$dir" && dagu start --config "$dir/config.yml" "$root/dags/t3code-release.yml" -- \
         WATCH=t3code-stable TAG="$tag" VERSION="${tag#v}" \
         URL="https://github.com/pingdotgg/t3code/releases/tag/$tag" \
@@ -80,6 +88,8 @@ check "and the handler notifies" grep -q 't3code-release failed for v0.1.14' "$s
 run no-operator-source v0.1.14 OPERATOR_SOURCE=
 check "an empty operator source fails the run" grep -q 'Result: Failed' <<<"$status"
 check "starts no thread" test ! -e "$stub/start.argv"
+check "records the expected failure in the test event store" jq -es \
+    'any(.[]; .dag_name == "t3code-release" and .type == "dag.run.failed")' "$event_store"/inbox/*.json
 
 echo "$checks checks, $failures failed"
 [ "$failures" -eq 0 ]
