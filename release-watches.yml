@@ -34,3 +34,20 @@ watches:
       PROJECT: /workspace/t3code/t3code-client
       # Registered to boblangley; the planning thread copies it with git operator set --from
       OPERATOR_SOURCE: mcp:launch:877a19b14dec383d4cd296c4ea0dcfc3ede2b009e5a1722eb06487028d83e7f0
+
+  # Each stable T3 Code release starts a Kiroshi thread that plans the release-input
+  # refresh, derivation verification, and Kiroshi release. Follows /releases/latest as
+  # well because nightlies and mobile builds push stable releases off the Atom feed.
+  - name: kiroshi-t3code-stable
+    repo: pingdotgg/t3code
+    source: [feed]
+    latest: true
+    match:
+      tag: '^v\d+\.\d+\.\d+$'
+      prerelease: false
+    coalesce: newest
+    run: kiroshi-release
+    params:
+      PROJECT: /workspace/t3code/kiroshi
+      # Registered to boblangley; the planning thread copies it with git operator set --from
+      OPERATOR_SOURCE: mcp:launch:877a19b14dec383d4cd296c4ea0dcfc3ede2b009e5a1722eb06487028d83e7f0
