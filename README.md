@@ -10,13 +10,21 @@ This is the `main` branch of the `workflows` repo. It contains:
 
 ## Inspect run history
 
-In a standard workspace, run this as the workspace user to inspect the Dagu service's history:
+In a standard workspace, run this as the workspace user to inspect a copy of the Dagu service's history without changing its run index:
 
 ```sh
-env -u DAGU_HOME -u XDG_CONFIG_HOME -u XDG_DATA_HOME HOME=/home/vscode dagu --context local history --config /etc/dagu/config.yml
+(
+  set -eu
+  snapshot=$(mktemp -d /tmp/dagu-history.XXXXXXXX)
+  trap 'rm -rf "$snapshot"' EXIT
+  mkdir -p "$snapshot/data"
+  cp -RL /home/vscode/.local/share/dagu/data/dag-runs "$snapshot/data/"
+  printf 'skip_examples: true\nauth:\n  mode: none\n' > "$snapshot/config.yml"
+  env -i HOME="$snapshot" PATH="$PATH" dagu --context local history --dagu-home "$snapshot" --config "$snapshot/config.yml"
+)
 ```
 
-Add a DAG name or filters such as `--last 24h` and `--status failed` to narrow the results; `dagu history --help` lists the filters. The service uses `/home/vscode` and `/etc/dagu/config.yml`; the explicit configuration also skips example DAGs. If the service has a custom home, data directory, or configuration, use its settings instead.
+Add a DAG name or filters such as `--last 24h` and `--status failed` to the `dagu` command to narrow the results; `dagu history --help` lists the filters. The copy needs enough space in `/tmp` for the service's run history, and runs changing during the copy may not appear consistently. If the service uses a custom data directory, replace the source path with its `dag-runs` directory.
 
 ## Standard workflows
 
