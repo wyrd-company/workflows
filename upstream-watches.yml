@@ -8,3 +8,9 @@ watches:
     operator: boblangley
     added: "2026-12-02"
     note: Codex refuses gh when pull_request tools fail for a missing credential
+  - url: https://github.com/pingdotgg/t3code/pull/62872
+    project: /workspace/t3code/t3code
+    operator: boblangley
+    added: "2026-12-22"
+    note: Desktop custom frontend watch connections leak when dropped
+    thread_id: mcp:launch:612b9cd4b0c06c796f96483e070f6ba99b10e34b27f1be2d3caa3cc5a8fcb068
