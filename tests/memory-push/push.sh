@@ -110,7 +110,7 @@ run() { # run [args]: runs memory-push, leaving its status in rc and output in o
 head_of() { git --git-dir="$1" rev-parse "refs/heads/$2"; }
 store_head() { git -C "$1" rev-parse HEAD; }
 empty_vault_tip_object() {
-    local oid
+    local oid object
     oid=$(store_head "$vault")
     object="$vault/.git/objects/${oid:0:2}/${oid:2}"
     test -s "$object"
@@ -168,6 +168,7 @@ check "the vault's main is pushed" is "$(head_of "$remote" main)" "$(store_head 
 # --- a zero-byte loose object in the vault ------------------------------------
 new_case corrupt-vault alpha
 empty_vault_tip_object
+cp -a -- "$vault" "$dir/vault-before"
 w="$dir/alpha/memory"
 commit "$w" notes/healthy.md healthy "remember: healthy project"
 run
@@ -176,7 +177,7 @@ check "the vault reports the status failure and corrupt object" \
     line_has "FAILED   $vault [main]" "cannot read worktree status: error: object file"
 check "the failed vault is not reported as clean" \
     bash -c '! grep -F "FAILED   $1 [main]" <<<"$2" | grep -Fq "; clean"' _ "$vault" "$out"
-check "the corrupt vault is left untouched" bash -c 'test -f "$1" && test ! -s "$1"' _ "$object"
+check "the corrupt vault is left untouched" diff -qr -- "$dir/vault-before" "$vault"
 check "the corrupt vault is not fetched" bash -c "! grep -Fq 'git -C $vault fetch ' '$scratch/git.log'"
 check "the healthy store reaches its remote" is "$(head_of "$remote" alpha)" "$(store_head "$w")"
 check "the total includes both stores" has "2 store(s): 1 ok, 0 skipped, 1 failed"
