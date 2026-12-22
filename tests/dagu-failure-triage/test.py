@@ -806,6 +806,28 @@ class DaguFailureTriageTest(unittest.TestCase):
         self.assertIn("after-settlement-repeat", threads[0]["initialMessage"])
         self.assertIn("before-settlement-repeat", threads[1]["initialMessage"])
 
+    def test_recovery_skips_legacy_repeats_unless_an_update_is_pending(self) -> None:
+        t0 = 10_000.0
+        for dag, pending_update in (("legacy-settled", False), ("legacy-pending", True)):
+            first = {"EVENT_TYPE": "dag.run.failed", "DAG_NAME": dag, "DAG_RUN_ID": "first", "ATTEMPT_ID": "a1"}
+            self.assertEqual(self.run_handle(first, now=t0).returncode, 0)
+            repeat = {**first, "DAG_RUN_ID": f"{dag}-repeat"}
+            self.assertEqual(self.run_handle(repeat, now=t0 + 3600).returncode, 0)
+            db = self.read_t3_db()
+            db["threads"][0]["settled"] = True
+            (self.state / "t3.json").write_text(json.dumps(db))
+            state_path = self.triage_state / "state.json"
+            state = json.loads(state_path.read_text())
+            incident = state["incidents"][f"toolchain::{dag}"]
+            del incident["reported_repeat_count"]
+            incident["pending_update"] = pending_update
+            state_path.write_text(json.dumps(state))
+
+        self.assertEqual(self.run_recover(now=t0 + 21600).returncode, 0)
+        threads = self.read_t3_db()["threads"]
+        self.assertEqual(len(threads), 3)
+        self.assertIn("legacy-pending-repeat", threads[0]["initialMessage"])
+
     def test_reconciled_creation_counts_against_hourly_budget(self) -> None:
         self.write_config(max_threads_per_hour=1)
         t0 = 25_000.0

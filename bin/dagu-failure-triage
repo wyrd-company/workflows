@@ -193,6 +193,11 @@ def load_state(state_file: Path) -> dict[str, Any]:
     base.setdefault("thread_creations", [])
     base.setdefault("outage", default_state()["outage"])
     base.setdefault("health_alerts", {})
+    for incident in base["incidents"].values():
+        # Legacy counts are cumulative and cannot distinguish reported repeats.
+        # Only an explicit pending update should be retried on upgrade.
+        if "reported_repeat_count" not in incident:
+            incident["reported_repeat_count"] = 0 if incident.get("pending_update") else int(incident.get("repeat_count") or 0)
     return base
 
 
@@ -1146,6 +1151,7 @@ def cmd_handle(cfg: dict[str, Any]) -> int:
                 "thread_id": "",
                 "thread_link": "",
                 "repeat_count": 0,
+                "reported_repeat_count": 0,
                 "last_root_run_id": root_run_id,
                 "coalesced_children": [dag_name] if is_child else [],
                 "delivered_sub_runs": [],
