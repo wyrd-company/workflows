@@ -486,6 +486,8 @@ class DaguFailureTriageTest(unittest.TestCase):
         self.assertIn('isolation: "worktree"', msg)
         self.assertIn("Never edit or copy files into `/workflows/local`, `/workflows/main`", msg)
         self.assertIn("operator adoption, commit, review and merge", msg)
+        self.assertIn('`t3_thread_organize` using `action: "settle"`', msg)
+        self.assertIn("`t3_thread_launch` to start an independent top-level thread in the T3 project that owns the change", msg)
         self.assertIn("dagu status -c /etc/dagu/config.yml --run-id run-101 t3code-stable-release-watch", msg)
         self.assertIn("dagu retry -c /etc/dagu/config.yml --run-id run-101 t3code-stable-release-watch", msg)
         self.assertNotIn("## Release lookup failures", msg)
@@ -506,6 +508,7 @@ class DaguFailureTriageTest(unittest.TestCase):
         self.assertIn("Allow at most four wakes", msg)
         self.assertIn("A 404 may mean", msg)
         self.assertIn("these instructions and guardrails in the wake prompt", msg)
+        self.assertIn("Include the triage closeout instructions in each wake prompt", msg)
         self.assertIn("each (watch, repository, tag) independently", msg)
         self.assertIn("Schedule a separate wake for each new failed release", msg)
         self.assertIn("If the tag is in seen but neither pending nor delivered", msg)
@@ -1221,6 +1224,7 @@ class DaguFailureTriageTest(unittest.TestCase):
         )
         self.assertIn(expected_child_block, child_msg)
         self.assertIn("use `delegate_task`", child_msg)
+        self.assertIn("## Close out triage", child_msg)
         self.assertNotIn("\n\n\n", child_msg)
 
 
