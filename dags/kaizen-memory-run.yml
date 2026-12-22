@@ -23,6 +23,8 @@ env:
   # buckets' keys, NATS and the model proxy come from OpenBao through the Wyrwood socket.
   - SSH_AUTH_SOCK: /run/wyrwood/ssh-agent.sock
   - BAO_ADDR: ${BAO_ADDR}
+  # Where `kynes` checks the token the conversions step reads
+  - KYNES_SERVICE_URL: ${KYNES_SERVICE_URL}
   # The homelab's root certificate, as /etc/environment gives a login shell, for the steps' `t3` calls
   - NODE_EXTRA_CA_CERTS: /usr/local/share/ca-certificates/homelab-root.crt
 
@@ -72,11 +74,15 @@ steps:
     continue_on: {failure: true, skipped: true}
 
   # The brief posted, so it has its id, then a thread for each lesson to convert, started by the verdict thread that
-  # judged it
+  # judged it. The Kynes token an operator signed for this workflow lets those threads commit and push as their agents'
+  # GitHub Apps; when it cannot be read they ask for an operator instead
   - id: conversions
     preconditions:
       - condition: task --dir "${KAIZEN}" memory-run -- ready conversions --work "${WORK}"
-    run: task --dir "${KAIZEN}" memory-run -- stage conversions --work "${WORK}"
+    run: |
+      KYNES_TOKEN="$(bao kv get -field=token kv/workspace/kynes/kaizen-memory-run)" || true
+      export KYNES_TOKEN
+      task --dir "${KAIZEN}" memory-run -- stage conversions --work "${WORK}"
     continue_on: {failure: true, skipped: true}
 
   # Post the brief when the conversions did not, mark the run complete (also when the conversions failed) and back the

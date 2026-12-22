@@ -39,6 +39,7 @@ A branch's code must be pushed before its run: a conversion thread fetches `brie
 
 - `task` and `uv` on Dagu's path, and the kaizen checkout's Taskfile.
 - The Wyrwood SSH agent, for ClickHouse; the Wyrwood vault socket, for the buckets, NATS and the model proxy.
+- A Kynes token, for the pull requests of the conversion threads: `kynes` on the path, and the token in the field `token` of `kv/workspace/kynes/kaizen-memory-run`, which the workspace's Wyrwood policy lets it read. An operator signs it in Kynes for the Dagu workflow `kaizen-memory-run`, with the grant `commit-as-bot` = `wyrd-company`, which may be passed on, and directives that say what a thread may do. The conversion threads then commit and push as their agents' GitHub Apps. Without the token, or once it is revoked in Kynes, each asks in Discord for an operator first; the run goes on.
 - `t3`, for the verdict threads and the second message that starts the conversion threads; `postplan` and `deck`, for the brief, posted before the conversions; `notify-send`, for the failure notice.
 
 ## Test
@@ -47,4 +48,4 @@ A branch's code must be pushed before its run: a conversion thread fetches `brie
 tests/kaizen-memory-run/run.sh
 ```
 
-It runs this workflow in Dagu with a stand-in for `run/run.py` and for `notify-send`: the stages' order, a stage skipped when one it needs failed, the last step running after a failure and failing the run, the failure notice naming the run, and a checkout the code step refuses.
+It runs this workflow in Dagu with a stand-in for `run/run.py` and for `notify-send`: the stages' order, a stage skipped when one it needs failed, the last step running after a failure and failing the run, the failure notice naming the run, and a checkout the code step refuses, and the Kynes token given to the conversions stage alone, which runs without it when it cannot be read.
