@@ -146,6 +146,10 @@ push_already_present() {
 # Count what is uncommitted, without touching it
 dirty_note() {
     local entry xy staged=0 modified=0 untracked=0 total=0 skip_next
+    if ! git -C "$store" status --porcelain=v1 -z --untracked-files=all >"$scratch/status" 2>/dev/null; then
+        dirty="worktree status unavailable"
+        return
+    fi
     while IFS= read -r -d '' entry; do
         xy=${entry:0:2}
         total=$((total + 1))
@@ -157,7 +161,7 @@ dirty_note() {
                 # A rename or copy carries its old path as a second record
                 case "$xy" in R? | C? | ?R | ?C) IFS= read -r -d '' skip_next ;; esac ;;
         esac
-    done < <(git -C "$store" status --porcelain=v1 -z --untracked-files=all 2>/dev/null)
+    done <"$scratch/status"
     if [ "$total" -eq 0 ]; then
         dirty="clean"
     else

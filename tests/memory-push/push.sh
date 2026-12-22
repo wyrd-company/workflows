@@ -156,6 +156,20 @@ commit "$vault" notes/v.md v "remember: vault note"
 run
 check "the vault's main is pushed" is "$(head_of "$remote" main)" "$(store_head "$vault")"
 
+# --- an empty loose object makes Git status fail -----------------------------
+new_case corrupt-vault alpha
+oid=$(store_head "$vault")
+object="$vault/.git/objects/${oid:0:2}/${oid:2}"
+check "the commit is a loose object" test -s "$object"
+touch "$dir/empty-object"
+mv -f -- "$dir/empty-object" "$object"
+run
+check "the run fails" is "$rc" 1
+check "the fetch reports the empty object" line_has "$vault [main]" "is empty"
+check "the worktree status is unavailable" line_has "$vault [main]" "worktree status unavailable"
+check "the vault is never reported clean" lacks "is empty; clean"
+check "the other store is still processed" line_has "$dir/alpha/memory [alpha]" "up to date; clean"
+
 # --- behind, then rebase ------------------------------------------------------
 new_case behind alpha
 w="$dir/alpha/memory"
