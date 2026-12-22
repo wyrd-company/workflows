@@ -20,3 +20,15 @@ watches:
       When something is needed, draft the reply or next step, ping @boblangley on Discord with the links, this thread and the draft, and end your turn without snoozing. The operator approves the exact text here before anything is posted.
 
       When the pull request is merged or closed, tell @boblangley and finish the cleanup left in this thread's ledger (`ledger list`).
+  - url: https://github.com/pingdotgg/t3code/pull/63092
+    project: /workspace/t3code/t3code
+    operator: boblangley
+    added: "2026-12-22"
+    note: Maintainer's replacement for our pull request 62872, built on our commit
+    thread_id: mcp:launch:612b9cd4b0c06c796f96483e070f6ba99b10e34b27f1be2d3caa3cc5a8fcb068
+    prompt: |-
+      Load the `upstream` skill and follow its section on handling a change, with this exception from the operator: when nothing is needed, do not ping anyone on Discord. Keep the reply to one line and snooze this thread with no end time (`t3_thread_organize`, action `snooze`, no `snoozedUntil`). The next change on the pull request wakes it.
+
+      When something is needed, draft the reply or next step, ping @boblangley on Discord with the links, this thread and the draft, and end your turn without snoozing. The operator approves the exact text here before anything is posted.
+
+      When the pull request is merged or closed, tell @boblangley and finish the cleanup left in this thread's ledger (`ledger list`).
