@@ -143,10 +143,10 @@ push_already_present() {
     done <<<"$urls"
 }
 
-# Count what is uncommitted, without refreshing the on-disk index.
+# Count what is uncommitted. Status also refreshes the index for read-tree -u.
 dirty_note() {
     local entry xy staged=0 modified=0 untracked=0 total=0 skip_next
-    if ! git --no-optional-locks -C "$store" status --porcelain=v1 -z --untracked-files=all \
+    if ! git -C "$store" status --porcelain=v1 -z --untracked-files=all \
         >"$scratch/status" 2>"$scratch/status.err"; then
         fail "cannot read worktree status: $(first_line "$(<"$scratch/status.err")")"
         return 1

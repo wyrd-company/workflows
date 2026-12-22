@@ -109,6 +109,15 @@ run() { # run [args]: runs memory-push, leaving its status in rc and output in o
 }
 head_of() { git --git-dir="$1" rev-parse "refs/heads/$2"; }
 store_head() { git -C "$1" rev-parse HEAD; }
+empty_vault_tip_object() {
+    local oid
+    oid=$(store_head "$vault")
+    object="$vault/.git/objects/${oid:0:2}/${oid:2}"
+    test -s "$object"
+    # Unlink first because a local clone can hardlink the remote's loose objects.
+    rm -- "$object"
+    : >"$object"
+}
 is() { [ "$1" = "$2" ]; }
 has() { grep -Fq -- "$1" <<<"$out"; }
 # line_has LINE-PATTERN TEXT: a line of the output with both
@@ -158,12 +167,7 @@ check "the vault's main is pushed" is "$(head_of "$remote" main)" "$(store_head 
 
 # --- a zero-byte loose object in the vault ------------------------------------
 new_case corrupt-vault alpha
-vault_tip=$(store_head "$vault")
-object="$vault/.git/objects/${vault_tip:0:2}/${vault_tip:2}"
-test -s "$object"
-# Unlink first because a local clone can hardlink the remote's loose objects.
-rm -- "$object"
-: >"$object"
+empty_vault_tip_object
 w="$dir/alpha/memory"
 commit "$w" notes/healthy.md healthy "remember: healthy project"
 run
@@ -176,6 +180,14 @@ check "the corrupt vault is left untouched" bash -c 'test -f "$1" && test ! -s "
 check "the corrupt vault is not fetched" bash -c "! grep -Fq 'git -C $vault fetch ' '$scratch/git.log'"
 check "the healthy store reaches its remote" is "$(head_of "$remote" alpha)" "$(store_head "$w")"
 check "the total includes both stores" has "2 store(s): 1 ok, 0 skipped, 1 failed"
+
+new_case corrupt-detached
+git -C "$vault" checkout --quiet --detach
+empty_vault_tip_object
+run
+check "the run exits 1" is "$rc" 1
+check "unreadable status fails even with a detached HEAD" \
+    line_has "FAILED   $vault [(detached)]" "cannot read worktree status: error: object file"
 
 # --- behind, then rebase ------------------------------------------------------
 new_case behind alpha
@@ -201,6 +213,17 @@ run
 check "exit 0" is "$rc" 0
 check "reports the catch-up" has "rebased onto 1 new; clean"
 check "the store has the remote's head" is "$(store_head "$w")" "$(head_of "$remote" alpha)"
+
+# --- a timestamp change does not block an incoming edit -----------------------
+new_case touched-note alpha
+w="$dir/alpha/memory"
+note=.mnemonic/notes/start.md
+upstream_commit alpha "$note" updated "update the existing note"
+touch -m -t 200101010000 "$w/$note"
+run
+check "exit 0" is "$rc" 0
+check "the store applies the incoming edit" is "$(cat "$w/$note")" updated
+check "reports the catch-up and clean status" has "rebased onto 1 new; clean"
 
 # --- conflict: aborted, store as it was ---------------------------------------
 new_case conflict alpha beta
