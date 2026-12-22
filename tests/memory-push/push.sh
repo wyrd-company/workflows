@@ -156,6 +156,27 @@ commit "$vault" notes/v.md v "remember: vault note"
 run
 check "the vault's main is pushed" is "$(head_of "$remote" main)" "$(store_head "$vault")"
 
+# --- a zero-byte loose object in the vault ------------------------------------
+new_case corrupt-vault alpha
+vault_tip=$(store_head "$vault")
+object="$vault/.git/objects/${vault_tip:0:2}/${vault_tip:2}"
+test -s "$object"
+# Unlink first because a local clone can hardlink the remote's loose objects.
+rm -- "$object"
+: >"$object"
+w="$dir/alpha/memory"
+commit "$w" notes/healthy.md healthy "remember: healthy project"
+run
+check "the run exits 1" is "$rc" 1
+check "the vault reports the status failure and corrupt object" \
+    line_has "FAILED   $vault [main]" "cannot read worktree status: error: object file"
+check "the failed vault is not reported as clean" \
+    bash -c '! grep -F "FAILED   $1 [main]" <<<"$2" | grep -Fq "; clean"' _ "$vault" "$out"
+check "the corrupt vault is left untouched" bash -c 'test -f "$1" && test ! -s "$1"' _ "$object"
+check "the corrupt vault is not fetched" bash -c "! grep -Fq 'git -C $vault fetch ' '$scratch/git.log'"
+check "the healthy store reaches its remote" is "$(head_of "$remote" alpha)" "$(store_head "$w")"
+check "the total includes both stores" has "2 store(s): 1 ok, 0 skipped, 1 failed"
+
 # --- behind, then rebase ------------------------------------------------------
 new_case behind alpha
 w="$dir/alpha/memory"
