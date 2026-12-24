@@ -32,3 +32,23 @@ watches:
       When something is needed, draft the reply or next step, ping @boblangley on Discord with the links, this thread and the draft, and end your turn without snoozing. The operator approves the exact text here before anything is posted.
 
       When the pull request is merged or closed, tell @boblangley and finish the cleanup left in this thread's ledger (`ledger list`).
+  - url: https://github.com/danielmarbach/mnemonic/issues/456
+    project: /workspace/upstreams
+    operator: boblangley
+    added: "2026-12-24"
+    note: 'Mnemonic: keep the path of OpenAI base URLs'
+    thread_id: mcp:launch:e6296f3435d144ae5ab6457f7f374ef21a5a993bba8edd93055fb99c89bb0108
+    prompt: |-
+      Load the `upstream` skill and follow its section on handling a change. When nothing is needed from the operator, do not ping anyone: reply in one line and snooze this thread with no end time. When something is needed, draft it here, ping @boblangley on Discord with the links, and end your turn. The operator approves the exact text here before anything is posted.
+
+      Still owed from this thread: when a Mnemonic release contains the fix, comment on https://github.com/wyrd-company/xolotl/issues/246 with its version. When the pull request closes, clear what is left in this thread's ledger (`ledger list`).
+  - url: https://github.com/danielmarbach/mnemonic/pull/457
+    project: /workspace/upstreams
+    operator: boblangley
+    added: "2026-12-24"
+    note: 'Mnemonic: keep the path of OpenAI base URLs'
+    thread_id: mcp:launch:e6296f3435d144ae5ab6457f7f374ef21a5a993bba8edd93055fb99c89bb0108
+    prompt: |-
+      Load the `upstream` skill and follow its section on handling a change. When nothing is needed from the operator, do not ping anyone: reply in one line and snooze this thread with no end time. When something is needed, draft it here, ping @boblangley on Discord with the links, and end your turn. The operator approves the exact text here before anything is posted.
+
+      Still owed from this thread: when a Mnemonic release contains the fix, comment on https://github.com/wyrd-company/xolotl/issues/246 with its version. When the pull request closes, clear what is left in this thread's ledger (`ledger list`).
