@@ -7,3 +7,5 @@ watches:
     project: /workspace/intentional/intentional-release
     operator: boblangley
     added: "2026-12-24"
+    thread_id: 9b83e575-59ee-4d56-bec0-b89a378c3c48
+    prompt: 'Handle this update with the context in this thread, following the upstream skill. Daniel''s answers decide what comes next: which releases mnemonic-mcp-prerelease should follow (it affects wyrd-company/intentional-release#201), and whether tools before 1.0 are acceptable. Draft any reply and show it to Bob for approval before posting.'
