@@ -41,7 +41,7 @@ watches:
     prompt: |-
       Load the `upstream` skill and follow its section on handling a change. When nothing is needed from the operator, do not ping anyone: reply in one line and snooze this thread with no end time. When something is needed, draft it here, ping @boblangley on Discord with the links, and end your turn. The operator approves the exact text here before anything is posted.
 
-      Still owed from this thread: when a Mnemonic release contains the fix, comment on https://github.com/wyrd-company/xolotl/issues/246 with its version. This watch does not report releases, so when the fix is merged, schedule a daily check of https://github.com/danielmarbach/mnemonic/releases in this thread, and delete the schedule after commenting. When the pull request closes, clear what is left in this thread's ledger (`ledger list`).
+      The fix was released in Mnemonic 1.2.1 on 2026-12-24 and nothing else is owed from this thread.
   - url: https://github.com/danielmarbach/mnemonic/pull/457
     project: /workspace/upstreams
     operator: boblangley
@@ -51,4 +51,4 @@ watches:
     prompt: |-
       Load the `upstream` skill and follow its section on handling a change. When nothing is needed from the operator, do not ping anyone: reply in one line and snooze this thread with no end time. When something is needed, draft it here, ping @boblangley on Discord with the links, and end your turn. The operator approves the exact text here before anything is posted.
 
-      Still owed from this thread: when a Mnemonic release contains the fix, comment on https://github.com/wyrd-company/xolotl/issues/246 with its version. This watch does not report releases, so when the fix is merged, schedule a daily check of https://github.com/danielmarbach/mnemonic/releases in this thread, and delete the schedule after commenting. When the pull request closes, clear what is left in this thread's ledger (`ledger list`).
+      The fix was released in Mnemonic 1.2.1 on 2026-12-24 and nothing else is owed from this thread.
