@@ -1,0 +1,9 @@
+# Issues and pull requests this workspace raised outside Wyrd Company. upstream-watch
+# polls them (standard-upstream-watch, every 15 minutes) and sends changes to T3.
+# Use `upstream-watch add|update|remove` to edit the list, then commit.
+# See /workflows/main/skills/upstream-watch/SKILL.md.
+watches:
+  - url: https://github.com/danielmarbach/mnemonic/issues/461
+    project: /workspace/intentional/intentional-release
+    operator: boblangley
+    added: "2026-12-24"
