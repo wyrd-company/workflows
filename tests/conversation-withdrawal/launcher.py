@@ -8,6 +8,7 @@ Stand-ins take the place of Dagu, of the kaizen code and of the notifications, s
 or written. All values are made up. The whole workflow is checked by whole.py.
 """
 from contextlib import suppress
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ import signal
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 import uuid
 
@@ -64,13 +66,14 @@ if command == "status":
 die("after")
 """
 # The kaizen code notes each value that it is given. $CODE is how it ends.
-WITHDRAW = """import json, os, pathlib, sys
+WITHDRAW = """import json, os, pathlib, sys, time
 value = sys.stdin.buffer.read().decode().strip()
 if "--check" in sys.argv:
     print(json.dumps({} if len(value) > 7 else {"fault": {"what": "WithdrawFault: the value is made up as too short"}}))
     sys.exit(len(value) < 8)
 with open(pathlib.Path(os.environ["RUNS"]).parent / "withdrawn", "a") as withdrawn:
     print(value, file=withdrawn)
+time.sleep(float(os.environ.get("SECONDS", "0")))
 end = int(os.environ.get("CODE", "0"))
 if end == 2:
     sys.exit("conversation-loader-turn: made up reason")
@@ -262,6 +265,35 @@ class Requests(LauncherTest):
                 done = self.command("retry", request, ENDS="1")
                 self.assertEqual((done.returncode, self.files()), (0, []), done.stderr)
                 self.assertEqual(self.command("waiting").stdout, "No request holds a value.\n")
+
+    def test_the_withdrawal_has_the_lock_and_ends_with_the_run(self):
+        """The lock is a file that is open in the step. It is held until the withdrawal itself has ended, and that ends when the
+        step is asked to."""
+        for ask in (signal.SIGTERM, signal.SIGKILL):
+            with self.subTest(ask=ask):
+                request = self.request()
+                (lock := self.folder / "lock").touch()
+                held = os.open(lock, os.O_RDWR)
+                fcntl.flock(held, fcntl.LOCK_EX)
+                (began := self.folder / "withdrawn").unlink(missing_ok=True)
+                step = subprocess.Popen([self.environment["COMMAND"], "run"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=[held],
+                                        env={**self.environment, "DAG_RUN_ID": request, "SECONDS": "2"})
+                os.close(held)
+                while not began.exists():
+                    time.sleep(0.01)
+                start = time.monotonic()
+                step.send_signal(ask)
+                step.wait()
+                other = os.open(lock, os.O_RDWR)
+                if ask == signal.SIGKILL:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(other, fcntl.LOCK_EX)
+                taken = time.monotonic() - start
+                self.assertLess(taken, 1) if ask == signal.SIGTERM else self.assertGreater(taken, 1)
+                os.close(other)
+                step.communicate()
+                self.assertIn(request, self.files())
 
     def test_a_request_can_be_discarded_when_its_run_has_ended(self):
         request = self.request()

@@ -272,9 +272,14 @@ def run():
         if time.monotonic() >= until and nothing_comes(folder, request):
             raise Failed(f"there is no value for this run, so nothing was withdrawn. {AGAIN}, to {COMMAND}")
         time.sleep(0.2)
-    process = subprocess.Popen(code(), stdin=file)      # conversation-loader-turn has set what says which server
+    process, early = None, []
     for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(number, lambda number, _: process.send_signal(number))
+        signal.signal(number, lambda number, _: process.send_signal(number) if process else early.append(number))
+    # conversation-loader-turn says in the environment which server, and in which session. Its lock is a file that is open
+    # here, and stays held while the withdrawal has it too.
+    process = subprocess.Popen(code(), stdin=file, close_fds=False)
+    for number in early:
+        process.send_signal(number)
     if process.wait() != 0:
         raise Failed("the withdrawal did not finish")
     delete(folder, request, file)

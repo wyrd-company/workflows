@@ -185,9 +185,25 @@ class WholeTest(publishing.PublishingTest):
         self.assertEqual(self.sql("SELECT count() FROM conversations_work.suppressed"), "1\n")
 
     def test_a_row_that_arrives_after_its_run_was_stopped_is_refused(self):
+        self.row_arrives_late(WORD + " four", lambda request: self.dagu("stop", "--run-id", request, self.dags / "conversation-withdrawal.yml"))
+
+    def test_a_row_that_arrives_after_its_run_was_killed_is_refused(self):
+        """With every process of the run, so that none of them closes anything on the server."""
+        def kill(request):
+            killed = 0
+            for process in Path("/proc").glob("[0-9]*"):
+                with suppress(OSError):
+                    if b"conversation-withdrawal" in (process / "cmdline").read_bytes() + (process / "environ").read_bytes() and (
+                            f"DAG_RUN_ID={request}".encode() in (process / "environ").read_bytes().split(b"\0")):
+                        os.kill(int(process.name), signal.SIGKILL)
+                        killed += 1
+            self.assertGreater(killed, 2)
+            self.assertTrue((self.state / "withdrawal-session").exists())
+        self.row_arrives_late(WORD + " five", kill)
+
+    def row_arrives_late(self, value, end):
         """A loader has published meanwhile, without knowing the value. If the row was taken then, the value would be on the list,
         shown, and nobody told. So it is not, and the request is still there."""
-        value = WORD + " four"
         self.begin(value)
         Relay.held, Relay.let_go, Relay.answer = threading.Event(), threading.Event(), None
         self.addCleanup(setattr, Relay, "held", None)
@@ -198,7 +214,7 @@ class WholeTest(publishing.PublishingTest):
         launcher.stdin = None
         self.assertTrue(Relay.held.wait(60))
         request, = self.files()
-        self.dagu("stop", "--run-id", request, self.dags / "conversation-withdrawal.yml")
+        end(request)
         self.printed.extend(launcher.communicate(timeout=60))
         self.assertEqual((launcher.returncode, self.files()), (1, [request]))
         self.assertIn(f"retry {request}", self.printed[-1])
@@ -206,9 +222,9 @@ class WholeTest(publishing.PublishingTest):
         made_up = self.dags / "conversation-loader.yml"
         shutil.copy(ROOT / "dags" / "conversation-loader.yml", made_up)
         self.addCleanup(made_up.write_text, LOADER)
-        self.assertEqual(self.dagu("enqueue", "--run-id", "real-loader", made_up, "--", f"KAIZEN={KAIZEN}").returncode, 0)
-        self.until(lambda: self.state_of("real-loader", "conversation-loader") in ("succeeded", "failed"), 80)
-        self.assertEqual(self.state_of("real-loader", "conversation-loader"), "succeeded")
+        self.assertEqual(self.dagu("enqueue", "--run-id", loader := f"after-{request}", made_up, "--", f"KAIZEN={KAIZEN}").returncode, 0)
+        self.until(lambda: self.state_of(loader, "conversation-loader") in ("succeeded", "failed"), 80)
+        self.assertEqual(self.state_of(loader, "conversation-loader"), "succeeded")
         self.assertIn("More", self.texts("a"))
         Relay.let_go.set()
         self.until(lambda: Relay.answer)
