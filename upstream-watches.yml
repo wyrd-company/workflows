@@ -52,3 +52,21 @@ watches:
       Load the `upstream` skill and follow its section on handling a change. When nothing is needed from the operator, do not ping anyone: reply in one line and snooze this thread with no end time. When something is needed, draft it here, ping @boblangley on Discord with the links, and end your turn. The operator approves the exact text here before anything is posted.
 
       The fix was released in Mnemonic 1.2.1 on 2026-12-24 and nothing else is owed from this thread.
+  - url: https://github.com/pingdotgg/t3code/issues/28116
+    project: /workspace/t3code/t3code
+    operator: boblangley
+    added: "2026-12-25"
+    note: Gemini hooks and plugins do not load in T3 Code threads
+    prompt: |-
+      We did not raise this one. We watch it because Broam (https://github.com/wyrd-company/broam) will hold Gemini threads with a hook, and our dotfiles make hooks load in T3 Code by linking `~/.gemini/config/hooks.json` into T3 Code's Antigravity profile (`run_after_link-antigravity-t3-profile.sh`). Our own fix is https://github.com/wyrd-company/t3code/pull/22.
+
+      Load the `upstream` skill and follow its section on handling a change. Check whether the change breaks that link, makes it unnecessary, or overlaps our pull request. When nothing is needed, do not ping anyone: reply in one line and snooze this thread with no end time (`t3_thread_organize`, action `snooze`, no `snoozedUntil`). When our setup, our pull request or Broam should change, say what and why here, ping @boblangley on Discord with the links, and end your turn. Post nothing upstream unless the operator approves the exact text here.
+  - url: https://github.com/pingdotgg/t3code/pull/39082
+    project: /workspace/t3code/t3code
+    operator: boblangley
+    added: "2026-12-25"
+    note: Loads Gemini plugins, and the hooks inside them, in T3 Code threads
+    prompt: |-
+      We did not raise this one. We watch it because Broam (https://github.com/wyrd-company/broam) will hold Gemini threads with a hook, and our dotfiles make hooks load in T3 Code by linking `~/.gemini/config/hooks.json` into T3 Code's Antigravity profile (`run_after_link-antigravity-t3-profile.sh`). Our own fix is https://github.com/wyrd-company/t3code/pull/22.
+
+      Load the `upstream` skill and follow its section on handling a change. Check whether the change breaks that link, makes it unnecessary, or overlaps our pull request. When nothing is needed, do not ping anyone: reply in one line and snooze this thread with no end time (`t3_thread_organize`, action `snooze`, no `snoozedUntil`). When our setup, our pull request or Broam should change, say what and why here, ping @boblangley on Discord with the links, and end your turn. Post nothing upstream unless the operator approves the exact text here.
