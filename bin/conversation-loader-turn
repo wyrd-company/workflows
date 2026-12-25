@@ -288,7 +288,9 @@ def collection(command):
                 say(f"goes ahead past deletes that failed, in {named(failing)}")
     except Exception as fault:
         say(f"the collection goes ahead, though the loader's last run may have left work on the server: {fault if isinstance(fault, Failed) else type(fault).__name__}")
-    return in_turn(command, locks)
+    code = in_turn(command, locks)
+    let_go(locks)
+    return code
 
 
 def withdrawal(command):
@@ -309,6 +311,7 @@ def withdrawal(command):
         server.allow(WIND_UP)
         with suppress(Failed):          # the id stays recorded, and the next run closes the session
             close_withdrawal(server)
+        let_go([numbers])               # not before, as the next withdrawal records a session of its own there
 
 
 def in_turn(command, locks, environment=None):
@@ -320,9 +323,13 @@ def in_turn(command, locks, environment=None):
     for number in early:
         child.send_signal(number)
     code = child.wait()
-    for lock in locks:          # also for what the command leaves running, as Git leaves its housekeeping: it has the files as well
-        fcntl.flock(lock, fcntl.LOCK_UN)
     return code if code >= 0 else 128 - code
+
+
+def let_go(locks):
+    """Give up the locks for all that has their files, also what the command left running, as Git leaves its housekeeping."""
+    for lock in locks:
+        fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 # ---- The loader

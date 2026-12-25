@@ -16,21 +16,36 @@ The loader is the kaizen repository's code, in `conversations/loader/`, and [its
 
    With the schedule on, `last finished` is less than half an hour ago, but for the hours from 01:00 UTC, when collection has its turn. When there is no such file, no run has done anything in this workspace.
 
-2. Is anything missing all the same?
+2. Is any work outstanding? This counts the exchanges that are older than half an hour and that no run has read yet, those that are stored in parts included. It reads as the loader's account, because no other one sees what was read, and `readonly=1` keeps it from changing anything.
+
+   ```sh
+   bao kv get -field=password kv/homelab/clickhouse/conversations_writer | sed 's/.*/header = "X-ClickHouse-Key: &"/' |
+     curl --silent --show-error --fail-with-body --config - -H 'X-ClickHouse-User: conversations_writer' \
+       'https://clickhouse.internal:8443/?readonly=1' --data-binary "
+         SELECT count(DISTINCT id) FROM (SELECT id, started_at FROM xolotl.exchanges UNION ALL SELECT id, started_at FROM xolotl.exchange_parts)
+         WHERE started_at < now() - INTERVAL 30 MINUTE
+           AND id NOT IN (SELECT toUUIDOrZero(id) FROM conversations_work.records WHERE source = 'xolotl')"
+   ```
+
+   The answer is 0, or the number of those that are `waiting for a part`, which the next check shows. A run that finishes has also published what it read, so with 0 here and a recent `last finished` the store is up to date.
+
+3. Is there anything that the runs cannot load?
 
    ```sh
    jq '.steps.loader | {exchanges, hidden, failed}' /workspace/.kaizen-data/conversation-store/last-run.json
    ```
 
-   The store is complete when `hidden` and `failed` are empty and `exchanges` counts none as `failed` or `waiting for a part`. See [When something cannot be loaded](#when-something-cannot-be-loaded).
+   Nothing is missing when `hidden` and `failed` are empty and `exchanges` counts none as `failed` or `waiting for a part`. See [When something cannot be loaded](#when-something-cannot-be-loaded).
 
-3. To check against the server, compare the newest message that a search can find with the newest exchange. They are less than half an hour apart. The script is that of the `clickhouse` skill. It also sets up the key that the second command needs.
+How far the store is behind shows when you compare the newest exchange with the newest message that a search can find. This is only a sign of a lag: the two can agree while older exchanges are outstanding, so it does not replace the second check. The script is that of the `clickhouse` skill. It also sets up the key that the other command needs.
 
-   ```sh
-   sh ~/.claude/skills/clickhouse/scripts/chq.sh "SELECT max(started_at) FROM xolotl.exchanges WHERE client_endpoint LIKE '%/messages' OR client_endpoint LIKE '%/responses'"
-   ssh -T -p 9022 -o BatchMode=yes -o IdentitiesOnly=yes -i ~/.ssh/clickhouse-read.pub conversations_reader@clickhouse.internal \
-     "SELECT max(at) FROM conversations.current_messages WHERE source = 'xolotl'"
-   ```
+```sh
+sh ~/.claude/skills/clickhouse/scripts/chq.sh "
+  SELECT max(started_at) FROM (SELECT started_at, client_endpoint FROM xolotl.exchanges UNION ALL SELECT started_at, client_endpoint FROM xolotl.exchange_parts)
+  WHERE client_endpoint LIKE '%/messages' OR client_endpoint LIKE '%/responses'"
+ssh -T -p 9022 -o BatchMode=yes -o IdentitiesOnly=yes -i ~/.ssh/clickhouse-read.pub conversations_reader@clickhouse.internal \
+  "SELECT max(at) FROM conversations.current_messages WHERE source = 'xolotl'"
+```
 
 ## When it is not
 
@@ -43,7 +58,9 @@ Each run goes on where the last one stopped, so nothing has to be repaired or lo
 | `there is no loader in …` | The checkout named by `KAIZEN` has no `conversations/loader/`. |
 | `the password … cannot be read`, `… is not set up on the server …` | The store's account, its password or its tables are missing. `conversations/setup/homelab.md` in the kaizen repository sets them up, and an operator has to do it. |
 | `… ClickHouse cannot be reached …` | The run has waited 15 minutes for the server. See whether it is up: `curl https://clickhouse.internal:8443/ping`. |
-| `… a statement of the last loader run still runs …` | A run that was killed left a statement on the server that has not ended in 15 minutes. The next run waits for it again. When that repeats, an operator has to end it on the server. |
+| `after 900 seconds, it is not certain that no statement …` | A loader run or a withdrawal that was killed left a statement on the server that has not ended in 15 minutes. The run has taken no run number, and the next one waits for it again. When that repeats, an operator has to end the statement on the server. |
+| `after 900 seconds, it is not certain that no delete …` | The same for a delete, such as one of a withdrawal. |
+| `the loader was killed and has not ended …` | A process of the loader cannot be ended. No other loader or withdrawal starts beside it, so each says `nothing done` or fails until it is gone. `pgrep -af conversations/loader/load.py` finds it. When it does not go by itself, the workspace has to be restarted. |
 | `a delete in the conversation store keeps failing …` | See [A delete that keeps failing](#a-delete-that-keeps-failing). |
 | `… RulesFault: …` | The scanner of this checkout has no number of its own for its rules, or the store is at a later one. See "The rules and their number" in the loader's README. |
 | `… SuppressedFault: …` | A withdrawn value in the store is one that the scanner cannot look for. The message names the row to delete. |
@@ -105,7 +122,8 @@ KILL MUTATION WHERE database = '…' AND table = '…' AND mutation_id = '…';
 
 - **The loader and a collection** never work at the same time. `kaizen-collect` and the collection step of `kaizen-memory-run` run through this script. A loader run that is under way stops when a collection comes, and is killed when it does not. The collection begins once the server has nothing left of the loader.
 - **A collection never misses its night because of the loader.** It waits 15 minutes at most for what the loader left on the server, and then goes ahead and says so in its error output. It goes past a delete that has failed. When no loader ran since the last turn, it asks the server nothing.
-- **The loader and a withdrawal** never work at the same time either, as each takes a run number. They share Dagu's queue `conversation-store`, which runs one workflow at a time, and a lock file, as the queue does not hold back a run that is started by hand. A collection and a withdrawal do not wait for each other.
+- **The loader and a withdrawal** never work at the same time either, as each takes a run number. They share Dagu's queue `conversation-store`, which runs one workflow at a time, and a lock file, as the queue does not hold back a run that is started by hand. Each first closes the ClickHouse sessions of the last loader run and of the last withdrawal, so that nothing which one of them sent takes effect any more. When the server does not confirm that, it takes no run number and fails. A collection and a withdrawal do not wait for each other.
+- **The command that does the work has the locks**, so it keeps them when the script around it is killed.
 
 Its files are in `/workspace/.kaizen-data/conversation-store`. They outlive a restart of the container. Leave the lock files there: a lock ends with its process, whatever became of that.
 
@@ -122,4 +140,4 @@ Its files are in `/workspace/.kaizen-data/conversation-store`. They outlive a re
 KAIZEN=<a kaizen checkout with the loader> CLICKHOUSE_BINARY=<ClickHouse 26.8.37.168> tests/conversation-loader/run.sh
 ```
 
-It takes about two minutes, with six local ClickHouse servers at once. It runs this workflow and `kaizen-collect` in a Dagu of its own, starts the loader and collections in every order, kills runs at bad moments, and sends no message.
+It takes a few minutes, with six local ClickHouse servers at once. It runs this workflow and `kaizen-collect` in a Dagu of its own, starts the loader and collections in every order, kills runs at bad moments, holds back what they had sent, and runs the commands of this page that look at the server. It sends no message.
