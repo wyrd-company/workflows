@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[2]
 KAIZEN = Path(os.environ["KAIZEN"]).resolve()
 sys.path.insert(0, str(KAIZEN / "conversations" / "tests"))
 from local_clickhouse import conversation_store, local_clickhouse  # noqa: E402
-from made_up import XOLOTL_SQL, exchange, said  # noqa: E402
+from made_up import XOLOTL_SQL, exchange, in_parts, said  # noqa: E402
 
 SHORTER = {"TICK": 0.1, "GRACE": 2, "WIND_UP": 2, "LOADER_LEAVES": 7, "SERVER_IS_DONE": 8, "OTHER_COLLECTION": 3, "RUN_ENDS": 100}
 MADE_UP = '''
@@ -376,12 +376,14 @@ class LoaderThatStays(Turns):
 
 
 class LoaderThatCannotBeEnded(Turns):
-    """As one that hangs in the kernel. Here the script sends no SIGKILL, and the loader ignores SIGTERM."""
+    """As one that hangs in the kernel. Here the script sends no SIGKILL, and the loader ignores SIGTERM. It sends no statement
+    either, as the server would refuse that once the session is closed."""
     changes = {"for number in (signal.SIGTERM, signal.SIGKILL):": "for number in (signal.SIGTERM,):"}
 
     def test_the_run_fails_and_no_other_begins(self):
-        loader = self.loader(LoaderThatStays.IGNORES)
-        self.until(self.statement_runs)
+        hangs = self.folder / "hangs"
+        loader = self.loader(f"signal.signal(signal.SIGTERM, signal.SIG_IGN); open({str(hangs)!r}, 'w').close(); time.sleep(120)")
+        self.until(hangs.exists)
         loader.terminate()
         code, said = self.ended(loader, 20)
         why = "the loader was killed and has not ended. No other run starts beside it"
@@ -626,6 +628,16 @@ class SessionsOfWithdrawals(Turns):
                 self.assertEqual(self.ended(next_run())[0], 0)
                 self.assertEqual((self.session(self.RECORDED), self.is_refused(session)), (None, True))
 
+    def test_it_keeps_the_run_numbers_until_its_session_is_closed(self):
+        """The next withdrawal records its own session in the same place."""
+        slow = 'curl -s "$CLICKHOUSE_URL/?session_id=$CLICKHOUSE_SESSION&session_check=1" -H "X-ClickHouse-User: $CLICKHOUSE_USER" -d "SELECT sleep(1.5)" > /dev/null 2>&1 &'
+        withdrawal = self.start("withdrawal", "sh", "-c", f"{slow} sleep 0.5; echo done")
+        self.assertEqual(withdrawal.stdout.readline(), "done\n")
+        time.sleep(0.3)
+        self.assertEqual((self.is_free("numbers"), self.session(self.RECORDED) is None), (False, False))
+        self.assertEqual(self.ended(withdrawal), (0, ""))
+        self.assertEqual((self.is_free("numbers"), self.session(self.RECORDED)), (True, None))
+
     def test_the_next_run_waits_for_a_statement_that_the_server_has_begun(self):
         slow = f'curl -s "$CLICKHOUSE_URL/?session_id=$CLICKHOUSE_SESSION&session_check=1" -H "X-ClickHouse-User: $CLICKHOUSE_USER" -A made-up-slow -d "SELECT sleep(3)"'
         def runs():
@@ -776,6 +788,40 @@ class Loading(Turns):
         self.assertEqual((code, last["outcome"], last["last finished"]), (1, "failed", None))
         self.assertRegex(last["why"], r"^the loader did not finish: ClickHouseError: Code: 60\. UNKNOWN_TABLE in: ")
         self.assertIn(last["why"].strip(), said_)
+
+
+class WikiPage(Turns):
+    """The commands with which the wiki page tells whether the store is up to date, as they stand there. The server, the vault and
+    the two ways over SSH are stand-ins."""
+
+    def commands(self, holds):
+        """What the one block of commands prints that holds this text."""
+        page = (ROOT / "wiki" / "conversation-loader.md").read_text()
+        block, = (textwrap.dedent(found) for found in re.findall(r"(?ms)^ *```sh\n(.*?)^ *```", page) if holds in found)
+        client = " ".join(self.server.client)
+        self.write(self.folder / ".claude/skills/clickhouse/scripts/chq.sh", f'exec {client} --query "$1"\n')
+        self.write(self.folder / "bin" / "ssh", f'#!/bin/sh\nfor last; do :; done\nexec {client} --user conversations_reader --query "$last"\n')
+        done = subprocess.run(["sh", "-c", block.replace("https://clickhouse.internal:8443", f"http://127.0.0.1:{self.server.http_port}")], capture_output=True, text=True, env={
+            "PATH": f"{self.folder / 'bin'}:{self.shared / 'bin'}:{os.environ['PATH']}", "HOME": str(self.folder), "CONVERSATION_STORE_STATE": str(self.state)})
+        self.assertEqual(done.stderr, "")
+        return done.stdout.split("\n")[:-1]
+
+    def test_an_exchange_in_parts_is_outstanding(self):
+        self.server.query(XOLOTL_SQL)
+        hello = {"messages": [{"role": "user", "content": "First orchard"}]}
+        self.sql("INSERT INTO xolotl.exchanges FORMAT JSONEachRow\n" + json.dumps(exchange(1, request=hello, output=[said("Hi")])))
+        self.assertEqual(self.ended(self.start("loader", KAIZEN=str(KAIZEN)), 60)[0], 0)
+        self.assertEqual(self.commands("count(DISTINCT id)"), ["0"])
+        self.assertEqual(self.commands("max(started_at)"), ["2026-06-01 10:00:01.250", "2026-06-01 10:00:01.250000000"])
+        later = in_parts({**exchange(2, request=hello, output=[said("Hi")]), "started_at": "2026-06-01 11:00:00.250"}, 2)
+        self.sql("INSERT INTO xolotl.exchange_parts FORMAT JSONEachRow\n" + "\n".join(map(json.dumps, later)))
+        self.assertEqual(self.commands("count(DISTINCT id)"), ["1"])
+        self.assertEqual(self.commands("max(started_at)"), ["2026-06-01 11:00:00.250", "2026-06-01 10:00:01.250000000"])
+        # And one that is as old as what was read, which the newest times do not show.
+        self.sql("INSERT INTO xolotl.exchanges FORMAT JSONEachRow\n" + json.dumps({**exchange(3, request=hello), "started_at": "2026-06-01 09:00:00.250"}))
+        self.assertEqual(self.commands("count(DISTINCT id)"), ["2"])
+        self.assertEqual(self.ended(self.start("loader", KAIZEN=str(KAIZEN)), 60)[0], 0)
+        self.assertEqual(self.commands("count(DISTINCT id)"), ["0"])
 
 
 class LongPause(Turns):

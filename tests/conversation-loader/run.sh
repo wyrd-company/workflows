@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Checks how the conversation loader takes turns with collections and withdrawals, what a person is told of it, and its
 # workflow in a Dagu of its own. Every server is a local ClickHouse, and nothing is sent. Each class of the tests has a server
-# to itself, and six run at once: about two minutes.
+# to itself, and six run at once: a few minutes.
 # Usage: KAIZEN=<a kaizen checkout with the loader> CLICKHOUSE_BINARY=<ClickHouse 26.8.37.168> tests/conversation-loader/run.sh
 set -euo pipefail
 cd "$(dirname "$0")"
