@@ -148,8 +148,8 @@ class WholeTest(publishing.PublishingTest):
         done = self.command(value=WORD + " three")
         request, = self.files()
         self.assertEqual(done.returncode, 1)
-        log = "".join(path.read_text() for path in (self.home / "logs").rglob("*.err") if request[:8] in str(path))
-        self.assertIn("cannot be read at kv/homelab/clickhouse/conversations_writer in OpenBao", log)
+        self.assertIn("The value was not withdrawn: the password of conversations_writer cannot be read at kv/homelab", done.stderr)
+        self.assertIn("It is not there before the conversation store is set up", done.stderr)
         self.assertEqual(self.sql("SELECT count() FROM conversations_work.runs"), "0\n")
         self.assertEqual((self.command("discard", request).returncode, self.files()), (0, []))
 

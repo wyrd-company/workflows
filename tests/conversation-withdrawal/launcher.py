@@ -48,10 +48,10 @@ if command == "status":
         sys.exit(f"Error: dag-run ID not found: {run.name}")
     waits = [json.loads(call)[0] for call in open(runs.parent / "calls")][-2] in ("stop", "status")
     if run.read_text() == "queued" and "ENDS" in os.environ and waits:
-        with open(runs.parent / "printed", "w") as printed:
-            step = subprocess.run([os.environ["COMMAND"], "run"], env={**os.environ, "DAG_RUN_ID": run.name}, stdout=printed)
+        with open(runs.parent / "printed", "w") as printed, open(runs.parent / "said", "w") as said:
+            step = subprocess.run([os.environ["COMMAND"], "run"], env={**os.environ, "DAG_RUN_ID": run.name}, stdout=printed, stderr=said)
         run.write_text("failed" if step.returncode else "succeeded")
-    print(json.dumps({"status": run.read_text(), "steps": [{"stdout": str(runs.parent / "printed")}]}))
+    print(json.dumps({"status": run.read_text(), "steps": [{"stdout": str(runs.parent / "printed"), "stderr": str(runs.parent / "said")}]}))
 die("after")
 """
 # The kaizen code notes each value that it is given. $CODE is how it ends.
@@ -184,16 +184,16 @@ class Launching(LauncherTest):
 
 class Requests(LauncherTest):
     def test_a_run_that_fails_keeps_its_value_and_says_how_to_go_on(self):
-        for environment, reason in (({"CODE": "1"}, "But the value is hidden and still on the disk"), ({"NO_SECRET": "1"}, "The value was not withdrawn")):
+        for environment, reason in (({"CODE": "1"}, "But the value is hidden and still on the disk"), ({"NO_SECRET": "1"}, "The value was not withdrawn: the password of conversations_writer cannot be read")):
             with self.subTest(reason=reason):
                 done = self.command(ENDS="1", **environment)
                 self.assertEqual((done.returncode, len(self.files())), (1, 1))
                 request, = self.files()
-                for words in (reason, "The request still holds the value", f"conversation-withdrawal retry {request}", f"conversation-withdrawal discard {request}"):
+                for words in (reason, "The request still holds the value", f"`{COMMAND} retry {request}`", f"`{COMMAND} discard {request}`"):
                     self.assertIn(words, done.stderr)
                 self.assertEqual(self.command("waiting").stdout, f"{request}  its run is failed\n")
                 self.command("tell", DAG_RUN_ID=request)
-                self.assertIn(f"It still holds the value: `conversation-withdrawal retry {request}`", (self.folder / "told").read_text())
+                self.assertIn(f"It still holds the value: `{COMMAND} retry {request}`", (self.folder / "told").read_text())
                 done = self.command("retry", request, ENDS="1")
                 self.assertEqual((done.returncode, self.files()), (0, []), done.stderr)
                 self.assertEqual(self.command("waiting").stdout, "No request holds a value.\n")
@@ -211,7 +211,7 @@ class Requests(LauncherTest):
     def test_the_next_launcher_names_the_requests_that_wait(self):
         request = self.request()
         (self.runs / request).write_text("aborted")
-        self.assertIn(f"earlier requests still hold a value. See `conversation-withdrawal waiting`: {request}", self.command(ENDS="1").stderr)
+        self.assertIn(f"earlier requests still hold a value. See `{COMMAND} waiting`: {request}", self.command(ENDS="1").stderr)
 
     def test_a_run_reads_and_deletes_its_own_file_alone(self):
         """Whatever else has the name of a request, or is where a name could lead, is left as it was."""

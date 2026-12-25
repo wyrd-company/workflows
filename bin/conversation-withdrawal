@@ -39,6 +39,7 @@ USER = "conversations_writer"
 SECRET = "kv/homelab/clickhouse/conversations_writer"
 CONFIG = "/etc/dagu/config.yml"
 DAGS = Path(__file__).resolve().parents[1] / "dags"
+COMMAND = Path(__file__).resolve()      # as an operator can type it: its folder is not on their PATH
 WITHDRAWAL, LOADER = DAGS / "conversation-withdrawal.yml", DAGS / "conversation-loader.yml"
 
 FILE_COMES = 30             # seconds that a run waits for its file, which gets its name right after Dagu has the run
@@ -207,20 +208,22 @@ def follow(request, folder):
     file = opened(folder, request)
     others = [name for name in waiting(folder) if name != request]
     if others:
-        say(f"earlier requests still hold a value. See `conversation-withdrawal waiting`: {', '.join(others)}")
+        say(f"earlier requests still hold a value. See `{COMMAND} waiting`: {', '.join(others)}")
     if state == "succeeded" and file is None:
         print(told(report_of(request)))
         return
     if file is None:
         raise Failed(f"the run {request} has {state} and holds no value. {AGAIN}")
     raise Failed(f"the run {request} has {state}. {told(report_of(request))} The request still holds the value: "
-                 f"`conversation-withdrawal retry {request}` runs it again, and `conversation-withdrawal discard {request}` deletes it")
+                 f"`{COMMAND} retry {request}` runs it again, and `{COMMAND} discard {request}` deletes it")
 
 
 def report_of(request):
-    """What the run printed, or nothing when it did not come so far."""
+    """What the run printed. One that ended before the withdrawal has a last line that says why, on standard error."""
     with suppress(Failed, OSError, ValueError, LookupError, subprocess.SubprocessError):
-        return json.loads(Path(run_of(request)["steps"][0]["stdout"]).read_text())
+        step = run_of(request)["steps"][0]
+        printed = Path(step["stdout"]).read_text()
+        return json.loads(printed) if printed.strip() else {"fault": {"what": Path(step["stderr"]).read_text().splitlines()[-1]}}
     return {}
 
 
@@ -243,14 +246,14 @@ def run():
     until = time.monotonic() + FILE_COMES
     while (file := opened(folder, request)) is None:
         if time.monotonic() >= until:
-            raise Failed(f"there is no value for this run, so nothing was withdrawn. {AGAIN}, to the command conversation-withdrawal")
+            raise Failed(f"there is no value for this run, so nothing was withdrawn. {AGAIN}, to {COMMAND}")
         time.sleep(0.2)
     program = code()
     try:
         password = subprocess.run(["bao", "kv", "get", "-field=password", SECRET], stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True,
                                   timeout=60).stdout.strip()
     except (OSError, subprocess.SubprocessError):
-        raise Failed(f"nothing was withdrawn: the password of {USER} cannot be read at {SECRET} in OpenBao. It is not there before the conversation "
+        raise Failed(f"the password of {USER} cannot be read at {SECRET} in OpenBao. It is not there before the conversation "
                      "store is set up: see conversations/setup/homelab.md in the kaizen repository") from None
     process = subprocess.Popen(program, stdin=file, env={**os.environ, "CLICKHOUSE_URL": URL, "CLICKHOUSE_USER": USER, "CLICKHOUSE_PASSWORD": password})
     for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
@@ -265,7 +268,7 @@ def tell():
     request, holds = os.environ.get("DAG_RUN_ID", ""), False
     with suppress(Failed, OSError):
         holds = opened(inbox(), request_id(request)) is not None
-    what = (f"It still holds the value: `conversation-withdrawal retry {request}` runs it again, and `conversation-withdrawal discard {request}` deletes it."
+    what = (f"It still holds the value: `{COMMAND} retry {request}` runs it again, and `{COMMAND} discard {request}` deletes it."
             if holds else f"It holds no value. {AGAIN}, if it is still to be withdrawn.")
     subprocess.run(["notify-send", "--title", "A leaked value may still be shown", "--priority", "high", "--message",
                     f"Run {request} of conversation-withdrawal did not finish. Its log says how far it came. {what}"], stdin=subprocess.DEVNULL, check=True)

@@ -31,8 +31,8 @@ Withdraws a leaked value, such as a password or a token, from the conversation s
 | `Withdrawal 41. 3 sessions are hidden …` | Done. Nobody finds the value by searching any more | Nothing. The conversations are back after the loader's next run |
 | `No conversation holds the value …` | It was not in the store, or it was not exact | Compare it with what you saw, without quotes, spaces or backslashes that do not belong to it, and give it again if it was wrong |
 | `The value was withdrawn before …` | Done earlier, and nothing shows it now | Nothing |
-| `nothing was withdrawn … Give the value again` | The value was not kept, and nothing has changed | Run the command again |
-| `the run … has failed. … The request still holds the value` | It stopped on the way. The value waits in a private file | [Finish or drop it](#when-a-run-fails) |
+| `nothing was withdrawn …` | The value was refused or not kept, for the reason it gives. Nothing has changed | Run the command again, with a value that it can take |
+| `the run … has failed. … The request still holds the value …` | It stopped on the way. The value waits in a private file | [Finish or drop it](#when-a-run-fails) |
 
 The command ends with exit status 0 only for the first three. The run goes on when you leave the command, and a run that fails sends a notification.
 
@@ -59,9 +59,9 @@ The notification and the command give the id of the request. Its value waits in 
 /workflows/local/bin/conversation-withdrawal discard <id>   # delete the value without withdrawing it
 ```
 
-The run's log, on the [workflows page](https://workflows.kaizen.wyrd.internal), says why it failed. It never holds the value.
+The command says why, and so does the run's log on the [workflows page](https://workflows.kaizen.wyrd.internal). Neither ever holds the value.
 
-| The log says | What it means | What to do |
+| The reason | What it means | What to do |
 | --- | --- | --- |
 | `the password of conversations_writer cannot be read`, or `The store is not set up on this server` | The conversation store has not been set up yet, or this workspace may not write to it. Nothing was withdrawn | Discard the request, and give the value again once the store is there |
 | `the value is hidden and still on the server's disk` | Nobody finds it any more, but its messages were not deleted | Retry |
