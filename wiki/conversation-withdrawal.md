@@ -71,6 +71,8 @@ The command says why, and so does the run's log on the [workflows page](https://
 | `… sessions still show the value` | Something published them during the run | Retry |
 | `there is no value for this run` | The command was stopped before it handed the value over, or the run was started by hand. Nothing was withdrawn | Run the command again |
 | `another process holds the lock of the run numbers` | A loader or another withdrawal did not end. Nothing was withdrawn | Retry |
+| `it is not certain that no statement runs any more …` | The server did not confirm within 15 minutes that an earlier run has ended there. Nothing was withdrawn | See whether the server is up: `curl https://clickhouse.internal:8443/ping`. Then retry |
+| `… SESSION_NOT_FOUND …` | A later run took this one for dead and closed its connection to the server | Retry |
 
 ## When it was the wrong value
 
@@ -83,7 +85,7 @@ A withdrawn value that is ordinary text, such as a web address, is cut from ever
 
 The command asks Dagu for a run of this workflow and then gives a private file the id of that run as its name, below `/workspace/.kaizen-data/conversation-store/withdrawals`. Dagu knows the id alone, so its history, its logs and the arguments of its processes never hold the value. The run opens the file with its own id and no other, and deletes it when the withdrawal finished. A run without a file fails and changes nothing, so starting this workflow from Dagu's page does nothing. Before it fails it takes the name itself, for an empty file, so that no value can come once nobody waits for it. Such empty files may stay in the folder.
 
-The run shares the queue `conversation-store` with [conversation-loader](conversation-loader.md) and runs under `conversation-loader-turn withdrawal`, which keeps the loader away until it has ended. The withdrawal itself is [`conversations/loader/withdraw.py`](https://github.com/wyrd-company/kaizen/blob/main/conversations/loader/withdraw.py) in the kaizen repository's main checkout. It finds a value as it is and as JSON escapes it, in every generation of a conversation. One row on the server's list of withdrawn values is what hides them all.
+The run shares the queue `conversation-store` with [conversation-loader](conversation-loader.md) and runs under `conversation-loader-turn withdrawal`, which keeps the loader away until it has ended. What a stopped or killed run still had on its way to the server is refused there, once the next run has begun. The withdrawal itself is [`conversations/loader/withdraw.py`](https://github.com/wyrd-company/kaizen/blob/main/conversations/loader/withdraw.py) in the kaizen repository's main checkout. It finds a value as it is and as JSON escapes it, in every generation of a conversation. One row on the server's list of withdrawn values is what hides them all.
 
 It has no schedule. It needs `uv`, the kaizen repository at `/workspace/kaizen/kaizen/main`, and the password of `conversations_writer`, which comes through the Wyrwood socket.
 
