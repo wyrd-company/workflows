@@ -1,0 +1,5 @@
+# Renovate pull requests reviewed in this workspace: see /workflows/main/skills/dependency-updates/SKILL.md.
+# wyrd-company/airlock is deliberately not listed (paused): see /workspace/AGENTS.md.
+operator: boblangley
+repos:  # each repository, and the T3 project its review threads open in
+  wyrd-company/theairlock.app: /workspace/airlock/theairlock.app
