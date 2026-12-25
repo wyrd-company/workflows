@@ -1,0 +1,125 @@
+# conversation-loader
+
+One run of the conversation loader. It brings the conversation store on the ClickHouse server up to date with what Xolotl recorded, so that every agent can search past conversations. No model runs in it.
+
+The loader is the kaizen repository's code, in `conversations/loader/`, and [its README](https://github.com/wyrd-company/kaizen/blob/main/conversations/loader/README.md) says what a run does and what its report means. The technical design is `conversation-store` in the same repository. This workflow runs the loader in turn with collection and with the withdrawal of a secret.
+
+**It has no schedule yet.** The store goes live with a run every 15 minutes. Until then `main` has no loader, and a run that is started by hand ends at once and says so.
+
+## Is the store up to date?
+
+1. When did a run last finish, and how did the last one end?
+
+   ```sh
+   jq '{outcome, why, ended, "last finished"}' /workspace/.kaizen-data/conversation-store/last-run.json
+   ```
+
+   With the schedule on, `last finished` is less than half an hour ago, but for the hours from 01:00 UTC, when collection has its turn. When there is no such file, no run has done anything in this workspace.
+
+2. Is anything missing all the same?
+
+   ```sh
+   jq '.steps.loader | {exchanges, hidden, failed}' /workspace/.kaizen-data/conversation-store/last-run.json
+   ```
+
+   The store is complete when `hidden` and `failed` are empty and `exchanges` counts none as `failed` or `waiting for a part`. See [When something cannot be loaded](#when-something-cannot-be-loaded).
+
+3. To check against the server, compare the newest message that a search can find with the newest exchange. They are less than half an hour apart. The script is that of the `clickhouse` skill. It also sets up the key that the second command needs.
+
+   ```sh
+   sh ~/.claude/skills/clickhouse/scripts/chq.sh "SELECT max(started_at) FROM xolotl.exchanges WHERE client_endpoint LIKE '%/messages' OR client_endpoint LIKE '%/responses'"
+   ssh -T -p 9022 -o BatchMode=yes -o IdentitiesOnly=yes -i ~/.ssh/clickhouse-read.pub conversations_reader@clickhouse.internal \
+     "SELECT max(at) FROM conversations.current_messages WHERE source = 'xolotl'"
+   ```
+
+## When it is not
+
+Each run goes on where the last one stopped, so nothing has to be repaired or loaded again by hand: once the cause is gone, the next run catches up. `why` in `last-run.json` and the last line of the step's error output name the cause:
+
+| `why` | What it means, and what to do |
+|---|---|
+| `a collection has its turn` | Ordinary. The next run goes on. |
+| `it was asked to stop` | Someone stopped it, or a withdrawal did. The next run goes on. |
+| `there is no loader in …` | The checkout named by `KAIZEN` has no `conversations/loader/`. |
+| `the password … cannot be read`, `… is not set up on the server …` | The store's account, its password or its tables are missing. `conversations/setup/homelab.md` in the kaizen repository sets them up, and an operator has to do it. |
+| `… ClickHouse cannot be reached …` | The run has waited 15 minutes for the server. See whether it is up: `curl https://clickhouse.internal:8443/ping`. |
+| `… a statement of the last loader run still runs …` | A run that was killed left a statement on the server that has not ended in 15 minutes. The next run waits for it again. When that repeats, an operator has to end it on the server. |
+| `a delete in the conversation store keeps failing …` | See [A delete that keeps failing](#a-delete-that-keeps-failing). |
+| `… RulesFault: …` | The scanner of this checkout has no number of its own for its rules, or the store is at a later one. See "The rules and their number" in the loader's README. |
+| `… SuppressedFault: …` | A withdrawn value in the store is one that the scanner cannot look for. The message names the row to delete. |
+| `… did not finish: …` and anything else | A fault of the server or the loader. `steps.loader.fault.where` in `last-run.json` names the lines of code. |
+
+When `last-run.json` is old and no run has failed, no run was started. Look at the runs in Dagu, or with `dagu history --config /etc/dagu/config.yml conversation-loader`. A step whose error output says `nothing done` met a collection, a withdrawal or another run that had its turn.
+
+## Start and stop it by hand
+
+```sh
+dagu enqueue --config /etc/dagu/config.yml /workflows/local/dags/conversation-loader.yml
+dagu enqueue --config /etc/dagu/config.yml /workflows/local/dags/conversation-loader.yml -- KAIZEN=/workspace/kaizen/kaizen/worktrees/<branch>
+dagu stop --config /etc/dagu/config.yml /workflows/local/dags/conversation-loader.yml
+```
+
+Use `enqueue`: `dagu start` and the page's Start button do not wait for the queue. The checkout runs as it is. `main` is kept up to date by the workspace's own update workflow, and by nightly collection.
+
+A run can be stopped at any time. It ends within about a minute.
+
+## What a person is told
+
+`conversation-loader-tell` sends the messages, with `notify-send`:
+
+| What happened | When it is told |
+|---|---|
+| A run failed | At once. The same cause is told again once a day at most, while it lasts or when it comes back. |
+| Exchanges that could not be read, or sessions that could not be published | Once they have failed on every run for an hour, all in one message, and one message a day at most. After that when there are more of them, and else once a week. |
+| A run was stopped, or it was not its turn | Never. |
+
+The second kind does not make a run fail, as the loader tries those again on every run and everything else is loaded. The messages hold counts and reasons and no name of a session, as they pass through a public service. A run that failed also starts the triage of failed runs, as in every workflow.
+
+## When something cannot be loaded
+
+`last-run.json` names each session under `hidden` or `failed`, with the reason and the run since which it is so, and counts the exchanges by reason. The loader's README explains the reasons, and how to find a session whose name is given as `sha256:…`.
+
+- `hidden`: searches no longer find the session, because it could not be scanned for secrets. The usual cause is a text that the scanner refuses. To let it in, the scanner has to change.
+- `failed`: searches find what the session held before. It is a fault in the loader, or the session needs more memory than the account may use.
+- `exchanges`, `failed: …`: the exchange is not in the store. A reader has to learn its form, or it is broken for good. What is broken for good stays in the report, and is told once a week.
+- `exchanges`, `waiting for a part`: a part of a large exchange has not arrived yet. When it never comes, the exchange stays out of the store.
+
+These are the kaizen repository's to fix. Raise an issue there with the reason and the counts. Do not copy the name of a session or any text from one into it.
+
+## A delete that keeps failing
+
+The server tries a delete that failed again and again until somebody removes it, and every later delete in the same table fails with it. The loader does not run in the meantime. Collection goes past it. Only an administrator of the ClickHouse server can see to it, so ask an operator:
+
+```sql
+SELECT table, mutation_id, command, latest_fail_reason FROM system.mutations
+WHERE database IN ('conversations', 'conversations_work') AND NOT is_done;
+
+KILL MUTATION WHERE database = '…' AND table = '…' AND mutation_id = '…';
+```
+
+`latest_fail_reason` can quote a conversation, so it does not go into an issue or a log. Once the cause is gone and the delete is removed, the next run does what is left of it.
+
+## Taking turns
+
+`conversation-loader-turn` starts the loader, every collection and every withdrawal. Its first lines describe the lock files. In short:
+
+- **The loader and a collection** never work at the same time. `kaizen-collect` and the collection step of `kaizen-memory-run` run through this script. A loader run that is under way stops when a collection comes, and is killed when it does not. The collection begins once the server has nothing left of the loader.
+- **A collection never misses its night because of the loader.** It waits 15 minutes at most for what the loader left on the server, and then goes ahead and says so in its error output. It goes past a delete that has failed. When no loader ran since the last turn, it asks the server nothing.
+- **The loader and a withdrawal** never work at the same time either, as each takes a run number. They share Dagu's queue `conversation-store`, which runs one workflow at a time, and a lock file, as the queue does not hold back a run that is started by hand. A collection and a withdrawal do not wait for each other.
+
+Its files are in `/workspace/.kaizen-data/conversation-store`. They outlive a restart of the container. Leave the lock files there: a lock ends with its process, whatever became of that.
+
+## What it needs
+
+- The kaizen checkout, by default `/workspace/kaizen/kaizen/main`.
+- The Wyrwood vault socket, for the password of `conversations_writer` at `kv/homelab/clickhouse/conversations_writer`.
+- `uv`, which fetches the secret scanner on first use, and `notify-send`.
+- Memory for four scanner processes. Each takes about 170 MiB with ordinary texts, and up to 768 MiB with the longest that it accepts, so 3 GiB at the very most. They run at a low priority, as they keep four cores busy during the first load.
+
+## Test
+
+```sh
+KAIZEN=<a kaizen checkout with the loader> CLICKHOUSE_BINARY=<ClickHouse 26.8.37.168> tests/conversation-loader/run.sh
+```
+
+It takes about two minutes, with six local ClickHouse servers at once. It runs this workflow and `kaizen-collect` in a Dagu of its own, starts the loader and collections in every order, kills runs at bad moments, and sends no message.

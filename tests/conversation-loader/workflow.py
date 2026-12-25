@@ -4,15 +4,18 @@
 
 The variables and the stand-ins are those of turns.py.
 """
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import time
 import unittest
 
-from turns import ROOT, SLOW, Turns
+from turns import KAIZEN, ROOT, SLOW, Turns
+from made_up import XOLOTL_SQL, exchange, said
 
 DAG = ROOT / "dags" / "conversation-loader.yml"
 
@@ -70,13 +73,7 @@ class Runs(Workflow):
         message, more = self.messages()
         self.assertIn(f"it runs again: there is no loader in {empty}. It comes to main when the conversation store goes live.", message)
         self.assertIn("Dagu run first.", more)
-        self.assertEqual(self.asked(), [])
-
-    def asked(self):
-        try:
-            return (self.folder / "bao.log").read_text().splitlines()
-        except FileNotFoundError:
-            return []
+        self.assertEqual(self.asked_for_the_password(), [])
 
     def test_it_has_no_schedule_and_runs_main(self):
         self.assertNotRegex(DAG.read_text(), r"(?m)^schedule:")
@@ -126,6 +123,88 @@ class Queue(Workflow):
         ended = self.last()["ended"]
         self.assertEqual((self.last()["dagu run"], self.last()["outcome"]), ("load", "finished"))       # it was not stopped
         self.assertGreaterEqual(float(self.trace.read_text()), time.mktime(time.strptime(ended[:19], "%Y-%m-%dT%H:%M:%S")) - time.timezone - 1)
+
+
+class Collecting(Workflow):
+    """The workflow kaizen-collect with the kaizen repository's collection, on exchanges that are made up, into a store folder
+    of the test. No bucket is set, and `aws` is a stand-in that must not be called."""
+    MORE_COLUMNS = """finished_at DateTime64(3, 'UTC'), provider String, upstream_model String, latency_ms UInt32, streamed Bool, input_tokens UInt32, output_tokens UInt32,
+        cached_tokens UInt32, cache_write_tokens UInt32, context_tokens UInt32, context_window UInt32, cost Float64, tool_calls Array(String), response_truncated Bool"""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.server.query(XOLOTL_SQL)
+        cls.server.query("ALTER TABLE xolotl.exchanges " + ", ".join(f"ADD COLUMN {column.strip()}" for column in re.split(r",(?![^(]*\))", cls.MORE_COLUMNS)))
+
+    def setUp(self):
+        super().setUp()
+        self.day = (datetime.now(timezone.utc) - timedelta(days=1)).date().isoformat()
+        call = {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls gone"}}
+        result = {"type": "tool_result", "tool_use_id": "t1", "is_error": True, "content": "Exit code 2\nls: cannot access 'gone': No such file or directory"}
+        history = [{"role": "user", "content": "List it"}, {"role": "assistant", "content": [call]}, {"role": "user", "content": [result]}]
+        rows = [exchange(1, request={"messages": history[:1]}), exchange(2, request={"messages": history}),
+                exchange(3, "/v1/responses", request={"input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hello"}]}]}, output=[said("Hi")], session_key="c" * 32)]
+        self.sql("TRUNCATE TABLE xolotl.exchanges")
+        self.sql("INSERT INTO xolotl.exchanges FORMAT JSONEachRow\n" + "\n".join(json.dumps({**row, "started_at": f"{self.day} 10:00:0{number}"}) for number, row in enumerate(rows)))
+        self.write(self.folder / "bin" / "aws", f'#!/bin/sh\necho "$*" >> {self.folder / "aws"}\nexit 99\n')
+        self.write(self.folder / "query", "#!/bin/sh\nexec " + " ".join(self.server.client) + "\n")
+        self.collect = {"KAIZEN_COLLECT_DIR": str(KAIZEN / "collect"), "KAIZEN_BUCKET": "", "KAIZEN_FIRST_DAY": self.day, "CHQ": str(self.folder / "query")}
+
+    def without(self, store, day):
+        """What the workflow ran before collection took turns."""
+        done = subprocess.run([ROOT / "bin" / "kaizen-collect-run"], capture_output=True, text=True, timeout=90, env={
+            "PATH": f"{self.folder / 'bin'}:{os.environ['PATH']}", "HOME": os.environ["HOME"], **self.collect, "KAIZEN_STORE": str(store), "DAY": day})
+        return done.returncode, done.stdout
+
+    def with_turns(self, store, day, run):
+        base = self.dagu_home / "base.yaml"
+        before = base.read_text()
+        base.write_text(before + "".join(f"  - {name}: {json.dumps(value)}\n" for name, value in {**self.collect, "KAIZEN_STORE": str(store)}.items()))
+        dag = self.folder / "dags" / "kaizen-collect.yml"
+        self.write(dag, (ROOT / "dags" / "kaizen-collect.yml").read_text())
+        self.dagu("start", "--run-id", run, f"DAY={day}", dag=dag)
+        base.write_text(before)
+        printed, = (self.dagu_home / "logs" / "kaizen-collect").rglob(f"*{run}*/**/*.out")
+        return 0 if self.status(run, dag) == "Succeeded" else 1, printed.read_text()
+
+    def result(self, store, ran):
+        """All that a collection leaves and prints, but for the times it took."""
+        code, printed = ran
+        lines = [json.loads(line) for line in printed.splitlines()]
+        manifests = [json.loads(path.read_text()) for path in sorted((store / "days").iterdir())]
+        for one in [*lines, *manifests]:
+            for name in ("collected_at", "seconds"):
+                one.pop(name, None)
+        files = {str(path.relative_to(store)): path.read_bytes() for path in sorted(store.rglob("*")) if path.is_file() and path.parent.name != "days"}
+        return code, lines, manifests, files
+
+    def test_a_day_it_already_collected_gives_the_same_result(self):
+        first, before, after, late = (self.folder / name for name in ("first", "before", "after", "late"))
+        ran = self.without(first, "")
+        self.assertEqual((ran[0], json.loads(ran[1].splitlines()[-1])), (0, {"collected": [self.day], "failed": None, "not_reached": []}))
+        for store in (before, after, late):
+            shutil.copytree(first, store)
+        expected = self.result(before, self.without(before, self.day))
+        self.assertEqual({name: table["rows"] for name, table in expected[2][0]["tables"].items()}, {"meta": 3, "turns": 2, "tools": 1})
+        self.assertEqual(self.result(after, self.with_turns(after, self.day, "again")), expected)
+        self.assertEqual(self.asked_for_the_password(), [])
+        # And once a loader run was killed in a statement.
+        self.killed(SLOW)
+        self.assertEqual(self.result(late, self.with_turns(late, self.day, "after-a-loader")), expected)
+        self.assertIsNone(self.session())
+        self.assertFalse((self.folder / "aws").exists())
+
+    def test_a_day_not_collected_yet_and_nothing_left_to_do(self):
+        before, after = self.folder / "before", self.folder / "after"
+        self.assertEqual(self.result(after, self.with_turns(after, "", "new")), self.result(before, self.without(before, "")))
+        held = self.result(after, (0, ""))
+        self.assertEqual([json.loads(line) for line in self.with_turns(after, "", "none")[1].splitlines()], [{"collected": [], "failed": None, "not_reached": []}])
+        self.assertEqual(self.result(after, (0, "")), held)
+
+    def test_a_collection_that_fails_fails_the_run(self):
+        self.collect["KAIZEN_COLLECT_DIR"] = str(self.folder / "nowhere")
+        self.assertEqual(self.with_turns(self.folder / "store", "", "fails"), (1, ""))
 
 
 if __name__ == "__main__":

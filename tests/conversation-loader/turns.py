@@ -95,8 +95,6 @@ class Turns(unittest.TestCase):
 
     def start(self, *turn, **environment):
         """Start conversation-loader-turn, in a group of its own as a workflow does. Nothing of it outlives the test."""
-        with open(self.folder / "bao.log", "a"):
-            pass
         process = subprocess.Popen(["conversation-loader-turn", *map(str, turn)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, process_group=0, cwd="/", env={
             "PATH": f"{self.shared / 'bin'}:{os.environ['PATH']}", "HOME": os.environ["HOME"], "CONVERSATION_STORE_STATE": str(self.state),
             "CLICKHOUSE_URL": f"http://127.0.0.1:{self.server.http_port}", "DAG_RUN_ID": "made-up-run", "KAIZEN": str(self.made_up), **environment})
@@ -186,7 +184,8 @@ class Turns(unittest.TestCase):
         return json.loads(self.last_run.read_text())
 
     def asked_for_the_password(self):
-        return (self.folder / "bao.log").read_text().splitlines()
+        log = self.folder / "bao.log"
+        return log.read_text().splitlines() if log.exists() else []
 
 
 SLOW = 'db.execute("SELECT sleep(3)")'
