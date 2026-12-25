@@ -2,8 +2,9 @@
 # Checks kaizen-memory-run's plumbing with Dagu itself and a stand-in for the kaizen repository's run/run.py: the
 # stages run in the design's order; a stage whose needs did not end done is skipped and the run goes on; a failed stage
 # goes on to the last step, which runs whatever happened and ends the run failed; the failure handler calls
-# notify-send naming the Dagu run; a run where every stage ends done ends succeeded and notifies nobody; and the code
-# step refuses a checkout with no run/run.py. The stage logic (which stage needs which, the record, the brief) is the
+# notify-send naming the Dagu run; a run where every stage ends done ends succeeded and notifies nobody; the collection,
+# and no other stage, has its turn before the conversation loader, and with no loader there nothing is asked of its
+# server; and the code step refuses a checkout with no run/run.py. The stage logic (which stage needs which, the record, the brief) is the
 # kaizen repository's, tested there (run/tests/test_run.py). Dagu runs with its own home and a base configuration
 # that puts stand-ins for notify-send first on PATH, so nothing outside a temporary folder is read or written.
 # Usage: tests/kaizen-memory-run/run.sh
@@ -43,7 +44,9 @@ echo "$*" >> "$(dirname "$0")/calls.log"
 case "$1" in
   start) mkdir -p "$(dirname "$0")/work"; echo "$(dirname "$0")/work" ;;
   ready) case " $SKIP " in *" $2 "*) exit 1 ;; esac ;;
-  stage) [ "$2" != "$FAIL" ] || exit 1 ;;
+  stage)
+    flock --nonblock --shared "$CONVERSATION_STORE_STATE/collection.lock" true || echo "$2" >> "$(dirname "$0")/turns.log"
+    [ "$2" != "$FAIL" ] || exit 1 ;;
   finish) exit "$FINISH" ;;
 esac
 SH
@@ -51,7 +54,12 @@ cat > "$tmp/stubs/notify-send" <<SH
 #!/bin/sh
 echo "\$*" >> "$tmp/notify.log"
 SH
-chmod +x "$tmp/stubs/notify-send"
+cat > "$tmp/stubs/bao" <<SH
+#!/bin/sh
+echo "\$*" >> "$tmp/bao.log"
+exit 1
+SH
+chmod +x "$tmp/stubs/notify-send" "$tmp/stubs/bao"
 
 cat > "$tmp/dagu/config.yaml" <<YML
 paths:
@@ -61,12 +69,13 @@ YML
 cat > "$tmp/dagu/base.yaml" <<YML
 env:
   - PATH: $tmp/stubs:$root/bin:$PATH
+  - CONVERSATION_STORE_STATE: $tmp/loader
 YML
 
 dagu_run() {   # the checkout, the run id, then the stub's settings
     local checkout="$1" id="$2"
     printf 'SKIP="%s"\nFAIL="%s"\nFINISH="%s"\n' "$3" "$4" "$5" > "$kaizen/stub.conf"
-    rm -f "$kaizen/calls.log" "$tmp/notify.log"
+    rm -rf "$kaizen/calls.log" "$kaizen/turns.log" "$tmp/notify.log" "$tmp/loader"
     DAGU_HOME="$tmp/dagu" dagu start --config "$tmp/dagu/config.yaml" --run-id "$id" "$root/dags/kaizen-memory-run.yml" -- \
         KAIZEN="$checkout" > "$tmp/$id.out" 2>&1 && echo succeeded || echo failed
 }
@@ -85,6 +94,14 @@ check "the last step finishes the run" "finish --work $kaizen/work" "$(tail -n 1
 check "a start passes the Dagu run" "start --dagu-run good-night" "$(sed -n 1p "$kaizen/calls.log")"
 check "no step names an operator" "0" "$(grep -c -- '--operator' "$kaizen/calls.log" || true)"
 check "a good night notifies nobody" "no" "$([ -e "$tmp/notify.log" ] && echo yes || echo no)"
+check "the collection alone has its turn before the conversation loader" "collect" "$(cat "$kaizen/turns.log")"
+check "with no loader there, its password is not read" "no" "$([ -e "$tmp/bao.log" ] && echo yes || echo no)"
+
+# The collection fails: its step has the status that the stage ended with, and the run goes on
+check "a failed collection ends the night failed" failed "$(dagu_run "$kaizen" no-collection "session-summaries verdicts" collect 1)"
+check "and the stages that do not need it run" \
+    "code:succeeded start:succeeded collect:failed heads:succeeded news_feed:succeeded listing:succeeded session_summaries:skipped verdicts:skipped brief:failed" \
+    "$(steps no-collection)"
 
 # heads fails: the stages that need it are skipped, the rest go on, and the last step runs and fails the run
 check "a failed stage ends the night failed" failed "$(dagu_run "$kaizen" bad-night "listing session-summaries verdicts" heads 1)"

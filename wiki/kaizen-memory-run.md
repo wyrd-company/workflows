@@ -19,6 +19,8 @@ The stages are the kaizen repository's code. Each step of this workflow runs `ru
 
 A stage runs only when the stages it needs ended done; otherwise it is skipped, and the run goes on. Every stage step continues when it fails, so the last step, `brief`, always runs: it posts the brief, marked failed when a stage failed, naming the stage and this Dagu run, and fails when a stage failed or the brief or the record's backup did not land. The run then ends failed, and the failure handler sends a notification with `notify-send`, naming the Dagu run.
 
+The `collect` step takes turns with the [conversation loader](conversation-loader.md) and with `kaizen-collect`: a loader run stops for it, and it waits up to an hour for another collection.
+
 ## When it runs
 
 Not scheduled: it is started by hand.
@@ -44,4 +46,4 @@ By default it runs `main` of the kaizen repository in the run's own clone, `/wor
 tests/kaizen-memory-run/run.sh
 ```
 
-It runs this workflow in Dagu with a stand-in for `run/run.py` and for `notify-send`: the stages' order, a stage skipped when one it needs failed, the last step running after a failure and failing the run, the failure notice naming the run, and a checkout the code step refuses.
+It runs this workflow in Dagu with a stand-in for `run/run.py` and for `notify-send`: the stages' order, a stage skipped when one it needs failed, the last step running after a failure and failing the run, the failure notice naming the run, the collection alone having its turn before the conversation loader, and a checkout the code step refuses.
