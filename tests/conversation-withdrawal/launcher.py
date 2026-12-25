@@ -26,8 +26,8 @@ COMMAND = ROOT / "bin" / "conversation-withdrawal"
 VALUE = "made up Orchard/9$ value"
 
 # Dagu keeps each run as a file with its state. $DIE names a command, and whether the launcher dies before Dagu acts on it or
-# after it. $ANSWER is what `enqueue` does: with `late` the run comes to its end before the answer, and with `stopped` it is
-# stopped before. $SILENT is how many times `status` fails first. With $ENDS a run is done, by the real step, when the
+# after it. $ANSWER is what `enqueue` does: with `late` the run comes to its end before the answer, with `unheard` it does and
+# its notification fails, and with `stopped` it is stopped before. $SILENT is how many times `status` fails first. With $ENDS a run is done, by the real step, when the
 # launcher waits for it.
 DAGU = """#!/usr/bin/python3 -I
 import json, os, pathlib, signal, subprocess, sys
@@ -44,10 +44,11 @@ if command in ("enqueue", "retry"):
     answer = os.environ.get("ANSWER", "yes")
     if answer != "refused":
         run.write_text("queued")
-    if answer in ("late", "stopped"):
-        for done in ("run", "tell") if answer == "late" else ("tell",):
+    ends = {"late": ("run", "tell"), "unheard": ("run",), "stopped": ("tell",)}.get(answer)
+    if ends:
+        for done in ends:
             subprocess.run([os.environ["COMMAND"], done], env={**os.environ, "DAG_RUN_ID": run.name}, stderr=subprocess.DEVNULL)
-        run.write_text("failed" if answer == "late" else "aborted")
+        run.write_text("aborted" if answer == "stopped" else "failed")
         answer = "yes"
     die("after")
     sys.exit(answer != "yes")
@@ -194,14 +195,15 @@ class Launching(LauncherTest):
 
     def test_a_run_that_waits_no_longer_gets_no_file(self):
         """It gave up, or was stopped, before the launcher heard that Dagu has it. The launcher goes on, or dies at any step."""
-        for answer in ("late", "stopped"):
+        for answer in ("late", "unheard", "stopped"):
             for die in (None, "after enqueue", "before stop", "after stop"):
                 with self.subTest(answer=answer, die=die):
                     self.doCleanups()
                     self.setUp()
                     done = self.command(ANSWER=answer, **({"DIE": die} if die else {}))
                     self.assertEqual(self.files(), [])
-                    self.assertIn("It holds no value. Give the value again", (self.folder / "told").read_text())
+                    if answer != "unheard":
+                        self.assertIn("It holds no value. Give the value again", (self.folder / "told").read_text())
                     self.assertEqual(self.command("waiting").stdout, "No request holds a value.\n")
                     if die == "after enqueue":
                         continue
