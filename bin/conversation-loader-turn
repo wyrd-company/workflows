@@ -145,10 +145,10 @@ def signal_loader(number):
 
 
 def take_from_loader(lock):
-    """Whether the lock is ours. A loader run that does not leave in time is killed."""
+    """Whether the lock is ours. A loader run that does not leave in time is killed. Any other process that has it is not."""
     if take(lock, LOADER_LEAVES):
         return True
-    say(f"the loader did not stop within {LOADER_LEAVES} seconds, so it is killed")
+    say(f"the lock is still held after {LOADER_LEAVES} seconds, so a loader run that has it is killed")
     signal_loader(signal.SIGKILL)
     return take(lock, GRACE)
 
@@ -242,7 +242,7 @@ def collection(command):
     locks = []
     try:
         locks = [lock("collection"), lock("work")]
-        if not take(locks[0]):
+        if not take(locks[0], 1):           # a loader that looks at the lock has it for a moment
             say("another collection is under way, so this one waits for it")
             if not take(locks[0], OTHER_COLLECTION):
                 say(f"the other collection did not end within {OTHER_COLLECTION} seconds. This one goes ahead beside it")

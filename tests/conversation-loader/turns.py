@@ -294,14 +294,14 @@ class LoaderThatStays(Turns):
         loader.wait()
         self.assertTrue(self.steps())
         self.assertEqual(self.ended(self.start("loader")), (0, "nothing done: a collection or another run has its turn"))
-        self.collected(self.collection(), "the loader did not stop within 7 seconds, so it is killed")
+        self.collected(self.collection(), "the lock is still held after 7 seconds, so a loader run that has it is killed")
         self.assertEqual((self.steps(), self.session()), ([], None))
 
     def test_so_is_one_that_hangs_as_a_whole(self):
         loader = self.loader(self.IGNORES)
         self.until(self.statement_runs)
         os.kill(loader.pid, signal.SIGSTOP)
-        self.collected(self.collection(), "the loader did not stop within 7 seconds, so it is killed")
+        self.collected(self.collection(), "the lock is still held after 7 seconds, so a loader run that has it is killed")
         self.assertEqual((self.ended(loader)[0], self.steps()), (-signal.SIGKILL, []))
 
 
@@ -345,6 +345,17 @@ class LeftOnTheServer(Turns):
         (self.state / "session").write_text("made-up")
         self.collected(self.collection())
         self.assertIsNone(self.session())
+
+    def test_a_statement_outlives_its_session(self):
+        """The view of the store tells of it, also when the server has no such session any more."""
+        self.state.mkdir()
+        (self.state / "session").write_text("made-up")
+        running = subprocess.Popen(["curl", "-s", "-A", "conversation-loader", "-H", "X-ClickHouse-User: conversations_writer", "--data", "SELECT sleep(3)",
+                                    f"http://127.0.0.1:{self.server.http_port}/"], stdout=subprocess.DEVNULL)
+        self.addCleanup(running.wait)
+        self.until(self.statement_runs)
+        began = time.time()
+        self.assertGreater(self.collected(self.collection()) - began, 1.5)
 
     def test_nothing_is_asked_when_no_loader_was_there(self):
         self.collected(self.collection())
@@ -422,7 +433,7 @@ class Withdrawals(Turns):
         self.until(self.statement_runs)
         os.kill(loader.pid, signal.SIGSTOP)
         withdrawal = self.start("withdrawal", "echo", "withdrawn")
-        self.assertEqual((self.ended(withdrawal), withdrawal.printed), ((0, "the loader did not stop within 7 seconds, so it is killed"), "withdrawn\n"))
+        self.assertEqual((self.ended(withdrawal), withdrawal.printed), ((0, "the lock is still held after 7 seconds, so a loader run that has it is killed"), "withdrawn\n"))
         self.assertEqual(self.steps(), [])
 
     def test_it_does_not_begin_without_the_lock(self):
