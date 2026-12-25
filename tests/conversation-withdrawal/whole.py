@@ -25,7 +25,7 @@ import publishing  # noqa: E402
 from publishing import asked  # noqa: E402
 
 DAGU = shutil.which("dagu")
-WORD = f"Orchard{uuid.uuid4().hex}"        # each value has it, and nothing else on this machine does
+WORD = f"orchard{uuid.uuid4().hex}"        # each value has it, and nothing else on this machine does. Dagu writes some things in lower case
 LOADER = """queue: conversation-store
 steps:
   - run: exec flock "$CONVERSATION_STORE_STATE/numbers.lock" sleep 300
