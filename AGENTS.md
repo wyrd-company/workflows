@@ -3,7 +3,7 @@ This folder is the `main` checkout of the `workflows` repository.
 
 Its purpose is to provide sub-dags, scripts, and skills for re-usable workflows/patterns.
 
-`/workflows/main` is read-only in every workspace. When you are already in the repository project that owns `workflows` (`/workspace/<project>/workflows`), create a worktree branch from `origin/main` in that repository folder, complete the standard review cycle, and leave the merge to the operator. From any other workspace (or from `/workflows/local`), open a top-level thread in the workspace and T3 project that owns `workflows` instead of creating a worktree here (see the `executing` skill's `other-workspaces` reference).
+`/workflows/main` is read-only in every workspace. When you are already in the repository project that owns `workflows` (`/workspace/<project>/workflows`), create a worktree branch from `origin/main` in that repository folder, complete the standard review cycle, and leave the merge to the operator. From any other project in the owning workspace (including `/workflows/local`), check local `t3_project_list` for the active `/workspace/<project>/workflows` repository project and open a top-level thread there via `t3_thread_launch` (`workspaceStrategy: { "type": "root" }`, omitting `delegatedFrom`). From any other workspace, follow the `executing` skill's `other-workspaces` reference to find the owning workspace's T3 project and open a top-level thread there instead of creating a worktree here.
 
 ```tree
 .
