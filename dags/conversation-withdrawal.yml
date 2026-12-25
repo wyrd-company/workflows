@@ -1,0 +1,31 @@
+# Withdraws a leaked value from the conversation store. Do not start it here: `conversation-withdrawal`, in `bin/`, takes
+# the value, hands it to this workflow in a private file and enqueues the run. Dagu knows only the id of the run, which is
+# the name of that file. A run without a file changes nothing and fails. The withdrawal is the kaizen repository's code, in
+# `conversations/loader/withdraw.py`. See wiki/conversation-withdrawal.md.
+description: Hide every conversation that shows a leaked value, and cut the value from them
+
+params:
+  # The kaizen checkout whose code runs, as it is
+  - KAIZEN: /workspace/kaizen/kaizen/main
+
+# Shared with the loader: one run at a time of all the workflows that name it
+queue: conversation-store
+# Every request has a run of its own
+overlap_policy: all
+timeout_sec: 7200
+max_clean_up_time_sec: 60
+
+env:
+  # Dagu gives steps only the variables it sets. The store's password comes from OpenBao through the Wyrwood socket.
+  - BAO_ADDR: ${BAO_ADDR}
+
+steps:
+  # Keeps the loader away until the withdrawal has ended. The step reads KAIZEN and DAG_RUN_ID from its environment.
+  - id: withdraw
+    run: conversation-loader-turn withdrawal conversation-withdrawal run
+
+handler_on:
+  failure:
+    run: conversation-withdrawal tell
+  abort:
+    run: conversation-withdrawal tell
