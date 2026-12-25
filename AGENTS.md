@@ -3,12 +3,12 @@ This folder is the `main` checkout of the `workflows` repository.
 
 Its purpose is to provide sub-dags, scripts, and skills for re-usable workflows/patterns.
 
-To suggest/request changes, create a worktree branch from `origin/main` and submit a GitHub PR. Perform the standard review cycle, and then once it is ready ask the user to merge the changes into `main` so all workspaces can benefit from shared improvements/patterns.
+This checkout is read only in workspaces that do not own the `workflows` repository. To change shared workflows on `main`, open a top-level thread in the workspace and T3 project that owns `workflows` (see the `executing` skill's `other-workspaces` reference) instead of creating a worktree here.
 
 ```tree
 .
 ../local/             # Local dags, scripts, tests, etc
-../worktrees/main/    # Worktree for suggesting changes to `main`. Use semantic branch/worktree names.
+../worktrees/local/   # Worktrees for changes to this workspace's local workflows branch
 ├── bin/              # Re-usable scripts called by dags, on the Dagu PATH
 │   └── workspace-standard # Install standard workflows and inspect their status
 ├── docs/             # Design documents: technical designs, decisions, spikes
