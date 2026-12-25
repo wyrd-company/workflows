@@ -14,7 +14,7 @@ import subprocess
 import time
 import unittest
 
-from turns import KAIZEN, ROOT, SLOW, Turns
+from turns import KAIZEN, ROOT, SLOW, LoaderThatStays, Turns
 from made_up import XOLOTL_SQL, exchange, said
 
 DAG = ROOT / "dags" / "conversation-loader.yml"
@@ -102,20 +102,25 @@ class Stops(Workflow):
         self.addCleanup(process.kill)
         return process
 
-    def test_a_run_that_dagu_kills_at_its_limit_is_told(self):
+    def test_a_run_that_dagu_kills_at_its_limit_is_told_also_when_the_loader_stays(self):
+        """Dagu kills conversation-loader-turn alone. The loader ignores that it is asked to stop, and no other starts beside it."""
         text, count = re.subn(r"timeout_sec: 23400", "timeout_sec: 4", DAG.read_text())
         self.assertEqual(count, 1)
         self.write(self.dag, text)
+        base = self.dagu_home / "base.yaml"
+        base.write_text(base.read_text().replace(json.dumps(SLOW), json.dumps(LoaderThatStays.IGNORES)))
         started = self.start_in_background("long")
         started.wait(timeout=30)
         self.assertEqual(self.status("long"), "Failed")
+        self.assertTrue(self.steps())
+        self.assertEqual(self.ended(self.loader()), (0, "nothing done: a collection or another run has its turn"))
         self.assertIn("it ran into its time limit, or ended without a report", self.messages()[0])
 
 
 class Queue(Workflow):
     def test_a_withdrawal_in_the_queue_waits_for_the_loader(self):
         other = self.folder / "dags" / "withdrawal.yml"
-        self.write(other, f"queue: conversation-store\nsteps:\n  - run: conversation-loader-turn withdrawal sh -c 'date +%s.%N >> {self.trace}'\n")
+        self.write(other, f"queue: conversation-store\nsteps:\n  - run: conversation-loader-turn withdrawal sh -c 'date +%s.%N > {self.trace}.new && mv {self.trace}.new {self.trace}'\n")
         self.scheduler()
         self.dagu("enqueue", "--run-id", "load", f"KAIZEN={self.made_up}")
         self.dagu("enqueue", "--run-id", "withdraw", dag=other)

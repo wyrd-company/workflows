@@ -6,11 +6,13 @@ conversation-loader-turn runs as it is, but for its waits, which are shorter. Wh
 repository's loader or MADE_UP, which is that loader with other work in place of its first stage, so that a test decides
 what is under way on the server. `bao` is a stand-in, and every address is the local server's.
 """
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
 import re
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -59,10 +61,66 @@ print("collected")
 '''
 
 
+# A withdrawal that does what $WORK says, with a connection to the server that $CLICKHOUSE_SESSION and the others name.
+WITHDRAWAL = f'''
+import os, sys, time
+sys.path.insert(0, {str(KAIZEN / "conversations" / "loader")!r})
+import clickhouse as ch
+db = ch.from_environment()
+exec(os.environ["WORK"])
+'''
+
+
+class Relay:
+    """Stands between a turn and the server, and holds the requests that contain `marker`: before the server has them, as when
+    they are on their way, or the answers to them. It has a request whole before it passes it on, so the server gets it also
+    when the one who sent it is gone."""
+
+    def __init__(self, port, marker, answers=False):
+        self.port, self.marker, self.answers = port, marker, answers
+        self.came, self.go, self.status = threading.Event(), threading.Event(), None
+        self.door = socket.create_server(("127.0.0.1", 0))
+        self.url = f"http://127.0.0.1:{self.door.getsockname()[1]}"
+        threading.Thread(target=self.listen, daemon=True).start()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.go.set()
+        self.door.close()
+
+    def listen(self):
+        with suppress(OSError):
+            while True:
+                threading.Thread(target=self.pass_on, args=(self.door.accept()[0],), daemon=True).start()
+
+    def pass_on(self, client):
+        with client, client.makefile("rb") as given:
+            head = b""
+            while not head.endswith(b"\r\n\r\n"):
+                head += given.readline()
+            request = head + given.read(int(re.search(rb"(?i)content-length: (\d+)", head)[1]))
+            held = self.marker in request
+            if held and not self.answers:
+                self.came.set()
+                self.go.wait()
+            with socket.create_connection(("127.0.0.1", self.port)) as server:
+                server.sendall(request)
+                answer = b"".join(iter(lambda: server.recv(65536), b""))
+            if held and self.answers:
+                self.came.set()
+                self.go.wait()
+            if held:
+                self.status = int(answer.split()[1]), b"SESSION_NOT_FOUND" in answer
+            with suppress(OSError):         # the client can be gone
+                client.sendall(answer)
+
+
 class Turns(unittest.TestCase):
     """One server for a class. Each test has a state folder of its own."""
     store = staticmethod(conversation_store)
-    waits = {}
+    waits, changes = {}, {}         # other waits than SHORTER, and other changes of the script
 
     @classmethod
     def setUpClass(cls):
@@ -72,6 +130,9 @@ class Turns(unittest.TestCase):
         for name, seconds in {**SHORTER, **cls.waits}.items():
             script, count = re.subn(rf"(?m)^{name} = [\d._]+ ", f"{name} = {seconds} ", script)
             assert count == 1, name
+        for old, new in cls.changes.items():
+            assert script.count(old) == 1, old
+            script = script.replace(old, new)
         cls.write(cls.shared / "bin" / "conversation-loader-turn", script)
         # What it runs, by name: the passwords are made up.
         cls.write(cls.shared / "bin" / "bao", '#!/bin/sh\necho "$*" >> "$CONVERSATION_STORE_STATE/../bao.log"\n[ -z "$NO_PASSWORD" ] && echo made-up\n')
@@ -79,6 +140,7 @@ class Turns(unittest.TestCase):
         cls.write(cls.made_up / "conversations" / "loader" / "load.py", MADE_UP.format(loader=str(KAIZEN / "conversations" / "loader")))
         (cls.made_up / "conversations" / "scanner").symlink_to(KAIZEN / "conversations" / "scanner")
         cls.write(cls.shared / "collection.py", COLLECTION.format())
+        cls.write(cls.shared / "withdrawal.py", WITHDRAWAL)
 
     @staticmethod
     def write(path, text):
@@ -100,20 +162,26 @@ class Turns(unittest.TestCase):
             "CLICKHOUSE_URL": f"http://127.0.0.1:{self.server.http_port}", "DAG_RUN_ID": "made-up-run", "KAIZEN": str(self.made_up), **environment})
 
         def end():
-            if process.poll() is None:
-                os.killpg(process.pid, signal.SIGCONT)
-                os.killpg(process.pid, signal.SIGKILL)
-            process.communicate()
+            """All that was started, before the pipes are read to their end: whoever is left could keep them open."""
+            for number in (signal.SIGCONT, signal.SIGKILL):
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, number)
+            self.end_steps()
+            with suppress(subprocess.TimeoutExpired):
+                process.communicate(timeout=10)
         self.addCleanup(end)
         return process
 
     def loader(self, work="pass", **environment):
-        self.addCleanup(self.end_steps)
         return self.start("loader", WORK=textwrap.dedent(work), **environment)
+
+    def withdrawal(self, work="pass", **environment):
+        return self.start("withdrawal", sys.executable, self.shared / "withdrawal.py", WORK=textwrap.dedent(work), **environment)
 
     def end_steps(self):
         for process in self.steps():
-            os.kill(process, signal.SIGKILL)
+            with suppress(ProcessLookupError):
+                os.kill(process, signal.SIGKILL)
 
     def steps(self):
         """The processes of the loader that conversation-loader-turn started."""
@@ -168,9 +236,13 @@ class Turns(unittest.TestCase):
     def statement_runs(self):
         return int(self.sql("SELECT count() FROM system.processes WHERE http_user_agent = 'conversation-loader' AND startsWith(query, 'SELECT sleep')"))
 
-    def session(self):
+    def is_free(self, lock):
+        """Whether nobody has this lock."""
+        return subprocess.run(["flock", "--nonblock", self.state / f"{lock}.lock", "true"]).returncode == 0
+
+    def session(self, of="loader-session"):
         try:
-            return (self.state / "session").read_text()
+            return (self.state / of).read_text()
         except FileNotFoundError:
             return None
 
@@ -216,11 +288,9 @@ class CollectionAndLoader(Turns):
 
     def test_a_collection_does_not_wait_for_a_loader_between_statements(self):
         """As while it scans texts, or waits for embeddings."""
-        loader = self.loader('db.execute("SELECT 1"); print("ready", file=sys.stderr, flush=True); time.sleep(30)')
-        self.until(self.session)
-        for line in loader.stderr:
-            if "ready" in line:
-                break
+        ready = self.folder / "ready"
+        loader = self.loader(f'db.execute("SELECT 1"); open({str(ready)!r}, "w").close(); time.sleep(30)')
+        self.until(ready.exists)
         began = time.time()
         self.assertLess(self.collected(self.collection()) - began, 3)
         self.assertEqual(self.ended(loader)[0], 0)
@@ -305,6 +375,21 @@ class LoaderThatStays(Turns):
         self.assertEqual((self.ended(loader)[0], self.steps()), (-signal.SIGKILL, []))
 
 
+class LoaderThatCannotBeEnded(Turns):
+    """As one that hangs in the kernel. Here the script sends no SIGKILL, and the loader ignores SIGTERM."""
+    changes = {"for number in (signal.SIGTERM, signal.SIGKILL):": "for number in (signal.SIGTERM,):"}
+
+    def test_the_run_fails_and_no_other_begins(self):
+        loader = self.loader(LoaderThatStays.IGNORES)
+        self.until(self.statement_runs)
+        loader.terminate()
+        code, said = self.ended(loader, 20)
+        why = "the loader was killed and has not ended. No other run starts beside it"
+        self.assertEqual((code, said.splitlines()[-1], self.last()["outcome"], self.last()["why"]), (1, f"failed: {why}", "failed", why))
+        self.assertTrue(self.steps())
+        self.assertEqual(self.ended(self.loader()), (0, "nothing done: a collection or another run has its turn"))
+
+
 class TimeLimit(Turns):
     waits = {"RUN_ENDS": 4}
 
@@ -342,14 +427,14 @@ class LeftOnTheServer(Turns):
     def test_a_session_that_is_gone_is_no_hindrance(self):
         """After the server was restarted, and after a run that was killed before it opened its session."""
         self.state.mkdir()
-        (self.state / "session").write_text("made-up")
+        (self.state / "loader-session").write_text("made-up")
         self.collected(self.collection())
         self.assertIsNone(self.session())
 
     def test_a_statement_outlives_its_session(self):
         """The view of the store tells of it, also when the server has no such session any more."""
         self.state.mkdir()
-        (self.state / "session").write_text("made-up")
+        (self.state / "loader-session").write_text("made-up")
         running = subprocess.Popen(["curl", "-s", "-A", "conversation-loader", "-H", "X-ClickHouse-User: conversations_writer", "--data", "SELECT sleep(3)",
                                     f"http://127.0.0.1:{self.server.http_port}/"], stdout=subprocess.DEVNULL)
         self.addCleanup(running.wait)
@@ -363,15 +448,68 @@ class LeftOnTheServer(Turns):
 
 
 class NeverDone(Turns):
-    """A statement that outlasts what a collection waits for."""
+    """A statement that outlasts what is waited for."""
+
+    def setUp(self):
+        super().setUp()
+        self.killed('db.execute("SELECT sleepEachRow(1) FROM numbers(60) SETTINGS max_block_size = 1")')
+        self.addCleanup(self.sql, "KILL QUERY WHERE http_user_agent = 'conversation-loader' SYNC")
+
+    def test_neither_a_withdrawal_nor_a_loader_begins(self):
+        """They take no number while the last run can still write, and say why."""
+        why = "after 8 seconds, it is not certain that no statement runs any more in the loader-session"
+        runs = self.sql("SELECT count() FROM conversations_work.runs")
+        marker = self.folder / "marker"
+        self.assertEqual(self.ended(self.start("withdrawal", "touch", marker)), (1, f"{why}. The withdrawal has not begun, and nothing was written"))
+        code, said = self.ended(self.loader())
+        self.assertEqual((code, said.splitlines()[-1], self.last()["steps"]), (1, f"failed: {why}", {}))
+        self.assertEqual((marker.exists(), self.sql("SELECT count() FROM conversations_work.runs")), (False, runs))
+        self.assertTrue(self.session())
 
     def test_a_collection_waits_for_a_statement_no_longer_than_its_limit(self):
-        self.killed('db.execute("SELECT sleepEachRow(1) FROM numbers(20) SETTINGS max_block_size = 1")')
         code, said = self.ended(collection := self.collection())
         self.assertEqual((code, collection.printed), (0, "collected\n"))
         self.assertEqual(said, "the collection goes ahead, though the loader's last run may have left work on the server: "
-                         "after 8 seconds, a statement of the last loader run still runs in its session")
+                         "after 8 seconds, it is not certain that no statement runs any more in the loader-session")
         self.assertTrue(self.session())         # so the next turn looks again
+
+
+class OnItsWay(Turns):
+    """A write of a run that was killed, which the server gets only once the next run is at work. Both kinds write a run number."""
+
+    def test_it_is_refused_whoever_comes_next(self):
+        for first in ("loader", "withdrawal"):
+            for second in ("loader", "withdrawal"):
+                with self.subTest(first=first, second=second), Relay(self.server.http_port, b"INSERT+INTO+conversations_work.runs") as relay:
+                    work = "" if first == "loader" else 'db.insert("conversations_work.runs", ("number",), [ch.uint64(990_000)])'
+                    held = getattr(self, first)(work, CLICKHOUSE_URL=relay.url, CLICKHOUSE_USER="conversations_writer")
+                    self.until(relay.came.is_set)
+                    os.killpg(held.pid, signal.SIGKILL)
+                    self.end_steps()
+                    held.wait()
+                    at_work = self.folder / f"at-work-{first}-{second}"
+                    following = getattr(self, second)(f"open({str(at_work)!r}, 'w').close(); time.sleep(3)", CLICKHOUSE_USER="conversations_writer")
+                    self.until(at_work.exists)
+                    before = self.sql("SELECT count() FROM conversations_work.runs")
+                    relay.go.set()
+                    self.until(lambda: relay.status)
+                    self.assertEqual((relay.status, self.sql("SELECT count() FROM conversations_work.runs")), ((500, True), before))
+                    self.assertEqual(self.ended(following)[0], 0)
+
+
+class SlowAnswers(Turns):
+    def test_a_collection_goes_ahead_when_its_time_is_over_and_says_so(self):
+        """The server answers after 11 seconds, where 8 are left for all of its answers."""
+        self.killed("db.execute('SELECT sleep(0.5)')")
+        with Relay(self.server.http_port, b"close_session=1", answers=True) as relay:
+            timer = threading.Timer(11, relay.go.set)
+            timer.start()
+            self.addCleanup(timer.cancel)
+            began = time.time()
+            collection = self.start("collection", "date", "+%s.%N", CLICKHOUSE_URL=relay.url)
+            code, said = self.ended(collection)
+        self.assertLess(float(collection.printed) - began, 9.5)
+        self.assertEqual((code, said), (0, "the collection goes ahead, though the loader's last run may have left work on the server: after 8 seconds, ClickHouse cannot be reached: TimeoutError"))
 
 
 class Deletes(Turns):
@@ -380,7 +518,7 @@ class Deletes(Turns):
         self.sql("TRUNCATE TABLE conversations_work.records")
         self.sql("INSERT INTO conversations_work.records (id, session) VALUES ('a', 'made up'), ('b', 'made up')")
         self.state.mkdir()
-        (self.state / "session").write_text("made-up")      # as a run that was killed leaves it
+        (self.state / "loader-session").write_text("made-up")      # as a run that was killed leaves it
         self.addCleanup(self.sql, "KILL MUTATION WHERE database = 'conversations_work' SYNC")
 
     def fail_a_delete(self):
@@ -412,7 +550,7 @@ class Deletes(Turns):
         self.sql("ALTER TABLE conversations_work.items DELETE WHERE item_hash = 'a'")
         code, said = self.ended(collection := self.collection())
         self.assertEqual((code, collection.printed), (0, "collected\n"))        # and no longer than its limit
-        self.assertEqual(said, "the collection goes ahead, though the loader's last run may have left work on the server: after 8 seconds, a delete in the conversation store still runs")
+        self.assertEqual(said, "the collection goes ahead, though the loader's last run may have left work on the server: after 8 seconds, it is not certain that no delete in the conversation store is left")
 
 
 class Withdrawals(Turns):
@@ -455,6 +593,65 @@ class Withdrawals(Turns):
         self.collected(collection)
 
 
+class SessionsOfWithdrawals(Turns):
+    """What a withdrawal sends may arrive when it is gone. No later run may take a number while that can still take effect."""
+    RECORDED = "withdrawal-session"
+
+    def begun(self, command="sleep 30"):
+        """A withdrawal that is under way, with its session."""
+        marker = self.folder / f"marker-{time.monotonic_ns()}"
+        process = self.start("withdrawal", "sh", "-c", f"echo began > {marker}; {command}")
+        self.until(marker.exists)
+        return process, self.session(self.RECORDED)
+
+    def kill(self, process):
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+
+    def test_its_command_has_the_session_which_is_closed_when_it_ends(self):
+        for status in (0, 3):
+            with self.subTest(status=status):
+                withdrawal, session = self.begun(f'echo "$CLICKHOUSE_URL $CLICKHOUSE_USER $CLICKHOUSE_PASSWORD $CLICKHOUSE_SESSION"; sleep 1; exit {status}')
+                self.assertFalse(self.is_refused(session))
+                self.assertEqual(self.ended(withdrawal), (status, ""))
+                self.assertEqual(withdrawal.printed, f"http://127.0.0.1:{self.server.http_port} conversations_writer made-up {session}\n")
+                self.assertEqual((self.session(self.RECORDED), self.is_refused(session)), (None, True))
+
+    def test_the_next_run_closes_the_session_of_one_that_was_killed(self):
+        for name, next_run in (("loader", self.loader), ("withdrawal", lambda: self.start("withdrawal", "true"))):
+            with self.subTest(next=name):
+                withdrawal, session = self.begun()
+                self.kill(withdrawal)
+                self.assertEqual((self.session(self.RECORDED), self.is_refused(session)), (session, False))
+                self.assertEqual(self.ended(next_run())[0], 0)
+                self.assertEqual((self.session(self.RECORDED), self.is_refused(session)), (None, True))
+
+    def test_the_next_run_waits_for_a_statement_that_the_server_has_begun(self):
+        slow = f'curl -s "$CLICKHOUSE_URL/?session_id=$CLICKHOUSE_SESSION&session_check=1" -H "X-ClickHouse-User: $CLICKHOUSE_USER" -A made-up-slow -d "SELECT sleep(3)"'
+        def runs():
+            return int(self.sql("SELECT count() FROM system.processes WHERE http_user_agent = 'made-up-slow'"))
+        for next_run in (lambda: self.loader("open(os.environ['MARKER'], 'w').close()", MARKER=str(self.folder / "came")), lambda: self.start("withdrawal", "touch", self.folder / "came")):
+            (self.folder / "came").unlink(missing_ok=True)
+            withdrawal, _ = self.begun(slow)
+            self.until(runs)
+            self.kill(withdrawal)
+            following = next_run()
+            time.sleep(0.5)
+            self.assertEqual((runs(), (self.folder / "came").exists()), (1, False))
+            self.until((self.folder / "came").exists)
+            self.assertEqual(runs(), 0)
+            self.assertEqual(self.ended(following)[0], 0)
+
+    def test_a_collection_leaves_it_alone(self):
+        """It closes the session of a loader that was killed, and the withdrawal beside it goes on."""
+        loaders = self.killed(SLOW)
+        withdrawal, session = self.begun()
+        self.collected(self.collection())
+        self.assertEqual((self.session(), self.is_refused(loaders)), (None, True))
+        self.assertEqual((self.session(self.RECORDED), self.is_refused(session)), (session, False))
+        self.assertIsNone(withdrawal.poll())
+
+
 class TheCommand(Turns):
     """A collection and a withdrawal end as their command does."""
 
@@ -485,6 +682,30 @@ class TheCommand(Turns):
         self.last_run.unlink()
         self.assertEqual(self.ended(self.loader())[0], 0)
         self.assertEqual(self.last()["outcome"], "finished")
+
+    def test_the_command_keeps_the_locks_when_the_script_is_killed_alone(self):
+        for turn, held in (("collection", ("collection", "work")), ("withdrawal", ("numbers",))):
+            with self.subTest(turn=turn):
+                process = self.start(turn, "sh", "-c", "echo $$; exec sleep 6")
+                command = int(process.stdout.readline())
+                process.kill()
+                process.wait()
+                os.kill(command, 0)         # it is there
+                self.assertEqual([self.is_free(lock) for lock in held], [False] * len(held))
+                self.assertIn("nothing done: ", self.ended(self.loader())[1])
+                os.kill(command, signal.SIGKILL)
+                for lock in held:
+                    self.until(lambda: self.is_free(lock))
+
+    def test_one_that_was_left_alone_holds_up_the_next_collection_no_longer_than_any_other(self):
+        first = self.start("collection", "sh", "-c", "echo $$; exec sleep 60")
+        command = int(first.stdout.readline())
+        first.kill()
+        first.wait()
+        began = time.time()
+        self.assertEqual((self.ended(second := self.start("collection", "echo", "collected"))[0], second.printed), (0, "collected\n"))
+        self.assertLess(time.time() - began, 15)        # OTHER_COLLECTION, LOADER_LEAVES and GRACE
+        os.kill(command, 0)
 
     def test_collections_take_turns(self):
         first = self.start("collection", "sh", "-c", "echo ready; sleep 1.5; date +%s%N")

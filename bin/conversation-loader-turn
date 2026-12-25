@@ -5,7 +5,8 @@
     conversation-loader-turn collection COMMAND...   run a collection, with the loader kept away
     conversation-loader-turn withdrawal COMMAND...   run a withdrawal, with the loader kept away
 
-Three lock files say whose turn it is. The kernel lets go of a lock when its process ends, so none is left behind.
+Three lock files say whose turn it is. The kernel lets go of a lock when the last process that has it ends, so none is left
+behind. What does the work has the lock too, so it keeps it when this script is killed alone.
 
     work.lock         one loader run or one collection
     collection.lock   a collection waits or works: no loader run starts, and one that is under way stops
@@ -15,9 +16,15 @@ A loader run that does not stop when it is asked is killed. A withdrawal does no
 collection never misses its night because of the loader: it waits for a limited time, and then goes ahead and says so.
 
 A loader that is gone can have left work on the server: a statement that runs or is still on its way, or a delete. So a
-run does everything in one ClickHouse session, and writes the session's id to the file `session` before it opens it.
+run does everything in one ClickHouse session, and writes its id to the file `loader-session` before it opens it.
 Whoever has the next turn closes that session, after which the server refuses what is still on its way, and waits until
 the statement and the deletes that are under way have ended. Nothing is asked of the server when no id is recorded.
+
+A withdrawal has a session as well, in the file `withdrawal-session`. Before a loader or a withdrawal takes a run number, the
+sessions of the last loader run and of the last withdrawal are closed, so that nothing either sent takes effect any more. If
+the server does not confirm that, the run ends without a number. A collection takes none, and can run beside a withdrawal, so
+it leaves that session alone. The command of a withdrawal finds the server, the account and its session in the same variables
+as a step of the loader, and sends every statement in that session.
 
 The files are in $CONVERSATION_STORE_STATE, by default /workspace/.kaizen-data/conversation-store, which outlives a
 restart of the container. `last-run.json` there says how the last loader run ended, and when one last finished.
@@ -57,6 +64,7 @@ OTHER_COLLECTION = 3600     # what a collection waits for another one
 RUN_ENDS = 21_600           # when a loader run is ended. The next one goes on from there
 SESSION_IDLE = 3600         # how long the server keeps a session between two statements: its maximum. The default is 60
 
+LOADER, WITHDRAWAL = "loader-session", "withdrawal-session"     # the files with the id of the last session of each
 SESSION_NOT_FOUND, SESSION_IS_LOCKED = 372, 373
 # What the server answers while the store or its account is missing.
 NOT_SET_UP = {60: "UNKNOWN_TABLE", 81: "UNKNOWN_DATABASE", 194: "REQUIRED_PASSWORD", 497: "ACCESS_DENIED", 516: "AUTHENTICATION_FAILED"}
@@ -103,9 +111,9 @@ def write(name, text):
     os.replace(new.name, STATE / name)
 
 
-def recorded_session():
+def recorded_session(name):
     with suppress(FileNotFoundError):
-        return (STATE / "session").read_text().strip()
+        return (STATE / name).read_text().strip()
 
 
 def lock(name):
@@ -153,20 +161,41 @@ def take_from_loader(lock):
     return take(lock, GRACE)
 
 
-# ---- What the last loader run left on the server
+# ---- What the last run left on the server
 
 class Server:
-    def __init__(self):
+    """The ClickHouse server, and the time that a turn has for it."""
+
+    def __init__(self, seconds, check=lambda: None):
+        self.allow(seconds, check)
         try:
             self.password = subprocess.run(["bao", "kv", "get", "-field=password", SECRET], capture_output=True, text=True, stdin=subprocess.DEVNULL,
                                            check=True, timeout=60).stdout.strip()
         except (OSError, subprocess.SubprocessError):
             raise Failed(f"the password of {USER} cannot be read at {SECRET} in OpenBao. It is not there before the conversation store is set up: see {GUIDE}") from None
 
+    def allow(self, seconds, check=lambda: None):
+        """All that is waited for from now on takes no longer than this together, but for the end of one short request."""
+        self.seconds, self.until, self.check = seconds, time.monotonic() + seconds, check
+
+    def wait(self, is_done, what):
+        """Ask until something is so. `what` is that, and holds when it could not be asked for."""
+        left = f"it is not certain that {what}"
+        while True:
+            self.check()
+            if time.monotonic() >= self.until:
+                raise Failed(f"after {self.seconds} seconds, {left}")
+            try:
+                if is_done():
+                    return
+            except Unreachable as fault:
+                left = str(fault)
+            time.sleep(TICK)
+
     def ask(self, sql, **parameters):
         """The answer of the server. The loader has an agent name of its own, so that these statements are not taken for its."""
         address = urlsplit(URL)
-        connection = (HTTPSConnection if address.scheme == "https" else HTTPConnection)(address.hostname, address.port, timeout=30)
+        connection = (HTTPSConnection if address.scheme == "https" else HTTPConnection)(address.hostname, address.port, timeout=max(1, min(30, self.until - time.monotonic())))
         try:
             connection.request("POST", "/?" + urlencode({"wait_end_of_query": 1, **parameters}), sql.encode(), {
                 "X-ClickHouse-User": USER, "X-ClickHouse-Key": self.password, "User-Agent": "conversation-loader-turn", "Connection": "close"})
@@ -197,37 +226,42 @@ class Server:
                                    "FROM conversations.loader_activity FORMAT JSONCompactEachRow"))
 
 
-def settle(server, seconds, check=lambda: None):
+def open_session(server, name):
+    """Open a ClickHouse session, whose id is recorded before the server has it. Gives the environment of a command that
+    sends its statements in it."""
+    session = uuid4().hex
+    write(name, session)
+    server.ask("SELECT 1", session_id=session, session_timeout=SESSION_IDLE)
+    return {**os.environ, "CLICKHOUSE_URL": URL, "CLICKHOUSE_USER": USER, "CLICKHOUSE_PASSWORD": server.password, "CLICKHOUSE_SESSION": session}
+
+
+def close_session(server, name):
+    """Close the session that is recorded there. When this returns, no statement in it runs, and none begins any more."""
+    session = recorded_session(name)
+    if session:
+        server.wait(lambda: server.has_closed(session), f"no statement runs any more in the {name}")
+
+
+def close_withdrawal(server):
+    close_session(server, WITHDRAWAL)
+    (STATE / WITHDRAWAL).unlink(missing_ok=True)
+
+
+def settle(server):
     """Wait until the server has nothing under way of the last loader run, and give the deletes that failed, each with its
     table and its error. The server tries such a delete again and again, so nobody waits for it."""
-    until = time.monotonic() + seconds
-
-    def wait(is_done, what):
-        while True:
-            check()
-            try:
-                if is_done():
-                    return
-                left = what
-            except Unreachable as fault:
-                left = str(fault)
-            if time.monotonic() >= until:
-                raise Failed(f"after {seconds} seconds, {left}")
-            time.sleep(TICK)
-
     def has_ended():
         nonlocal failing
         _, unfinished, failing = server.activity()
         return unfinished <= len(failing)
 
-    failing, session = [], recorded_session()
-    if session:
-        wait(lambda: server.has_closed(session), "a statement of the last loader run still runs in its session")
-    wait(lambda: server.ask(" UNION ALL ".join(f"SELECT 1 FROM {table} LIMIT 0" for table in TABLES)) == "", "the tables of the store are not loaded")
+    failing = []
+    close_session(server, LOADER)
+    server.wait(lambda: server.ask(" UNION ALL ".join(f"SELECT 1 FROM {table} LIMIT 0" for table in TABLES)) == "", "the tables of the store are loaded")
     # A statement can begin a delete, so the deletes are looked at once no statement runs.
-    wait(lambda: server.activity()[0] == 0, "a statement of the last loader run still runs")
-    wait(has_ended, "a delete in the conversation store still runs")
-    (STATE / "session").unlink(missing_ok=True)
+    server.wait(lambda: server.activity()[0] == 0, "no statement of the last loader run is left")
+    server.wait(has_ended, "no delete in the conversation store is left")
+    (STATE / LOADER).unlink(missing_ok=True)
     return failing
 
 
@@ -248,13 +282,13 @@ def collection(command):
                 say(f"the other collection did not end within {OTHER_COLLECTION} seconds. This one goes ahead beside it")
         if not take_from_loader(locks[1]):
             say("the loader's lock is still held. The collection goes ahead without it")
-        if recorded_session():
-            failing = settle(Server(), SERVER_IS_DONE)
+        if recorded_session(LOADER):
+            failing = settle(Server(SERVER_IS_DONE))
             if failing:
                 say(f"goes ahead past deletes that failed, in {named(failing)}")
     except Exception as fault:
         say(f"the collection goes ahead, though the loader's last run may have left work on the server: {fault if isinstance(fault, Failed) else type(fault).__name__}")
-    return in_turn(command)
+    return in_turn(command, locks)
 
 
 def withdrawal(command):
@@ -262,19 +296,32 @@ def withdrawal(command):
     signal_loader(signal.SIGTERM)
     if not take_from_loader(numbers):
         raise Failed("another process holds the lock of the run numbers and does not end. The withdrawal has not begun, and nothing was written")
-    return in_turn(command)
+    try:
+        server = Server(SERVER_IS_DONE)
+        close_session(server, LOADER)       # its record stays, as a collection has more to wait for than this
+        close_withdrawal(server)
+        environment = open_session(server, WITHDRAWAL)
+    except Failed as why:
+        raise Failed(f"{why}. The withdrawal has not begun, and nothing was written") from None
+    try:
+        return in_turn(command, [numbers], environment)
+    finally:
+        server.allow(WIND_UP)
+        with suppress(Failed):          # the id stays recorded, and the next run closes the session
+            close_withdrawal(server)
 
 
-def in_turn(command):
-    """Run the command to its end, with the locks held. It does not get their files: something that it leaves running, as Git
-    leaves its housekeeping, would keep them."""
+def in_turn(command, locks, environment=None):
+    """Run the command to its end. It has the files of the locks, so it keeps them when this script is killed alone."""
     child, early = None, []
     for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(number, lambda number, _: child.send_signal(number) if child else early.append(number))
-    child = subprocess.Popen(command)
+    child = subprocess.Popen(command, env=environment, pass_fds=[lock.fileno() for lock in locks])
     for number in early:
         child.send_signal(number)
     code = child.wait()
+    for lock in locks:          # also for what the command leaves running, as Git leaves its housekeeping: it has the files as well
+        fcntl.flock(lock, fcntl.LOCK_UN)
     return code if code >= 0 else 128 - code
 
 
@@ -346,14 +393,12 @@ def load(locks, reports, check):
         raise Failed(f"there is no loader in {KAIZEN}. It comes to main when the conversation store goes live")
     commit = subprocess.run(["git", "-C", KAIZEN, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
     say(f"running {KAIZEN} at {commit or 'no commit'}")
-    server = Server()
-    failing = settle(server, SERVER_IS_DONE, check)
+    server = Server(SERVER_IS_DONE, check)
+    close_withdrawal(server)
+    failing = settle(server)
     if failing:
         raise Failed(f"a delete in the conversation store keeps failing, in {named(failing)}. The loader waits until a person has seen to it")
-    session = uuid4().hex
-    write("session", session)
-    server.ask("SELECT 1", session_id=session, session_timeout=SESSION_IDLE)
-    environment = {**os.environ, "CLICKHOUSE_URL": URL, "CLICKHOUSE_USER": USER, "CLICKHOUSE_PASSWORD": server.password, "CLICKHOUSE_SESSION": session}
+    environment = open_session(server, LOADER)
     try:
         for name, command in steps():
             check()
@@ -362,17 +407,20 @@ def load(locks, reports, check):
                 raise Failed(f"the {name} did not finish: {reports[name].get('fault', {}).get('what', 'something stopped it')}")
     except (Stopped, Failed):
         # What ended the run is what counts. The id stays recorded when the server is not done in time.
+        server.allow(WIND_UP)
         with suppress(Failed):
-            settle(server, WIND_UP)
+            settle(server)
         raise
-    settle(server, SERVER_IS_DONE, check)
+    server.allow(SERVER_IS_DONE, check)
+    settle(server)
 
 
 def run(name, command, environment, locks, reports, check):
     """Run a step to its end and keep its report, also when it is stopped. Its processes have the locks' files, so nobody else
-    has a turn while one of them is left."""
-    with tempfile.TemporaryFile() as printed:
-        process = subprocess.Popen(command, env=environment, stdin=subprocess.DEVNULL, stdout=printed, process_group=0,
+    has a turn while one of them is left. They have nothing of what Dagu reads: Dagu takes a run for ended when nobody can
+    write there any more, and a process that cannot be ended would keep the run from failing."""
+    with tempfile.TemporaryFile() as printed, tempfile.TemporaryFile() as said:
+        process = subprocess.Popen(command, env=environment, stdin=subprocess.DEVNULL, stdout=printed, stderr=said, process_group=0,
                                    pass_fds=[lock.fileno() for lock in locks])
 
         def is_left():
@@ -393,6 +441,10 @@ def run(name, command, environment, locks, reports, check):
                 while is_left() and time.monotonic() < until:
                     time.sleep(0.1)
             reports[name] = report(printed, process.returncode)
+            said.seek(0)
+            sys.stderr.write(said.read().decode("utf-8", "replace"))
+            if is_left():
+                raise Failed(f"the {name} was killed and has not ended. No other run starts beside it")
 
 
 def report(printed, status):
