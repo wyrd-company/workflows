@@ -4,8 +4,8 @@ reads and deletes its own and nothing else, and what the operator is told.
 
     tests/conversation-withdrawal/launcher.py
 
-Stand-ins take the place of Dagu, of the kaizen code, of OpenBao and of the notifications, so nothing outside a temporary
-folder is read or written. All values are made up. The whole workflow is checked by whole.py.
+Stand-ins take the place of Dagu, of the kaizen code and of the notifications, so nothing outside a temporary folder is read
+or written. All values are made up. The whole workflow is checked by whole.py.
 """
 from contextlib import suppress
 import json
@@ -15,6 +15,7 @@ import pty
 import signal
 import subprocess
 import tempfile
+import threading
 import unittest
 import uuid
 
@@ -23,7 +24,9 @@ COMMAND = ROOT / "bin" / "conversation-withdrawal"
 VALUE = "made up Orchard/9$ value"
 
 # Dagu keeps each run as a file with its state. $DIE names a command, and whether the launcher dies before Dagu acts on it or
-# after it. $ANSWER is what `enqueue` does. With $ENDS a run is done, by the real step, when the launcher waits for it.
+# after it. $ANSWER is what `enqueue` does: with `late` the run comes to its end before the answer, and with `stopped` it is
+# stopped before. $SILENT is how many times `status` fails first. With $ENDS a run is done, by the real step, when the
+# launcher waits for it.
 DAGU = """#!/usr/bin/python3 -I
 import json, os, pathlib, signal, subprocess, sys
 runs, command, arguments = pathlib.Path(os.environ["RUNS"]), sys.argv[1], sys.argv[2:]
@@ -39,14 +42,20 @@ if command in ("enqueue", "retry"):
     answer = os.environ.get("ANSWER", "yes")
     if answer != "refused":
         run.write_text("queued")
+    if answer in ("late", "stopped"):
+        for done in ("run", "tell") if answer == "late" else ("tell",):
+            subprocess.run([os.environ["COMMAND"], done], env={**os.environ, "DAG_RUN_ID": run.name}, stderr=subprocess.DEVNULL)
+        run.write_text("failed" if answer == "late" else "aborted")
+        answer = "yes"
     die("after")
     sys.exit(answer != "yes")
 if command == "status":
-    if os.environ.get("ANSWER") == "silent":
+    asked = [json.loads(call)[0] for call in open(runs.parent / "calls")].count("status")
+    if asked <= int(os.environ.get("SILENT", "0")):
         sys.exit("Error: made up trouble")
     if not run.exists():
         sys.exit(f"Error: dag-run ID not found: {run.name}")
-    waits = [json.loads(call)[0] for call in open(runs.parent / "calls")][-2] in ("stop", "status")
+    waits = [one for one in (json.loads(call)[0] for call in open(runs.parent / "calls")) if one != "status"][-1] == "stop"
     if run.read_text() == "queued" and "ENDS" in os.environ and waits:
         with open(runs.parent / "printed", "w") as printed, open(runs.parent / "said", "w") as said:
             step = subprocess.run([os.environ["COMMAND"], "run"], env={**os.environ, "DAG_RUN_ID": run.name}, stdout=printed, stderr=said)
@@ -63,6 +72,8 @@ if "--check" in sys.argv:
 with open(pathlib.Path(os.environ["RUNS"]).parent / "withdrawn", "a") as withdrawn:
     print(value, file=withdrawn)
 end = int(os.environ.get("CODE", "0"))
+if end == 2:
+    sys.exit("conversation-loader-turn: made up reason")
 print(json.dumps({"withdrawal": 7, "sessions hidden": 2, **({"fault": {"what": "WithdrawFault: the value is hidden and still on the disk"}} if end else {})}))
 sys.exit(end)
 """
@@ -81,28 +92,28 @@ class LauncherTest(unittest.TestCase):
         for folder in (self.runs, stand_ins, code):
             folder.mkdir(parents=True)
         (code / "withdraw.py").write_text(WITHDRAW)
-        for name, text in {"dagu": DAGU, "uv": UV, "bao": "#!/bin/sh\n[ -z \"$NO_SECRET\" ] && echo made-up\n",
-                           "notify-send": f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {self.folder}/told\n"}.items():
+        # The step and the notification as the workflow calls them, but for the waits, which are short.
+        (code.parent / "conversation-withdrawal").write_text(COMMAND.read_text().replace("FILE_COMES = 30 ", "FILE_COMES = 0.3 ").replace("DAGU_SAYS = 20 ", "DAGU_SAYS = 1 "))
+        (code.parent / "conversation-withdrawal").chmod(0o755)
+        for name, text in {"dagu": DAGU, "uv": UV, "notify-send": f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {self.folder}/told\n"}.items():
             (stand_ins / name).write_text(text)
             (stand_ins / name).chmod(0o755)
-        self.environment = {"PATH": f"{stand_ins}:/usr/bin:/bin", "RUNS": str(self.runs), "COMMAND": str(COMMAND), "KAIZEN": str(self.folder / "kaizen"),
+        self.environment = {"PATH": f"{stand_ins}:/usr/bin:/bin", "RUNS": str(self.runs), "COMMAND": str(code.parent / "conversation-withdrawal"), "KAIZEN": str(self.folder / "kaizen"),
                             "CONVERSATION_STORE_STATE": str(self.folder / "state")}
 
-    def command(self, *arguments, value=VALUE, **environment):
-        done = subprocess.run([COMMAND, *arguments], input=value, capture_output=True, text=True, timeout=60, env={**self.environment, **environment})
+    def command(self, *arguments, value=VALUE, command=COMMAND, **environment):
+        done = subprocess.run([command, *arguments], input=value, capture_output=True, text=True, timeout=60, env={**self.environment, **environment})
         self.assertNotIn("Orchard", done.stdout + done.stderr)
         self.assertNotIn("Traceback", done.stderr)
         return done
 
     def step(self, request, **environment):
-        """The step of the workflow, for this run. The wait for a file is cut short."""
-        text = COMMAND.read_text().replace("FILE_COMES = 30", "FILE_COMES = 0.3")
-        (step := self.folder / "step").write_text(text)
-        step.chmod(0o755)
-        return subprocess.run([step, "run"], capture_output=True, text=True, timeout=60, env={**self.environment, "DAG_RUN_ID": request, **environment})
+        """The step of the workflow, for this run."""
+        return subprocess.run([self.environment["COMMAND"], "run"], capture_output=True, text=True, timeout=60, env={**self.environment, "DAG_RUN_ID": request, **environment})
 
     def files(self):
-        return sorted(os.listdir(self.inbox)) if self.inbox.exists() else []
+        """The requests that hold a value."""
+        return sorted(file.name for file in self.inbox.iterdir() if file.is_symlink() or file.lstat().st_size) if self.inbox.exists() else []
 
     def withdrawn(self):
         return (self.folder / "withdrawn").read_text().splitlines() if (self.folder / "withdrawn").exists() else []
@@ -164,12 +175,66 @@ class Launching(LauncherTest):
         self.assertEqual((done.returncode, self.known(), self.files()), (1, [], []))
         self.assertIn("nothing was withdrawn, and the value was not kept", done.stderr)
         self.assertIn("Give the value again", done.stderr)
-        done = self.command(ANSWER="silent", ENDS="1")
+        for silent in (0, 1, 4):
+            with self.subTest(silent=silent):
+                (self.folder / "calls").unlink()
+                done = self.command(ANSWER="unclear", ENDS="1", SILENT=str(silent))
+                self.assertEqual((done.returncode, self.files(), self.withdrawn()), (0, [], [VALUE]), done.stderr)
+                (self.folder / "withdrawn").unlink()
+
+    def test_an_answer_that_never_comes(self):
+        """The launcher gives up while the run still waits."""
+        done = self.command(ANSWER="unclear", SILENT="1000", command=self.environment["COMMAND"])
         self.assertEqual((done.returncode, len(self.known()), self.files()), (1, 1, []))
         self.assertIn("Give the value again", done.stderr)
-        self.assertEqual(self.step(self.known()[0]).returncode, 1)
-        done = self.command(ANSWER="unclear", ENDS="1")
-        self.assertEqual((done.returncode, self.files(), self.withdrawn()), (0, [], [VALUE]))
+        self.assertEqual((self.step(self.known()[0]).returncode, self.withdrawn()), (1, []))
+
+    def test_a_run_that_waits_no_longer_gets_no_file(self):
+        """It gave up, or was stopped, before the launcher heard that Dagu has it. The launcher goes on, or dies at any step."""
+        for answer in ("late", "stopped"):
+            for die in (None, "after enqueue", "before stop", "after stop"):
+                with self.subTest(answer=answer, die=die):
+                    self.doCleanups()
+                    self.setUp()
+                    done = self.command(ANSWER=answer, **({"DIE": die} if die else {}))
+                    self.assertEqual(self.files(), [])
+                    self.assertIn("It holds no value. Give the value again", (self.folder / "told").read_text())
+                    self.assertEqual(self.command("waiting").stdout, "No request holds a value.\n")
+                    if die == "after enqueue":
+                        continue
+                    self.assertEqual((done.returncode, list(self.inbox.iterdir())), (1, []))
+                    self.assertIn("nothing was withdrawn, and the value was not kept", done.stderr)
+                    self.assertIn("Give the value again", done.stderr)
+
+    def test_only_one_of_the_two_has_the_name(self):
+        """The run is stopped at the moment at which the file gets its name, again and again. Either the notification says that it
+        holds the value, and it is there, or neither."""
+        code = {"__name__": "made up", "__file__": str(COMMAND)}
+        exec(compile(COMMAND.read_text(), str(COMMAND), "exec"), code)
+        self.inbox.mkdir(parents=True, mode=0o700)
+        folder, ends = os.open(self.inbox, os.O_RDONLY), {True: 0, False: 0}
+        for number in range(400):
+            request, together = str(uuid.uuid4()), threading.Barrier(2)
+            file = os.open(self.inbox, os.O_TMPFILE | os.O_WRONLY, 0o600)
+            os.write(file, b"value")
+            named = []
+
+            def name():
+                together.wait()
+                with suppress(FileExistsError):
+                    os.link(f"/proc/self/fd/{file}", request, dst_dir_fd=folder, follow_symlinks=True)
+                    named.append(request)
+            thread = threading.Thread(target=name)
+            thread.start()
+            together.wait()
+            nothing = code["nothing_comes"](folder, request)
+            thread.join()
+            os.close(file)
+            self.assertEqual(nothing, not named)
+            self.assertEqual(code["opened"](folder, request) is None, nothing)
+            ends[nothing] += 1
+        os.close(folder)
+        self.assertGreater(min(ends.values()), 0, ends)
 
     def test_a_value_that_is_refused_is_never_submitted(self):
         done = self.command(value="Orchard")
@@ -184,7 +249,7 @@ class Launching(LauncherTest):
 
 class Requests(LauncherTest):
     def test_a_run_that_fails_keeps_its_value_and_says_how_to_go_on(self):
-        for environment, reason in (({"CODE": "1"}, "But the value is hidden and still on the disk"), ({"NO_SECRET": "1"}, "The value was not withdrawn: the password of conversations_writer cannot be read")):
+        for environment, reason in (({"CODE": "1"}, "But the value is hidden and still on the disk"), ({"CODE": "2"}, "The value was not withdrawn: the withdrawal did not finish")):
             with self.subTest(reason=reason):
                 done = self.command(ENDS="1", **environment)
                 self.assertEqual((done.returncode, len(self.files())), (1, 1))

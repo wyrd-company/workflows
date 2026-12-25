@@ -17,7 +17,8 @@ The workflow calls it with `run`, to do the request that has the id of the Dagu 
 A request is a private file in $CONVERSATION_STORE_STATE/withdrawals, by default below
 /workspace/.kaizen-data/conversation-store. Its name is the id of its Dagu run. Dagu has the run before the file gets this
 name, and until then the kernel drops the file when this command ends. So no file is there without a run that knows of it.
-A run whose file does not come fails and has changed nothing.
+A run whose file does not come fails and has changed nothing. It first takes the name itself, for an empty file, so that no
+value comes once nobody waits for it.
 """
 from contextlib import suppress
 import getpass
@@ -34,15 +35,14 @@ import uuid
 STATE = Path(os.environ.get("CONVERSATION_STORE_STATE") or "/workspace/.kaizen-data/conversation-store")
 INBOX = STATE / "withdrawals"
 KAIZEN = Path(os.environ.get("KAIZEN") or "/workspace/kaizen/kaizen/main")
-URL = os.environ.get("CLICKHOUSE_URL") or "https://clickhouse.internal:8443"
-USER = "conversations_writer"
-SECRET = "kv/homelab/clickhouse/conversations_writer"
 CONFIG = "/etc/dagu/config.yml"
 DAGS = Path(__file__).resolve().parents[1] / "dags"
 COMMAND = Path(__file__).resolve()      # as an operator can type it: its folder is not on their PATH
 WITHDRAWAL, LOADER = DAGS / "conversation-withdrawal.yml", DAGS / "conversation-loader.yml"
 
-FILE_COMES = 30             # seconds that a run waits for its file, which gets its name right after Dagu has the run
+# In seconds.
+FILE_COMES = 30             # what a run waits for its file, which gets its name right after Dagu has the run
+DAGU_SAYS = 20              # what the launcher asks Dagu for whether it has the run. The run then still waits
 NOT_KNOWN = "not known, as Dagu does not answer"
 UNDER_WAY = {"not_started", "queued", "running", NOT_KNOWN}      # or may be
 AGAIN = "Give the value again"
@@ -77,7 +77,7 @@ def request_id(text):
 
 
 def opened(folder, request):
-    """The file of a request, or None when there is none. Anything else of that name is not read."""
+    """The file of a request, or None when it holds no value or is not there. Anything else of that name is not read."""
     try:
         file = os.open(request, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
     except FileNotFoundError:
@@ -88,7 +88,20 @@ def opened(folder, request):
     if not stat.S_ISREG(found.st_mode) or found.st_uid != os.getuid() or stat.S_IMODE(found.st_mode) != 0o600 or found.st_nlink != 1:
         os.close(file)
         raise Failed("what has the name of the request is no file of this command. It was left alone")
+    if found.st_size == 0:
+        os.close(file)
+        return None
     return file
+
+
+def nothing_comes(folder, request):
+    """Take the name of a request whose file is not there, so that the launcher cannot give it to one any more. Only one of the
+    two can have the name. Whether there is no value: when this says no, the file has come."""
+    try:
+        os.close(os.open(request, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=folder))
+    except FileExistsError:
+        return opened(folder, request) is None
+    return True
 
 
 def delete(folder, request, file):
@@ -99,7 +112,13 @@ def delete(folder, request, file):
 
 
 def waiting(folder):
-    return sorted(name for name in os.listdir(folder) if name.count("-") == 4)
+    """The requests that hold a value. An empty file is the name of one that was given up."""
+    held = []
+    for name in sorted(os.listdir(folder)):
+        with suppress(FileNotFoundError):       # its run may end now
+            if os.stat(name, dir_fd=folder, follow_symlinks=False).st_size:
+                held.append(name)
+    return held
 
 
 # ---- Dagu
@@ -125,14 +144,16 @@ def state_of(request):
 
 
 def accepted(request):
-    """Whether Dagu has the run. Its answer can be lost, so when it is not a plain yes, Dagu is asked for the run."""
-    try:
+    """Whether Dagu has the run. Its answer can be lost, so when it is not a plain yes, Dagu is asked for the run, and again
+    when it does not say."""
+    with suppress(OSError, subprocess.SubprocessError):
         if dagu("enqueue", "--run-id", request, WITHDRAWAL, "--", f"KAIZEN={KAIZEN}").returncode == 0:
             return True
-    except (OSError, subprocess.SubprocessError):
-        pass
-    with suppress(Failed, OSError, ValueError, subprocess.SubprocessError):
-        return run_of(request) is not None
+    until = time.monotonic() + DAGU_SAYS
+    while time.monotonic() < until:
+        with suppress(Failed, OSError, ValueError, subprocess.SubprocessError):
+            return run_of(request) is not None
+        time.sleep(0.5)
     return False
 
 
@@ -171,6 +192,9 @@ def submit():
                      f"Should a run {request} come up, it fails and changes nothing")
     try:
         os.link(f"/proc/self/fd/{file}", request, dst_dir_fd=folder, follow_symlinks=True)
+    except FileExistsError:
+        os.unlink(request, dir_fd=folder)       # an empty file, which has done what it was for
+        raise Failed(f"nothing was withdrawn, and the value was not kept: Dagu took so long that the run {request} no longer waits for it. {AGAIN}") from None
     except OSError as fault:
         raise Failed(f"nothing was withdrawn, and the value was not kept: {fault.strerror}. {AGAIN}. The run {request} fails and changes nothing") from None
     say(f"Dagu has the request as run {request}")
@@ -245,17 +269,10 @@ def run():
     request, folder = request_id(os.environ.get("DAG_RUN_ID", "")), inbox()
     until = time.monotonic() + FILE_COMES
     while (file := opened(folder, request)) is None:
-        if time.monotonic() >= until:
+        if time.monotonic() >= until and nothing_comes(folder, request):
             raise Failed(f"there is no value for this run, so nothing was withdrawn. {AGAIN}, to {COMMAND}")
         time.sleep(0.2)
-    program = code()
-    try:
-        password = subprocess.run(["bao", "kv", "get", "-field=password", SECRET], stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True,
-                                  timeout=60).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        raise Failed(f"the password of {USER} cannot be read at {SECRET} in OpenBao. It is not there before the conversation "
-                     "store is set up: see conversations/setup/homelab.md in the kaizen repository") from None
-    process = subprocess.Popen(program, stdin=file, env={**os.environ, "CLICKHOUSE_URL": URL, "CLICKHOUSE_USER": USER, "CLICKHOUSE_PASSWORD": password})
+    process = subprocess.Popen(code(), stdin=file)      # conversation-loader-turn has set what says which server
     for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(number, lambda number, _: process.send_signal(number))
     if process.wait() != 0:
@@ -267,7 +284,7 @@ def tell():
     """Send word that a run failed or was stopped."""
     request, holds = os.environ.get("DAG_RUN_ID", ""), False
     with suppress(Failed, OSError):
-        holds = opened(inbox(), request_id(request)) is not None
+        holds = not nothing_comes(inbox(), request_id(request))
     what = (f"It still holds the value: `{COMMAND} retry {request}` runs it again, and `{COMMAND} discard {request}` deletes it."
             if holds else f"It holds no value. {AGAIN}, if it is still to be withdrawn.")
     subprocess.run(["notify-send", "--title", "A leaked value may still be shown", "--priority", "high", "--message",

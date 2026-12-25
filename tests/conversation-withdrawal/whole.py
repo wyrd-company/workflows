@@ -2,9 +2,12 @@
 and of this test alone. Then it looks for the values in all that Dagu wrote, in the arguments and the environment of every
 process, in what was printed and sent, and in the server's log.
 
-Run by run.sh, which says what it needs. The made-up loader holds the queue and the lock as the real one does.
+Run by run.sh, which says what it needs. The made-up loader holds the queue and the lock as the real one does, which also has
+its turn in one test.
 """
 from contextlib import suppress
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -32,6 +35,38 @@ steps:
 """
 
 
+class Relay(BaseHTTPRequestHandler):
+    """Stands between the workflow and ClickHouse. While `held` is set it keeps the row that withdraws a value, as a network can,
+    until `let_go` is."""
+    server_port = None
+    held = let_go = answer = None
+
+    def do_POST(self):
+        body, cls = self.rfile.read(int(self.headers["Content-Length"])), type(self)
+        is_row = cls.held is not None and "INSERT+INTO+conversations_work.suppressed" in self.path
+        if is_row:
+            cls.held.set()
+            cls.let_go.wait(100)
+        connection = HTTPConnection("127.0.0.1", cls.server_port, timeout=100)
+        connection.request("POST", self.path, body, {name: value for name, value in self.headers.items() if name.startswith("X-") or name in ("User-Agent", "Content-Type")})
+        response = connection.getresponse()
+        answer = response.read()
+        connection.close()
+        with suppress(OSError):         # the client can have gone
+            self.send_response(response.status)
+            for name in ("Content-Type", "X-ClickHouse-Exception-Code"):
+                if response.getheader(name):
+                    self.send_header(name, response.getheader(name))
+            self.send_header("Content-Length", str(len(answer)))
+            self.end_headers()
+            self.wfile.write(answer)
+        if is_row:
+            cls.answer = response.status, answer.decode()
+
+    def log_message(self, *_):
+        pass
+
+
 class WholeTest(publishing.PublishingTest):
     @classmethod
     def setUpClass(cls):
@@ -41,7 +76,7 @@ class WholeTest(publishing.PublishingTest):
         stand_ins, cls.sealed = folder / "stand-ins", folder / "sealed"
         for made in (cls.state, cls.home, cls.dags, stand_ins, folder / "workflows" / "bin"):
             made.mkdir(parents=True, mode=0o700)
-        for script in ("conversation-withdrawal", "conversation-loader-turn"):
+        for script in ("conversation-withdrawal", "conversation-loader-turn", "conversation-loader-tell"):
             shutil.copy(shutil.which(script), folder / "workflows" / "bin")
         shutil.copy(ROOT / "dags" / "conversation-withdrawal.yml", cls.dags)
         (cls.dags / "conversation-loader.yml").write_text(LOADER)
@@ -54,6 +89,12 @@ class WholeTest(publishing.PublishingTest):
         cls.environment = {
             "HOME": os.environ["HOME"], "PATH": f"{stand_ins}:{folder / 'workflows' / 'bin'}:{os.environ['PATH']}", "KAIZEN": str(KAIZEN), "BAO_ADDR": "made-up",
             "DAGU_COORDINATOR_ENABLED": "false", "CONVERSATION_STORE_STATE": str(cls.state), "CLICKHOUSE_URL": f"http://127.0.0.1:{cls.server.http_port}"}
+        Relay.server_port = cls.server.http_port
+        relay = ThreadingHTTPServer(("127.0.0.1", 0), Relay)
+        relay.daemon_threads = True
+        threading.Thread(target=relay.serve_forever, daemon=True).start()
+        cls.addClassCleanup(relay.shutdown)
+        cls.environment["CLICKHOUSE_URL"] = f"http://127.0.0.1:{relay.server_address[1]}"
         with socket.create_server(("127.0.0.1", 0)) as free:
             port = free.getsockname()[1]
         (cls.home / "base.yml").write_text(json.dumps({"env": [{name: cls.environment[name]} for name in ("PATH", "CONVERSATION_STORE_STATE", "CLICKHOUSE_URL")]}))
@@ -100,7 +141,8 @@ class WholeTest(publishing.PublishingTest):
             time.sleep(0.2)
 
     def files(self):
-        return os.listdir(self.state / "withdrawals")
+        """The requests that hold a value."""
+        return [file.name for file in (self.state / "withdrawals").iterdir() if file.stat().st_size]
 
     def setUp(self):
         super().setUp()
@@ -141,6 +183,40 @@ class WholeTest(publishing.PublishingTest):
         done = self.command("retry", request)
         self.assertEqual((done.returncode, self.files()), (0, []), done.stderr)
         self.assertEqual(self.sql("SELECT count() FROM conversations_work.suppressed"), "1\n")
+
+    def test_a_row_that_arrives_after_its_run_was_stopped_is_refused(self):
+        """A loader has published meanwhile, without knowing the value. If the row was taken then, the value would be on the list,
+        shown, and nobody told. So it is not, and the request is still there."""
+        value = WORD + " four"
+        self.begin(value)
+        Relay.held, Relay.let_go, Relay.answer = threading.Event(), threading.Event(), None
+        self.addCleanup(setattr, Relay, "held", None)
+        self.addCleanup(Relay.let_go.set)
+        launcher = subprocess.Popen(["conversation-withdrawal"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.environment)
+        launcher.stdin.write(value)
+        launcher.stdin.close()
+        launcher.stdin = None
+        self.assertTrue(Relay.held.wait(60))
+        request, = self.files()
+        self.dagu("stop", "--run-id", request, self.dags / "conversation-withdrawal.yml")
+        self.printed.extend(launcher.communicate(timeout=60))
+        self.assertEqual((launcher.returncode, self.files()), (1, [request]))
+        self.assertIn(f"retry {request}", self.printed[-1])
+        self.record(asked(3, "a", f"The {value} of a", "More"))
+        made_up = self.dags / "conversation-loader.yml"
+        shutil.copy(ROOT / "dags" / "conversation-loader.yml", made_up)
+        self.addCleanup(made_up.write_text, LOADER)
+        self.assertEqual(self.dagu("enqueue", "--run-id", "real-loader", made_up, "--", f"KAIZEN={KAIZEN}").returncode, 0)
+        self.until(lambda: self.state_of("real-loader", "conversation-loader") in ("succeeded", "failed"), 80)
+        self.assertEqual(self.state_of("real-loader", "conversation-loader"), "succeeded")
+        self.assertIn("More", self.texts("a"))
+        Relay.let_go.set()
+        self.until(lambda: Relay.answer)
+        Relay.held = None
+        self.assertEqual(self.sql("SELECT count() FROM conversations_work.suppressed"), "0\n")
+        self.assertIn("SESSION_NOT_FOUND", Relay.answer[1])
+        done = self.command("retry", request)
+        self.assertEqual((done.returncode, self.files(), set(self.texts())), (0, [], {"b"}), done.stderr)
 
     def test_before_the_store_is_set_up_the_value_is_kept_and_can_be_discarded(self):
         self.sealed.touch()

@@ -40,14 +40,17 @@ The command ends with exit status 0 only for the first three. The run goes on wh
 
 | Where | Who can read it | For how long |
 | --- | --- | --- |
-| The recorded exchanges, in the database `xolotl` | Every workspace, through the read-only account | Without limit |
-| The loader's own tables, `conversations_work` | The loader and the server's administrator | Without limit. The list of withdrawn values is there too, as the loader needs it |
-| The daily backup of the whole server, in Backblaze B2 | Whoever has the backup key | Each backup is deleted after about 100 days. But every new one holds the exchanges again, and the value with them |
+| The recorded exchanges, `xolotl.exchanges` and `xolotl.exchange_parts` | Every workspace, through the read-only account | Without limit |
+| `conversations_work.items`, where the loader keeps each text as it was recorded | The loader and the server's administrator | Without limit, also when the exchange is deleted |
+| `conversations_work.suppressed`, the list of withdrawn values | The loader and the server's administrator | Without limit, as the loader cuts the values on it from what it loads |
+| The daily backup of the whole server, in Backblaze B2 | Whoever has the backup key | Each backup is deleted after about 100 days. But every new one holds all of these tables again, and the value with them |
 | The harness's own session files, and any other place it was pasted into | Whoever can read them | Until they are deleted |
 
 The messages that showed the value are taken off the server's disk by the run itself, and the server deletes the files it replaced about eight minutes later. Backups from before still have these messages too.
 
-Nothing takes a single value out of a backup, and this workflow does not touch the exchanges. That is why the credential has to be replaced. When the value is something that cannot be replaced, tell the operator of the homelab: the exchanges then have to be deleted on the server, and the backups that hold them run out within about 100 days after that.
+Nothing takes a single value out of a backup, and this workflow leaves the exchanges, `items` and `suppressed` as they are. That is why the credential has to be replaced.
+
+**When the value cannot be replaced**, deleting the exchanges is not enough. `conversations_work.items` and `conversations_work.suppressed` still hold it then, and so does every later backup of them. The backups are free of it about 100 days after the value has gone from all of these tables. No workflow does this yet, and the order matters: a text that is deleted while the loader still needs it stops the loader, and without its row in `suppressed` the value is shown again when it is loaded again. Withdraw the value first, so that nobody finds it by searching, and then open an issue in the kaizen repository that asks for the deletion, without the value in it.
 
 ## When a run fails
 
@@ -78,7 +81,7 @@ A withdrawn value that is ordinary text, such as a web address, is cut from ever
 
 ## How it works
 
-The command asks Dagu for a run of this workflow and then gives a private file the id of that run as its name, below `/workspace/.kaizen-data/conversation-store/withdrawals`. Dagu knows the id alone, so its history, its logs and the arguments of its processes never hold the value. The run opens the file with its own id and no other, and deletes it when the withdrawal finished. A run without a file fails and changes nothing, so starting this workflow from Dagu's page does nothing.
+The command asks Dagu for a run of this workflow and then gives a private file the id of that run as its name, below `/workspace/.kaizen-data/conversation-store/withdrawals`. Dagu knows the id alone, so its history, its logs and the arguments of its processes never hold the value. The run opens the file with its own id and no other, and deletes it when the withdrawal finished. A run without a file fails and changes nothing, so starting this workflow from Dagu's page does nothing. Before it fails it takes the name itself, for an empty file, so that no value can come once nobody waits for it. Such empty files may stay in the folder.
 
 The run shares the queue `conversation-store` with [conversation-loader](conversation-loader.md) and runs under `conversation-loader-turn withdrawal`, which keeps the loader away until it has ended. The withdrawal itself is [`conversations/loader/withdraw.py`](https://github.com/wyrd-company/kaizen/blob/main/conversations/loader/withdraw.py) in the kaizen repository's main checkout. It finds a value as it is and as JSON escapes it, in every generation of a conversation. One row on the server's list of withdrawn values is what hides them all.
 
