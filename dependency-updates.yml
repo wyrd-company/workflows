@@ -27,6 +27,8 @@ repos:  # each repository, and the T3 project its review threads open in
   wyrd-company/seek-cli: /workspace/tools/seek-cli
   wyrd-company/tagver: /workspace/tools/tagver
   wyrd-company/toha: /workspace/tools/toha
+  wyrd-company/vault-keyring: /workspace/tools/vault-keyring
   wyrd-company/kiroshi: /workspace/t3code/kiroshi
+  wyrd-company/kiroshi-plugins: /workspace/t3code/kiroshi-plugins
   wyrd-company/t3code-client: /workspace/t3code/t3code-client
   wyrd-company/stack.wyrd.team: /workspace/websites/stack.wyrd.team
