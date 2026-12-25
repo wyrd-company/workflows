@@ -7,9 +7,11 @@ reads and deletes its own and nothing else, and what the operator is told.
 Stand-ins take the place of Dagu, of the kaizen code, of OpenBao and of the notifications, so nothing outside a temporary
 folder is read or written. All values are made up. The whole workflow is checked by whole.py.
 """
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
+import pty
 import signal
 import subprocess
 import tempfile
@@ -124,6 +126,21 @@ class Launching(LauncherTest):
         self.assertTrue(calls[1][-1].endswith("/dags/conversation-loader.yml"))
         self.assertNotIn("Orchard", json.dumps(calls))
         self.assertEqual(oct(self.inbox.stat().st_mode)[-3:], "700")
+
+    def test_a_value_typed_in_a_terminal_is_not_shown(self):
+        child, terminal = pty.fork()
+        if child == 0:
+            os.execve(COMMAND, [COMMAND], {**self.environment, "ENDS": "1"})
+        shown = b""
+        while b"which is not shown: " not in shown:
+            shown += os.read(terminal, 1000)
+        os.write(terminal, VALUE.encode() + b"\n")
+        with suppress(OSError):         # what reading gives once the command has ended
+            while more := os.read(terminal, 1000):
+                shown += more
+        self.assertEqual((os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), self.withdrawn(), self.files()), (0, [VALUE], []))
+        self.assertIn(b"2 sessions are hidden", shown)
+        self.assertNotIn(b"Orchard", shown)
 
     def test_a_launcher_that_dies_leaves_no_file_without_a_run(self):
         """Before and after each step: the check, the submission, the name of the file, the stop of the loader, the wait."""
