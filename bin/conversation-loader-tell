@@ -1,0 +1,102 @@
+#!/usr/bin/python3 -I
+"""Tells a person what the conversation loader cannot settle by itself.
+
+    conversation-loader-tell failed      after a run of the workflow that failed
+    conversation-loader-tell finished    after one that did not
+
+The loader is made to run every 15 minutes, so something that lasts would be told 96 times a day. Therefore:
+
+- A run that failed is told at once. The same fault is told once a day at most, while it lasts or when it comes back.
+- Exchanges that could not be read and sessions that could not be published do not fail a run. Each run tries them again,
+  and many come right by themselves, so they are told once they have lasted an hour, all in one message and one message a
+  day at most. After that they are told again when there are more of them, and once a week while they last.
+
+The message goes to ntfy.sh, which is public, so it has counts and the loader's fixed reasons, and the name of no session.
+What was told is in `told.json`, beside `last-run.json`, which conversation-loader-turn writes.
+"""
+from contextlib import suppress
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+STATE = Path(os.environ.get("CONVERSATION_STORE_STATE") or "/workspace/.kaizen-data/conversation-store")
+HOUR, DAY, WEEK = 3600, 86_400, 604_800
+RUN = os.environ.get("DAG_RUN_ID", "")
+HELP = "The wiki page conversation-loader in Dagu says what to do."
+
+
+def read(name):
+    with suppress(OSError, ValueError):
+        return json.loads((STATE / name).read_text())
+    return {}
+
+
+def write(name, value):
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=STATE, prefix=f".{name}.", delete=False) as new:
+        json.dump(value, new, indent=1)
+    os.replace(new.name, STATE / name)
+
+
+def send(title, message, priority):
+    subprocess.run(["notify-send", "--title", title, "--priority", priority, "--message", f"{message}\n{HELP} Dagu run {RUN}."], check=True)
+
+
+def failed(run, told, now):
+    what = run["why"] if run.get("outcome") == "failed" else "it ran into its time limit, or ended without a report"
+    told["faults"] = {fault: at for fault, at in told.get("faults", {}).items() if now - at < DAY}
+    if what in told["faults"]:
+        return
+    send("conversation-loader failed", f"New conversations are not searchable until it runs again: {what}.", "high")
+    told["faults"][what] = now
+
+
+def finished(run, told, now):
+    if run.get("outcome") != "finished":
+        return              # it was not the loader's turn, or it was stopped, so nothing is known
+    before, lasting = told.get("troubles", {}), []
+    told["troubles"] = {}
+    for name, (count, what) in troubles(run["steps"]["loader"]).items():
+        one = told["troubles"][name] = before.get(name) or {"since": now, "told": 0}
+        if now - one["since"] >= HOUR:
+            lasting.append((one, count, what))
+    ago = now - told.get("message", 0)
+    if ago < DAY or not (any(count > one["told"] for one, count, _ in lasting) or lasting and ago >= WEEK):
+        return
+    counts = {}
+    for _, count, what in lasting:
+        counts[what] = counts.get(what, 0) + count
+    send("Conversation store: some conversations cannot be loaded",
+         "\n".join(f"{count} {what}." for what, count in sorted(counts.items())) + "\nEach has failed on every run for an hour or more. All else is loaded.", "default")
+    told["message"] = now
+    for one, count, _ in lasting:
+        one["told"] = count
+
+
+def troubles(report):
+    """What the loader tries again on every run, by a name that stays the same: how many there are, and what is wrong."""
+    found = {}
+    for name, count in report["exchanges"].items():
+        if name.startswith("failed: "):
+            found[name] = count, f"exchange(s) could not be read: {name.removeprefix('failed: ')}"
+    for kind, what in (("hidden", "session(s) hidden from search"), ("failed", "session(s) not brought up to date")):
+        for one in report[kind]:
+            found[f"{kind} {one['session']}: {one['reason']}"] = 1, f"{what}: {one['reason']}"
+    return found
+
+
+def main():
+    after = {"failed": failed, "finished": finished}
+    if len(sys.argv) != 2 or sys.argv[1] not in after:
+        sys.exit(__doc__)
+    run, told = read("last-run.json"), read("told.json")
+    after[sys.argv[1]](run if run.get("dagu run") == RUN else {}, told, time.time())
+    write("told.json", told)
+
+
+if __name__ == "__main__":
+    main()

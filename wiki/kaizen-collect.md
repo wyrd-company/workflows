@@ -8,6 +8,10 @@ The collection code is in the kaizen repository's `collect/` folder, whose READM
 
 Nightly at 01:00 UTC. A day is collected after it ends, with an hour for rows that arrive late. A night that fails or is missed needs no rerun: the next run collects every day that is still missing.
 
+## Taking turns with the conversation loader
+
+The collection runs through `conversation-loader-turn`, so that the [conversation loader](conversation-loader.md) and it never ask the ClickHouse server at the same time. A loader run that is under way stops, or is killed. When the last one left something running on the server, the collection waits for its end, 15 minutes at most, and then goes ahead and says so in its error output. It also waits up to an hour for another collection, such as that of `kaizen-memory-run`. When there is no loader, none of this happens, and what is collected is the same either way.
+
 ## Run it by hand
 
 ```sh
@@ -21,6 +25,7 @@ dagu start kaizen-collect -- DAY=2026-01-02     # that day again
 - The Wyrwood SSH agent, for the ClickHouse identity.
 - The Wyrwood vault socket, for the bucket's key.
 - `uv`, which fetches DuckDB on first use.
+- The password of `conversations_writer` in OpenBao, only when a loader run was killed. Without it the collection goes ahead.
 
 ## Reading a run
 

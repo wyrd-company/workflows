@@ -34,9 +34,10 @@ steps:
     run: task --dir "${KAIZEN}" memory-run -- start --dagu-run "${DAG_RUN_ID}"
     output: WORK
 
-  # The analysis store, with the memory saves the session summaries read
+  # The analysis store, with the memory saves the session summaries read. It takes turns with the conversation loader, which
+  # stops for it, and with kaizen-collect
   - id: collect
-    run: task --dir "${KAIZEN}" memory-run -- stage collect --work "${WORK}"
+    run: conversation-loader-turn collection task --dir "${KAIZEN}" memory-run -- stage collect --work "${WORK}"
     continue_on: {failure: true}
 
   # The heads of every branch the run scans

@@ -22,5 +22,6 @@ env:
 
 steps:
   - name: collect
-    # The script reads DAY from its environment and takes a date and nothing else.
-    run: kaizen-collect-run
+    # The script reads DAY from its environment and takes a date and nothing else. It takes turns with the conversation
+    # loader, which stops for it: see wiki/conversation-loader.md.
+    run: conversation-loader-turn collection kaizen-collect-run

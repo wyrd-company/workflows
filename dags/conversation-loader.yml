@@ -1,0 +1,35 @@
+# One run of the conversation loader: it brings the conversation store on the ClickHouse server up to date with what
+# Xolotl recorded. The loader is the kaizen repository's code, in `conversations/loader/`; this workflow runs it in turn with
+# collection and with withdrawals. No schedule yet: the store goes live with one. Start it with `dagu enqueue`, as
+# `dagu start` and the page's Start button do not wait for the queue. See wiki/conversation-loader.md.
+description: Bring the conversation store up to date with what Xolotl recorded
+
+params:
+  # The kaizen checkout whose loader runs, as it is
+  - KAIZEN: /workspace/kaizen/kaizen/main
+
+# Shared with the withdrawal of a secret: one run at a time of all the workflows that name it
+queue: conversation-store
+overlap_policy: skip
+
+# conversation-loader-turn ends a run after six hours, and Dagu one that is still there half an hour later: Dagu kills the step
+# at once, and the loader would go on without it
+timeout_sec: 23400
+# A run that is asked to stop needs up to 50 seconds to end its loader and what that has under way on the server
+max_clean_up_time_sec: 90
+
+env:
+  # Dagu gives steps only the variables it sets. The store's password comes from OpenBao through the Wyrwood socket.
+  - BAO_ADDR: ${BAO_ADDR}
+
+steps:
+  # Reads KAIZEN from its environment
+  - id: load
+    run: conversation-loader-turn loader
+
+handler_on:
+  # Both decide whether a person is told, and how often
+  success:
+    run: conversation-loader-tell finished
+  failure:
+    run: conversation-loader-tell failed

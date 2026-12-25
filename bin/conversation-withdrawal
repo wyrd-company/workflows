@@ -1,0 +1,321 @@
+#!/usr/bin/python3 -I
+"""Withdraws a leaked value from the conversation store: every conversation that shows it is hidden from search at once,
+and comes back without it.
+
+    conversation-withdrawal            ask for the value, without showing it, and withdraw it
+    conversation-withdrawal < FILE     withdraw the value that the file holds, without the space around it
+    conversation-withdrawal waiting    list the requests that still hold a value
+    conversation-withdrawal retry ID   run such a request again
+    conversation-withdrawal discard ID delete such a request with its value
+
+Replace the credential first. The wiki page conversation-withdrawal says what a withdrawal does and what it cannot do.
+
+It exits with 0 only when the withdrawal finished. The value is never an argument, and nothing here prints a part of it.
+
+The workflow calls it with `run`, to do the request that has the id of the Dagu run, and with `tell` when that failed.
+
+A request is a private file in $CONVERSATION_STORE_STATE/withdrawals, by default below
+/workspace/.kaizen-data/conversation-store. Its name is the id of its Dagu run. Dagu has the run before the file gets this
+name, and until then the kernel drops the file when this command ends. So no file is there without a run that knows of it.
+A run whose file does not come fails and has changed nothing. It first takes the name itself, for an empty file, so that no
+value comes once nobody waits for it.
+"""
+from contextlib import suppress
+import getpass
+import json
+import os
+from pathlib import Path
+import signal
+import stat
+import subprocess
+import sys
+import time
+import uuid
+
+STATE = Path(os.environ.get("CONVERSATION_STORE_STATE") or "/workspace/.kaizen-data/conversation-store")
+INBOX = STATE / "withdrawals"
+KAIZEN = Path(os.environ.get("KAIZEN") or "/workspace/kaizen/kaizen/main")
+CONFIG = "/etc/dagu/config.yml"
+DAGS = Path(__file__).resolve().parents[1] / "dags"
+COMMAND = Path(__file__).resolve()      # as an operator can type it: its folder is not on their PATH
+WITHDRAWAL, LOADER = DAGS / "conversation-withdrawal.yml", DAGS / "conversation-loader.yml"
+
+# In seconds.
+FILE_COMES = 30             # what a run waits for its file, which gets its name right after Dagu has the run
+DAGU_SAYS = 20              # what the launcher asks Dagu for whether it has the run. The run then still waits
+NOT_KNOWN = "not known, as Dagu does not answer"
+UNDER_WAY = {"not_started", "queued", "running", NOT_KNOWN}      # or may be
+AGAIN = "Give the value again"
+
+
+class Failed(Exception):
+    """Why this cannot go on. The message holds no part of the value."""
+
+
+def say(text):
+    print(f"conversation-withdrawal: {text}", file=sys.stderr, flush=True)
+
+
+# ---- The private files
+
+def inbox():
+    """The open folder of the requests, which nobody else may use."""
+    INBOX.mkdir(mode=0o700, parents=True, exist_ok=True)
+    folder = os.open(INBOX, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    found = os.fstat(folder)
+    if found.st_uid != os.getuid() or stat.S_IMODE(found.st_mode) != 0o700:
+        raise Failed(f"{INBOX} has to belong to this account, with the mode 0700")
+    return folder
+
+
+def request_id(text):
+    """A request is named by a UUID in its one usual form, so a name cannot lead anywhere else."""
+    with suppress(ValueError):
+        if str(uuid.UUID(text)) == text:
+            return text
+    raise Failed("this is not the id of a request")
+
+
+def opened(folder, request):
+    """The file of a request, or None when it holds no value or is not there. Anything else of that name is not read."""
+    try:
+        file = os.open(request, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise Failed("what has the name of the request is no file of this command. It was left alone") from None
+    found = os.fstat(file)
+    if not stat.S_ISREG(found.st_mode) or found.st_uid != os.getuid() or stat.S_IMODE(found.st_mode) != 0o600 or found.st_nlink != 1:
+        os.close(file)
+        raise Failed("what has the name of the request is no file of this command. It was left alone")
+    if found.st_size == 0:
+        os.close(file)
+        return None
+    return file
+
+
+def nothing_comes(folder, request):
+    """Take the name of a request whose file is not there, so that the launcher cannot give it to one any more. Only one of the
+    two can have the name. Whether there is no value: when this says no, the file has come."""
+    try:
+        os.close(os.open(request, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=folder))
+    except FileExistsError:
+        return opened(folder, request) is None
+    return True
+
+
+def delete(folder, request, file):
+    """Delete the entry that this open file has, if it is still there."""
+    with suppress(FileNotFoundError):
+        if os.path.samestat(os.stat(request, dir_fd=folder, follow_symlinks=False), os.fstat(file)):
+            os.unlink(request, dir_fd=folder)
+
+
+def waiting(folder):
+    """The requests that hold a value. An empty file is the name of one that was given up."""
+    held = []
+    for name in sorted(os.listdir(folder)):
+        with suppress(FileNotFoundError):       # its run may end now
+            if os.stat(name, dir_fd=folder, follow_symlinks=False).st_size:
+                held.append(name)
+    return held
+
+
+# ---- Dagu
+
+def dagu(command, *arguments):
+    return subprocess.run(["dagu", command, "--config", CONFIG, *map(str, arguments)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+
+
+def run_of(request):
+    """What Dagu knows of the run, or None when it has no such run."""
+    answer = dagu("status", "--format", "json", "--run-id", request, WITHDRAWAL.stem)
+    if answer.returncode == 0:
+        return json.loads(answer.stdout)
+    if "dag-run ID not found" in answer.stderr:
+        return None
+    raise Failed("Dagu does not say whether it has the run")
+
+
+def state_of(request):
+    with suppress(Failed, OSError, ValueError, subprocess.SubprocessError):
+        return (run_of(request) or {"status": "unknown to Dagu"})["status"]
+    return NOT_KNOWN
+
+
+def accepted(request):
+    """Whether Dagu has the run. Its answer can be lost, so when it is not a plain yes, Dagu is asked for the run, and again
+    when it does not say."""
+    with suppress(OSError, subprocess.SubprocessError):
+        if dagu("enqueue", "--run-id", request, WITHDRAWAL, "--", f"KAIZEN={KAIZEN}").returncode == 0:
+            return True
+    until = time.monotonic() + DAGU_SAYS
+    while time.monotonic() < until:
+        with suppress(Failed, OSError, ValueError, subprocess.SubprocessError):
+            return run_of(request) is not None
+        time.sleep(0.5)
+    return False
+
+
+def stop_loader():
+    """A loader run that is under way holds the queue, and the next one goes on where it stops."""
+    with suppress(OSError, subprocess.SubprocessError):
+        if dagu("stop", LOADER).returncode == 0:
+            return
+    say("the loader could not be asked to stop, so the withdrawal may have to wait for its end")
+
+
+# ---- The operator's side
+
+def code(*arguments):
+    program = KAIZEN / "conversations" / "loader" / "withdraw.py"
+    if not program.is_file():
+        raise Failed(f"there is no {program}. It comes to main when the conversation store goes live")
+    return ["uv", "run", "--quiet", "--locked", "--project", str(KAIZEN / "conversations" / "scanner"), "python", "-I", "-B", str(program), *arguments]
+
+
+def submit():
+    check = code("--check")
+    value = getpass.getpass("The value to withdraw, which is not shown: ").encode() if sys.stdin.isatty() else sys.stdin.buffer.read()
+    checked = subprocess.run(check, input=value, stdout=subprocess.PIPE)
+    if checked.returncode:
+        with suppress(ValueError, KeyError):
+            raise Failed(f"nothing was withdrawn: {json.loads(checked.stdout)['fault']['what'].partition(': ')[2]}")
+        raise Failed("nothing was withdrawn: the value could not be checked")
+    request, folder = str(uuid.uuid4()), inbox()
+    file = os.open(INBOX, os.O_TMPFILE | os.O_WRONLY, 0o600)        # it has no name, so it is gone when this process is
+    with open(file, "wb", closefd=False) as private:
+        private.write(value)
+    os.fsync(file)
+    if not accepted(request):
+        raise Failed(f"nothing was withdrawn, and the value was not kept: Dagu did not say that it took the run. {AGAIN}. "
+                     f"Should a run {request} come up, it fails and changes nothing")
+    try:
+        os.link(f"/proc/self/fd/{file}", request, dst_dir_fd=folder, follow_symlinks=True)
+    except FileExistsError:
+        os.unlink(request, dir_fd=folder)       # an empty file, which has done what it was for
+        raise Failed(f"nothing was withdrawn, and the value was not kept: Dagu took so long that the run {request} no longer waits for it. {AGAIN}") from None
+    except OSError as fault:
+        raise Failed(f"nothing was withdrawn, and the value was not kept: {fault.strerror}. {AGAIN}. The run {request} fails and changes nothing") from None
+    say(f"Dagu has the request as run {request}")
+    follow(request, folder)
+
+
+def retry(request):
+    folder, request = inbox(), request_id(request)
+    if opened(folder, request) is None:
+        raise Failed(f"there is no request {request}. {AGAIN}")
+    if state_of(request) not in UNDER_WAY:
+        answer = dagu("retry", "--run-id", request, WITHDRAWAL.stem)
+        if answer.returncode:
+            raise Failed(f"Dagu did not run the request {request} again. Discard it, and give the value again")
+    follow(request, folder)
+
+
+def discard(request):
+    folder, request = inbox(), request_id(request)
+    file = opened(folder, request)
+    if file is None:
+        raise Failed(f"there is no request {request}")
+    if state_of(request) in UNDER_WAY:
+        raise Failed(f"the run {request} is {state_of(request)}, so its request stays. Stop the run first")
+    delete(folder, request, file)
+    say(f"the request {request} is deleted with its value")
+
+
+def follow(request, folder):
+    """Wait for the end of the run, and say what came of it."""
+    stop_loader()
+    say("waiting for the run to end. It goes on when you leave with Ctrl-C")
+    while (state := state_of(request)) in UNDER_WAY:
+        time.sleep(1)
+    file = opened(folder, request)
+    others = [name for name in waiting(folder) if name != request]
+    if others:
+        say(f"earlier requests still hold a value. See `{COMMAND} waiting`: {', '.join(others)}")
+    if state == "succeeded" and file is None:
+        print(told(report_of(request)))
+        return
+    if file is None:
+        raise Failed(f"the run {request} has {state} and holds no value. {AGAIN}")
+    raise Failed(f"the run {request} has {state}. {told(report_of(request))} The request still holds the value: "
+                 f"`{COMMAND} retry {request}` runs it again, and `{COMMAND} discard {request}` deletes it")
+
+
+def report_of(request):
+    """What the run printed. One that ended before the withdrawal has a last line that says why, on standard error."""
+    with suppress(Failed, OSError, ValueError, LookupError, subprocess.SubprocessError):
+        step = run_of(request)["steps"][0]
+        printed = Path(step["stdout"]).read_text()
+        return json.loads(printed) if printed.strip() else {"fault": {"what": Path(step["stderr"]).read_text().splitlines()[-1]}}
+    return {}
+
+
+def told(report):
+    fault = report.get("fault", {}).get("what", "").partition(": ")[2]
+    if not report.get("withdrawal"):
+        return f"The value was not withdrawn{f': {fault}' if fault else ', and its log says why'}."
+    hidden = report.get("sessions hidden")
+    found = ("The value was withdrawn before, and nothing shows it." if hidden is None else
+             "No conversation holds the value, so check that it was the right one. It will be cut from what is loaded later." if hidden == 0 else
+             f"{hidden} {'session is' if hidden == 1 else 'sessions are'} hidden until the loader's next run, which publishes them without the value.")
+    return f"Withdrawal {report['withdrawal']}. {found}" + (f" But {fault}." if fault else " Its messages are off the server's disk.")
+
+
+# ---- The workflow's side
+
+def run():
+    """Do the request of this run. The file is deleted when the withdrawal finished, and else it stays."""
+    request, folder = request_id(os.environ.get("DAG_RUN_ID", "")), inbox()
+    until = time.monotonic() + FILE_COMES
+    while (file := opened(folder, request)) is None:
+        if time.monotonic() >= until and nothing_comes(folder, request):
+            raise Failed(f"there is no value for this run, so nothing was withdrawn. {AGAIN}, to {COMMAND}")
+        time.sleep(0.2)
+    process, early = None, []
+    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(number, lambda number, _: process.send_signal(number) if process else early.append(number))
+    # conversation-loader-turn says in the environment which server, and in which session. Its lock is a file that is open
+    # here, and stays held while the withdrawal has it too.
+    process = subprocess.Popen(code(), stdin=file, close_fds=False)
+    for number in early:
+        process.send_signal(number)
+    if process.wait() != 0:
+        raise Failed("the withdrawal did not finish")
+    delete(folder, request, file)
+
+
+def tell():
+    """Send word that a run failed or was stopped."""
+    request, holds = os.environ.get("DAG_RUN_ID", ""), False
+    with suppress(Failed, OSError):
+        holds = not nothing_comes(inbox(), request_id(request))
+    what = (f"It still holds the value: `{COMMAND} retry {request}` runs it again, and `{COMMAND} discard {request}` deletes it."
+            if holds else f"It holds no value. {AGAIN}, if it is still to be withdrawn.")
+    subprocess.run(["notify-send", "--title", "A leaked value may still be shown", "--priority", "high", "--message",
+                    f"Run {request} of conversation-withdrawal did not finish. Its log says how far it came. {what}"], stdin=subprocess.DEVNULL, check=True)
+
+
+def main():
+    commands = {(): submit, ("run",): run, ("tell",): tell, ("retry", 1): retry, ("discard", 1): discard, ("waiting",): None}
+    command, *arguments = sys.argv[1:] or [None]
+    chosen = () if command is None else (command, *([1] if len(arguments) == 1 else arguments))
+    if command in ("-h", "--help"):
+        print(__doc__)
+        return
+    if chosen not in commands:
+        sys.exit(__doc__)
+    try:
+        if command == "waiting":
+            print("\n".join(f"{request}  its run is {state_of(request)}" for request in waiting(inbox())) or "No request holds a value.")
+        else:
+            commands[chosen](*arguments)
+    except Failed as why:
+        say(why)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()
