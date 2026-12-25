@@ -376,12 +376,14 @@ class LoaderThatStays(Turns):
 
 
 class LoaderThatCannotBeEnded(Turns):
-    """As one that hangs in the kernel. Here the script sends no SIGKILL, and the loader ignores SIGTERM."""
+    """As one that hangs in the kernel. Here the script sends no SIGKILL, and the loader ignores SIGTERM. It sends no statement
+    either, as the server would refuse that once the session is closed."""
     changes = {"for number in (signal.SIGTERM, signal.SIGKILL):": "for number in (signal.SIGTERM,):"}
 
     def test_the_run_fails_and_no_other_begins(self):
-        loader = self.loader(LoaderThatStays.IGNORES)
-        self.until(self.statement_runs)
+        hangs = self.folder / "hangs"
+        loader = self.loader(f"signal.signal(signal.SIGTERM, signal.SIG_IGN); open({str(hangs)!r}, 'w').close(); time.sleep(120)")
+        self.until(hangs.exists)
         loader.terminate()
         code, said = self.ended(loader, 20)
         why = "the loader was killed and has not ended. No other run starts beside it"

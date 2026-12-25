@@ -58,7 +58,7 @@ Each run goes on where the last one stopped, so nothing has to be repaired or lo
 | `there is no loader in …` | The checkout named by `KAIZEN` has no `conversations/loader/`. |
 | `the password … cannot be read`, `… is not set up on the server …` | The store's account, its password or its tables are missing. `conversations/setup/homelab.md` in the kaizen repository sets them up, and an operator has to do it. |
 | `… ClickHouse cannot be reached …` | The run has waited 15 minutes for the server. See whether it is up: `curl https://clickhouse.internal:8443/ping`. |
-| `after 900 seconds, it is not certain that no statement …` | A loader run or a withdrawal that was killed left a statement on the server that has not ended in 15 minutes. The run has taken no run number, and the next one waits for it again. When that repeats, an operator has to end the statement on the server. |
+| `after 900 seconds, it is not certain that no statement …` | A loader run or a withdrawal that was killed left a statement on the server that has not ended in 15 minutes. A run that meets this when it begins takes no run number. The next one waits for it again. When that repeats, an operator has to end the statement on the server. |
 | `after 900 seconds, it is not certain that no delete …` | The same for a delete, such as one of a withdrawal. |
 | `the loader was killed and has not ended …` | A process of the loader cannot be ended. No other loader or withdrawal starts beside it, so each says `nothing done` or fails until it is gone. `pgrep -af conversations/loader/load.py` finds it. When it does not go by itself, the workspace has to be restarted. |
 | `a delete in the conversation store keeps failing …` | See [A delete that keeps failing](#a-delete-that-keeps-failing). |
