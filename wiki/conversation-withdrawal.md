@@ -50,7 +50,7 @@ The messages that showed the value are taken off the server's disk by the run it
 
 Nothing takes a single value out of a backup, and this workflow leaves the exchanges, `items` and `suppressed` as they are. That is why the credential has to be replaced.
 
-**When the value cannot be replaced**, deleting the exchanges is not enough. `conversations_work.items` and `conversations_work.suppressed` still hold it then, and so does every later backup of them. The backups are free of it about 100 days after the value has gone from all of these tables. No workflow does this yet, and the order matters: a text that is deleted while the loader still needs it stops the loader, and without its row in `suppressed` the value is shown again when it is loaded again. Withdraw the value first, so that nobody finds it by searching, and then open an issue in the kaizen repository that asks for the deletion, without the value in it.
+**When the value cannot be replaced**, deleting the exchanges is not enough. `conversations_work.items` and `conversations_work.suppressed` still hold it then, and so does every later backup of them. The backups are free of it about 100 days after the value has gone from all of these tables. No workflow does this yet, and it has a price: the loader can no longer publish a conversation whose text is gone from `items`, so that conversation stays hidden. The row in `suppressed` has to go last, as without it the value is shown again if it is ever loaded again. Withdraw the value first, so that nobody finds it by searching, and then open an issue in the kaizen repository that asks for the deletion, without the value in it.
 
 ## When a run fails
 
