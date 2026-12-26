@@ -19,10 +19,10 @@ A, B, C, D, E = "a" * 40, "b" * 40, "c" * 40, "d" * 40, "e" * 40
 OLD = "2000-01-01T00:00:00Z"
 NOW = "2999-01-01T00:00:00Z"
 APP_CONFIG = """harnesses:
-  codex: langley-codex[bot]
+  antigravity: langley-gemini[bot]
   claude: langley-claude[bot]
 apps:
-  langley-codex[bot]:
+  langley-gemini[bot]:
     app_id: 1
   langley-claude[bot]:
     app_id: 2
@@ -38,7 +38,7 @@ BASE = {
     "thread": "thread-1",
     "pull": {"user": {"login": "renovate[bot]"}, "state": "open", "merged": False,
              "head": {"sha": A, "repo": {"full_name": REPO}}, "base": {"ref": "main"}},
-    "reviews": [{"user": {"login": "langley-codex[bot]"}, "state": "APPROVED", "commit_id": A,
+    "reviews": [{"user": {"login": "langley-gemini[bot]"}, "state": "APPROVED", "commit_id": A,
                  "submitted_at": "2026-01-01T00:00:00Z"}],
     "compare": "ahead",
     "patch": "ok",
@@ -123,9 +123,10 @@ check("the first message names the skill and the reviewer role",
       start and "SKILL.md" in start[0]["stdin"] and "You are its reviewer" in start[0]["stdin"], start)
 check("the initial message assigns re-review of the current head",
       start and "re-review of the current head yourself" in start[0]["stdin"], start)
-check("the reviewer is terra at high effort",
-      start and start[0]["args"][start[0]["args"].index("--model") + 1] == "gpt-6.1-terra"
-      and "reasoningEffort=high" in start[0]["args"], start)
+check("the reviewer is neon at high effort on antigravity",
+      start and start[0]["args"][start[0]["args"].index("--provider") + 1] == "antigravity"
+      and start[0]["args"][start[0]["args"].index("--model") + 1] == "gemini-4-neon"
+      and "thought_level=high" in start[0]["args"], start)
 op = tools(calls, "git-operator")
 check("the workflow registers the configured operator for the thread",
       op and op[0]["args"] == ["set", "someone"] and op[0]["thread"] == "thread-1"
@@ -320,16 +321,16 @@ check("a verdict on the head frees it", p.returncode == 0 and not saved().get("o
       and saved().get("head") == A, p.stderr)
 
 shutil.rmtree(os.path.join(tmp, "state"))
-one["reviews"] = [{"user": {"login": "langley-codex[bot]"}, "state": "COMMENTED", "commit_id": A, "body": "",
+one["reviews"] = [{"user": {"login": "langley-gemini[bot]"}, "state": "COMMENTED", "commit_id": A, "body": "",
                    "submitted_at": "2026-01-01T00:00:00Z"}]
 p, calls = run(["handle", REPO], one)
 check("an inline reply on the head is not a verdict", p.returncode == 1 and saved().get("open"), p.stderr)
 one["reviews"][0]["body"] = "Escalated: the reader failed twice"
-one["reviews"][0]["user"]["login"] = "wyrd-codex[bot]"
+one["reviews"][0]["user"]["login"] = "wyrd-gemini[bot]"
 p, calls = run(["handle", REPO], one)
 check("an escalation from another workspace's App keeps the slot",
       p.returncode == 1 and saved().get("open") and "no verdict" in p.stderr, p.stderr)
-one["reviews"][0]["user"]["login"] = "langley-codex[bot]"
+one["reviews"][0]["user"]["login"] = "langley-gemini[bot]"
 p, calls = run(["handle", REPO], one)
 check("an escalation review on the head frees the slot", p.returncode == 0 and not saved().get("open"), p.stderr)
 one["reviews"] = BASE["reviews"]
@@ -412,19 +413,19 @@ check("an approved, green update merges by fast-forward",
       and patch[0]["args"][3] == f"repos/{REPO}/git/refs/heads/main", out)
 
 foreign_review = copy.deepcopy(ok_fx)
-foreign_review["reviews"][0]["user"]["login"] = "wyrd-codex[bot]"
+foreign_review["reviews"][0]["user"]["login"] = "wyrd-gemini[bot]"
 code, out, calls = merge(foreign_review)
 check("an approval from another workspace's App cannot merge",
-      code == 4 and "no approving review from langley-codex[bot] or langley-claude[bot]" in out
+      code == 4 and "no approving review from langley-gemini[bot] or langley-claude[bot]" in out
       and not any("PATCH" in c["args"] for c in tools(calls, "gh")), out)
 
 for label, app_config, reason in (
     ("missing App config", None, "cannot read"),
     ("malformed App config", "harnesses: [", "cannot read"),
     ("missing Claude mapping", APP_CONFIG.replace("  claude: langley-claude[bot]\n", ""), "harnesses.claude"),
-    ("invalid Codex login", APP_CONFIG.replace("codex: langley-codex[bot]", "codex: human"), "harnesses.codex"),
-    ("unregistered Codex App", APP_CONFIG.replace("codex: langley-codex[bot]", "codex: unknown[bot]"),
-     "harnesses.codex must reference a login under apps"),
+    ("invalid Antigravity login", APP_CONFIG.replace("antigravity: langley-gemini[bot]", "antigravity: human"), "harnesses.antigravity"),
+    ("unregistered Antigravity App", APP_CONFIG.replace("antigravity: langley-gemini[bot]", "antigravity: unknown[bot]"),
+     "harnesses.antigravity must reference a login under apps"),
 ):
     p, calls = run(["handle", REPO], BASE, app_config=app_config)
     check(f"{label} stops handle before launching", p.returncode == 1
@@ -521,7 +522,7 @@ cases = [
     ("an approval from another identity refuses",
      lambda f: f["reviews"][0]["user"].__setitem__("login", "langley-automation[bot]"), 4, "refused"),
     ("a later request for changes refuses", lambda f: f["reviews"].append(
-        {"user": {"login": "langley-codex[bot]"}, "state": "CHANGES_REQUESTED", "commit_id": A,
+        {"user": {"login": "langley-gemini[bot]"}, "state": "CHANGES_REQUESTED", "commit_id": A,
          "submitted_at": "2026-02-01T00:00:00Z"}), 4, "refused"),
 ]
 for label, mutate, want_code, want in cases:
@@ -533,7 +534,7 @@ for label, mutate, want_code, want in cases:
           and (not pushed or label.startswith("a lost")), f"{code} {out}")
 
 fx = copy.deepcopy(ok_fx)
-fx["reviews"] = [{"user": {"login": "langley-codex[bot]"}, "state": "CHANGES_REQUESTED", "commit_id": C,
+fx["reviews"] = [{"user": {"login": "langley-gemini[bot]"}, "state": "CHANGES_REQUESTED", "commit_id": C,
                   "submitted_at": "2026-01-01T00:00:00Z"},
                  {"user": {"login": "langley-claude[bot]"}, "state": "APPROVED", "commit_id": A,
                   "submitted_at": "2026-01-02T00:00:00Z"}]

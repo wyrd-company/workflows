@@ -46,7 +46,7 @@ SNIPPET = "50-dependency-updates.yml"
 RENOVATE = "renovate[bot]"
 BRANCH_PREFIX = "renovate/"
 GITHUB_APPS_CONFIG = "/etc/gh-vault-agent-app-token/config.yml"
-REVIEWER = ("codex", "gpt-6.1-terra", "reasoningEffort=high")
+REVIEWER = ("antigravity", "gemini-4-neon", "thought_level=high")
 NO_CHECKS_GRACE = 3600  # a head with no checks after this long has no CI
 THREAD_WAIT = int(os.environ.get("DEPENDENCY_UPDATES_THREAD_WAIT") or 4 * 3600)
 MERGE_WAIT = 900
@@ -102,7 +102,7 @@ def load_approvers():
     harnesses = config.get("harnesses")
     apps = config.get("apps")
     approvers = []
-    for harness in ("codex", "claude"):
+    for harness in ("antigravity", "claude"):
         login = harnesses.get(harness) if isinstance(harnesses, dict) else None
         if not isinstance(login, str) or not re.fullmatch(r"[a-z0-9-]+\[bot\]", login):
             raise Fail(f"{GITHUB_APPS_CONFIG}: harnesses.{harness} must name a GitHub App bot login")
