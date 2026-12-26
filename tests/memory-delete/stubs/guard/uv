@@ -1,0 +1,45 @@
+#!/usr/bin/env -S python3 -I
+"""Stands in for `uv run ... lifecycle.py may-delete`, the delete tool's guard, with no network.
+
+It answers as lifecycle.py does for a note with one settled disposition: found when --found is given, refused for
+good (blob-changed) when --head-blob is not the key's blob, and act otherwise. GUARD_REPLY names a JSON file,
+{"code": N, "reply": {...}} merged into its reply or {"raw": "text", "code": N} printed as it is. GUARD_BEFORE names a
+JSON file holding a command it runs, once, before it answers (a writer pushing while the guard works). Each call is
+logged to GUARD_LOG, as JSON, with the names of the GIT_* variables it was given."""
+import json
+import os
+import subprocess
+import sys
+
+args = sys.argv[sys.argv.index("may-delete") + 1:]
+key, opts = args[0], dict(zip(args[1::2], args[2::2]))
+before = os.environ.get("GUARD_BEFORE")
+if before and os.path.exists(before):
+    with open(before) as handle:
+        command = json.load(handle)
+    os.remove(before)
+    subprocess.run(command, check=True)
+with open(os.environ["GUARD_LOG"], "a") as log:
+    log.write(json.dumps({**opts, "git_env": sorted(k for k in os.environ if k.startswith("GIT_"))}) + "\n")
+reply = dict.fromkeys(("decision", "key", "terminal", "step", "refusal", "why", "holds", "unsettled", "receipt",
+                       "ends", "path", "later", "ref", "tip", "conflict", "owed", "unknown"))
+reply.update(key=key, terminal=False, kaizen={"dir": opts["--kaizen"], "commit": opts["--commit"]})
+if "--found" in opts:
+    code = 10
+    reply.update(decision="found", receipt=opts["--found"], why="found")
+elif opts["--head-blob"] != key.split("/")[-2]:
+    code = 12
+    reply.update(decision="refuse", terminal=True, step=2, refusal="blob-changed", why="blob changed")
+else:
+    code = 0
+    reply.update(decision="act", why="every check holds")
+if os.environ.get("GUARD_REPLY"):
+    with open(os.environ["GUARD_REPLY"]) as handle:
+        override = json.load(handle)
+    if "raw" in override:
+        sys.stdout.write(override["raw"])
+        sys.exit(override.get("code", 0))
+    reply.update(override.get("reply", {}))
+    code = override.get("code", code)
+print(json.dumps(reply))
+sys.exit(code)
