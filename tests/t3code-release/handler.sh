@@ -140,11 +140,17 @@ check "skips duplicate start notification for running planner" step tell skipped
 check "does not send a duplicate turn to a running planner" test ! -e "$stub/send.message"
 check "waits until running planner finishes and verifies" step verify succeeded
 
+for active_status in preparing queued starting; do
+    PRECREATE=open STUB_T3_STATUS="$active_status" run "reused-$active_status" v0.1.14 WAIT_SEC=1
+    check "does not send a duplicate turn while planner is $active_status" test ! -e "$stub/send.message"
+    check "skips duplicate start notification while planner is $active_status" step tell skipped
+done
+
 PRECREATE=open STUB_T3_PENDING=1 run reused-pending-request v0.1.14
 check "fails when reused thread waits on a pending request" grep -q 'Result: Failed' <<<"$status"
 check "does not answer pending request with a resume message" test ! -e "$stub/send.message"
 
-# Replay against the same isolated state after a failed unsettled planner sends a resume turn
+# Replay against the same isolated state after a failed unsettled planner sends a self-contained resume turn
 REPLY='Launch blocked.
 RESULT: {"status":"failed","reason":"t3_thread_launch failed"}' run replay-failed-1 v0.1.14
 check "first run fails on failed planner RESULT" grep -q 'Result: Failed' <<<"$status"
@@ -155,6 +161,8 @@ check "replay reuses the open planner without starting a duplicate" bash -c '[ "
 check "replay skips duplicate start notification" step tell skipped
 check "replay sends a resume turn to the failed unsettled planner" grep -qx 'send thread-0' "$stub/events.log"
 check "resume turn instructs registering operator before handoff" grep -Fq 'git operator set --from source-thread' "$stub/send.message"
+check "resume turn is self-contained with current t3_thread_launch and RESULT rules" \
+    bash -c 'grep -Fq "using \`t3_thread_launch\` (NOT \`delegate_task\`, and without \`notifyOnCompletion\`)" "$1" && grep -Fq "RESULT: {\"status\":\"handed_off\",\"orchestrator_thread_id\":\"<id>\"}" "$1"' _ "$stub/send.message"
 
 PRECREATE=settled run settled-replay v0.1.14
 check "starts a new planner when earlier planner already settled" test -e "$stub/start.argv"
