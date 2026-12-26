@@ -90,10 +90,10 @@ run() {
     fi
     cat >"$dir/base.yml" <<EOT
 env:
-  # Dagu filters the parent environment. Carry the runner's registered Git
-  # identity into the isolated save just as the deployed base supplies its own.
+  # Dagu filters the parent environment. Carry the runner's Git identity
+  # into the isolated save just as the deployed base supplies its own.
   - T3CODE_THREAD_ID: "${T3CODE_THREAD_ID:-}"
-  - GIT_OPERATOR: "${GIT_OPERATOR:-}"
+  - OPERATOR: "${OPERATOR:-}"
   - STUB_STATE: $stub
   - VAULT_PATH: $dir/vault
   - DIGEST_PROJECT_MEMORY: $dir/project
