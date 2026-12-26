@@ -488,6 +488,20 @@ class DaguFailureTriageTest(unittest.TestCase):
         self.assertIn("operator adoption, commit, review and merge", msg)
         self.assertIn('`t3_thread_organize` using `action: "settle"`', msg)
         self.assertIn("`t3_thread_launch` to start an independent top-level thread in the T3 project that owns the change", msg)
+        self.assertIn(
+            'Use `workspaceStrategy: { type: "worktree" }` from the owning branch only when the target `workspaceRoot` is a confirmed direct Git checkout',
+            msg,
+        )
+        self.assertIn("reports `repositoryIdentity.rootPath` matching `workspaceRoot`", msg)
+        self.assertIn(
+            'Use `workspaceStrategy: { type: "root" }` when the target `workspaceRoot` is a Toha repository folder without its own `.git` entry',
+            msg,
+        )
+        self.assertIn("create its own isolated Git worktree from the owning branch under `worktrees/`", msg)
+        self.assertIn(
+            'When a linked target\'s layout cannot be verified from its environment metadata, launch with `workspaceStrategy: { type: "root" }`',
+            msg,
+        )
         self.assertIn("For DAGs in `/workflows/local`, use the workspace's `workspace/<name>` branch", msg)
         self.assertIn("dagu status -c /etc/dagu/config.yml --run-id run-101 t3code-stable-release-watch", msg)
         self.assertIn("dagu retry -c /etc/dagu/config.yml --run-id run-101 t3code-stable-release-watch", msg)
@@ -1245,6 +1259,10 @@ class DaguFailureTriageTest(unittest.TestCase):
         self.assertIn(expected_child_block, child_msg)
         self.assertIn("use `delegate_task`", child_msg)
         self.assertIn("## Close out triage", child_msg)
+        self.assertIn(
+            'Use `workspaceStrategy: { type: "root" }` when the target `workspaceRoot` is a Toha repository folder without its own `.git` entry',
+            child_msg,
+        )
         self.assertNotIn("\n\n\n", child_msg)
 
     def test_default_config_uses_antigravity_neon_high(self) -> None:
