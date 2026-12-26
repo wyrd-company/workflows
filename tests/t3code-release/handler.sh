@@ -161,8 +161,8 @@ check "replay reuses the open planner without starting a duplicate" bash -c '[ "
 check "replay skips duplicate start notification" step tell skipped
 check "replay sends a resume turn to the failed unsettled planner" grep -qx 'send thread-0' "$stub/events.log"
 check "resume turn instructs registering operator before handoff" grep -Fq 'git operator set --from source-thread' "$stub/send.message"
-check "resume turn is self-contained with current t3_thread_launch and RESULT rules" \
-    bash -c 'grep -Fq "using \`t3_thread_launch\` (NOT \`delegate_task\`, and without \`notifyOnCompletion\`)" "$1" && grep -Fq "RESULT: {\"status\":\"handed_off\",\"orchestrator_thread_id\":\"<id>\"}" "$1"' _ "$stub/send.message"
+check "resume turn carries the full canonical planning prompt (board, epic task, range, launch, settle, RESULT)" \
+    bash -c 'sed -n "/^Started by Dagu run /,\$p" "$1" | sed "1s/Started by Dagu run .*/Started by Dagu run NORM/" >"$1.body" && sed -n "/^Started by Dagu run /,\$p" "$2" | sed "1s/Started by Dagu run .*/Started by Dagu run NORM/" >"$2.body" && test -s "$1.body" && diff -u "$2.body" "$1.body"' _ "$stub/send.message" "$stub/start.message"
 
 PRECREATE=settled run settled-replay v0.1.14
 check "starts a new planner when earlier planner already settled" test -e "$stub/start.argv"
