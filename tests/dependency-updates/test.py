@@ -390,6 +390,94 @@ check("settling the thread frees the slot, and keeps its head reviewed",
       and saved().get("head") == A and "thread" not in saved(), p.stdout + p.stderr)
 shutil.rmtree(os.path.join(tmp, "state"))
 
+# Provider migration: saved threads from an older provider (e.g. codex) never block the slot
+# or receive new heads; uncompleted heads are requeued onto the current reviewer provider.
+state_file = os.path.join(tmp, "state", "repos", REPO.replace("/", "__") + ".json")
+os.makedirs(os.path.dirname(state_file), exist_ok=True)
+with open(state_file, "w") as f:
+    json.dump({"5": {"head": A, "open": True, "repo": REPO, "thread": "old-codex"}}, f)
+mig = copy.deepcopy(one)
+mig["wait"] = "ok"
+mig["providers"] = {"old-codex": "codex"}
+mig["thread"] = "new-neon"
+# An open Codex thread with only a Codex approval frees the slot and launches a fresh Antigravity thread
+# (which then waits for an Antigravity/Claude verdict rather than reusing old-codex).
+mig["reviews"] = [{"user": {"login": "langley-codex[bot]"}, "state": "APPROVED", "commit_id": A,
+                   "submitted_at": "2026-01-01T00:00:00Z"}]
+p, calls = run(["handle", REPO], mig)
+start = tools(calls, "t3-thread-start")
+check("an open thread from an older provider with only an old-provider approval frees the slot and launches a fresh reviewer",
+      len(start) == 1 and "--thread-id" not in start[0]["args"]
+      and start[0]["args"][start[0]["args"].index("--provider") + 1] == "antigravity"
+      and saved().get("thread") == "new-neon", p.stdout + p.stderr)
+
+# An open old-provider thread whose head already has a current-approver verdict frees the slot without re-reviewing.
+shutil.rmtree(os.path.join(tmp, "state"))
+os.makedirs(os.path.dirname(state_file), exist_ok=True)
+with open(state_file, "w") as f:
+    json.dump({"5": {"head": A, "open": True, "repo": REPO, "thread": "old-codex"}}, f)
+mig_done = copy.deepcopy(mig)
+mig_done["reviews"] = [{"user": {"login": "langley-claude[bot]"}, "state": "APPROVED", "commit_id": A,
+                        "submitted_at": "2026-01-01T00:00:00Z"}]
+p, calls = run(["handle", REPO], mig_done)
+check("an open old-provider thread already approved by a current approver frees the slot without re-reviewing",
+      p.returncode == 0 and not tools(calls, "t3-thread-start") and not saved().get("open")
+      and saved().get("head") == A and "thread" not in saved(), p.stdout + p.stderr)
+
+# If the old-provider thread is open in another repository, freeing it unblocks the current repository
+# and queues the old repository for re-review on the current provider.
+shutil.rmtree(os.path.join(tmp, "state"))
+os.makedirs(os.path.dirname(state_file), exist_ok=True)
+with open(state_file, "w") as f:
+    json.dump({"5": {"head": A, "open": True, "repo": REPO, "thread": "old-codex"}}, f)
+other_mig = copy.deepcopy(mig)
+other_mig["prs"]["TheLangleys/second"] = [{"number": 1, "headRefOid": C,
+                                           "url": "https://github.com/TheLangleys/second/pull/1"}]
+other_mig["checks"][C] = ["pass"]
+other_mig["reviews"] = [{"user": {"login": "langley-codex[bot]"}, "state": "APPROVED", "commit_id": A,
+                         "submitted_at": "2026-01-01T00:00:00Z"},
+                        {"user": {"login": "langley-gemini[bot]"}, "state": "APPROVED", "commit_id": C,
+                         "submitted_at": "2026-01-01T00:00:00Z"}]
+other_mig["pull_seq"] = [
+    {"user": {"login": "renovate[bot]"}, "state": "open", "merged": False,
+     "head": {"sha": A, "repo": {"full_name": REPO}}, "base": {"ref": "main"}},
+    {"user": {"login": "renovate[bot]"}, "state": "open", "merged": False,
+     "head": {"sha": C, "repo": {"full_name": "TheLangleys/second"}}, "base": {"ref": "main"}},
+]
+with open(config, "w") as f:
+    f.write(f"project: /workspace/example\noperator: someone\nrepos: [{REPO}, TheLangleys/second]\n")
+p, calls = run(["handle", "TheLangleys/second"], other_mig)
+start = tools(calls, "t3-thread-start")
+queued = [json.loads(c["stdin"]) for c in tools(calls, "dagu")]
+check("an open old-provider thread in another repository frees the slot, unblocks the queue, and requeues its repo",
+      p.returncode == 0 and len(start) == 1 and any("TheLangleys/second#1" in a for a in start[0]["args"])
+      and {"REPO": REPO} in queued and not saved().get("open") and "thread" not in saved(), p.stdout + p.stderr)
+with open(config, "w") as f:
+    f.write(f"project: /workspace/example\noperator: someone\nrepos: [{REPO}]\n")
+
+# A saved thread from an older provider receiving a new head starts a fresh thread instead of reusing it.
+shutil.rmtree(os.path.join(tmp, "state"))
+os.makedirs(os.path.dirname(state_file), exist_ok=True)
+with open(state_file, "w") as f:
+    json.dump({"5": {"head": A, "open": False, "repo": REPO, "thread": "old-codex"}}, f)
+new_head_mig = copy.deepcopy(one)
+new_head_mig["wait"] = "ok"
+new_head_mig["providers"] = {"old-codex": "codex"}
+new_head_mig["thread"] = "new-neon"
+new_head_mig["prs"][REPO][0]["headRefOid"] = C
+new_head_mig["checks"][C] = ["pass"]
+new_head_mig["pull"]["head"]["sha"] = C
+new_head_mig["reviews"] = [{"user": {"login": "langley-gemini[bot]"}, "state": "APPROVED", "commit_id": C,
+                            "submitted_at": "2026-01-01T00:00:00Z"}]
+p, calls = run(["handle", REPO], new_head_mig)
+start = tools(calls, "t3-thread-start")
+check("a new head for a saved thread from an older provider starts a fresh thread on the current provider",
+      p.returncode == 0 and len(start) == 1 and "--thread-id" not in start[0]["args"]
+      and start[0]["args"][start[0]["args"].index("--provider") + 1] == "antigravity"
+      and "You are its reviewer" in start[0]["stdin"]
+      and saved().get("thread") == "new-neon" and saved().get("head") == C, p.stdout + p.stderr)
+shutil.rmtree(os.path.join(tmp, "state"))
+
 # -- catch-up ----------------------------------------------------------------------------
 p, calls = run(["catch-up"], BASE)
 check("catch-up queues each listed repository with an open update",
