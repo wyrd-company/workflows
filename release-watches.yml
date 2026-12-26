@@ -18,9 +18,9 @@
 #       PROJECT: /workspace/...
 watches:
   # Each stable T3 Code release starts a t3code-client thread that plans the client's
-  # update and dispatches the epic that releases it. The feed is mostly nightlies and
-  # mobile builds, so a stable release falls off it in a day or two: `latest` follows
-  # /releases/latest as well.
+  # update and hands it off to a top-level orchestrator thread. The feed is mostly
+  # nightlies and mobile builds, so a stable release falls off it in a day or two:
+  # `latest` follows /releases/latest as well.
   - name: t3code-stable
     repo: pingdotgg/t3code
     source: [feed]
@@ -35,17 +35,18 @@ watches:
       # Registered to boblangley; the planning thread copies it with git operator set --from
       OPERATOR_SOURCE: mcp:launch:877a19b14dec383d4cd296c4ea0dcfc3ede2b009e5a1722eb06487028d83e7f0
 
-  # Each stable T3 Code release starts a Kiroshi thread that plans the release-input
-  # refresh, derivation verification, and Kiroshi release. Follows /releases/latest as
-  # well because nightlies and mobile builds push stable releases off the Atom feed.
+  # Each stable @wyrd-company/t3code-lib release starts the Kiroshi handler, which runs
+  # only when both the targeted T3 Code version and t3code-lib version are newer than
+  # Kiroshi's current pins. This sequences Kiroshi after t3code-client finishes updating
+  # and publishing. `coalesce: all` avoids release-watch's version_key hyphen split on
+  # `t3code-lib@X.Y.Z` tags; `latest` is omitted because only t3code-cli is marked latest.
   - name: kiroshi-t3code-stable
-    repo: pingdotgg/t3code
-    source: [feed]
-    latest: true
+    repo: wyrd-company/t3code-client
+    source: [webhook, feed]
     match:
-      tag: '^v\d+\.\d+\.\d+$'
+      tag: '^t3code-lib@\d+\.\d+\.\d+$'
       prerelease: false
-    coalesce: newest
+    coalesce: all
     run: kiroshi-release
     params:
       PROJECT: /workspace/t3code/kiroshi
