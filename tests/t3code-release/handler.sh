@@ -3,9 +3,10 @@
 # of workflows main, its t3 test stub and a notify-send stub of its own (stubs/), against
 # a scratch t3code-client project whose package.json pins T3 Code 0.1.13. Checks that a
 # newer release starts the planning thread, instructs top-level handoff and settle,
-# notifies once, and waits for completion; that a reused thread skips duplicate
-# notifications; that a failed thread fails the run and alerts; that the pinned or an
-# older release does nothing; and that a missing pin or watch param fails and notifies.
+# notifies once, waits and verifies the structured RESULT line; that missing/failed/
+# incomplete handoff results fail and alert; that an open thread is reused without
+# duplicate notification while a settled thread starts a new planner; that the pinned or
+# an older release does nothing; and that a missing pin or watch param fails and notifies.
 # Usage: tests/t3code-release/handler.sh   (WORKFLOWS_MAIN=<main checkout> [/workflows/main])
 set -euo pipefail
 
@@ -21,7 +22,10 @@ check() { # check DESCRIPTION COMMAND...
     if "$@" >/dev/null 2>&1; then echo "ok   $case_name: $what"; else echo "FAIL $case_name: $what" >&2; failures=$((failures + 1)); fi
 }
 
-# [PIN=VERSION] [PRECREATE=1] [STUB_T3_STATUS=STATUS] run NAME TAG [PARAM=VALUE...]: one handler run
+default_reply='Handed off.
+RESULT: {"status":"handed_off","orchestrator_thread_id":"thread-orch-1"}'
+
+# [PIN=VERSION] [PRECREATE=open|settled] [STUB_T3_STATUS=STATUS] [REPLY=TEXT] run NAME TAG [PARAM=VALUE...]
 run() {
     case_name=$1
     local tag=$2; shift 2
@@ -31,15 +35,21 @@ run() {
     mkdir -p "$stub" "$project/main/packages/t3code-lib"
     # PIN= runs with no package.json
     [ -z "${PIN-0.1.13}" ] || echo "{\"devDependencies\": {\"t3\": \"${PIN-0.1.13}\"}}" >"$project/main/packages/t3code-lib/package.json"
-    if [ "${PRECREATE:-0}" = "1" ]; then
+    if [ "${PRECREATE:-}" = "open" ]; then
         jq -n --arg title "Plan and release t3code-client for T3 Code $tag" \
-            '[{threadId: "thread-existing", title: $title, status: "completed", archived: false, settledAt: null}]' \
+            '[{threadId: "thread-existing", title: $title, status: "completed", archived: false, settled: false}]' \
+            >"$stub/threads.json"
+    elif [ "${PRECREATE:-}" = "settled" ]; then
+        jq -n --arg title "Plan and release t3code-client for T3 Code $tag" \
+            '[{threadId: "thread-settled", title: $title, status: "completed", archived: false, settled: true}]' \
             >"$stub/threads.json"
     fi
+    printf '%s\n' "${REPLY-$default_reply}" >"$stub/reply.txt"
     cat >"$dir/base.yml" <<EOB
 env:
   - STUB_STATE: $stub
   - STUB_T3_STATUS: ${STUB_T3_STATUS:-completed}
+  - STUB_T3_REPLY_FILE: $stub/reply.txt
   - NTFY_TOPIC: sample-topic
   - XDG_STATE_HOME: $dir/xdg
   - PATH: $root/tests/t3code-release/stubs:$main/tests/reactions/stubs:$main/bin:${PATH}
@@ -76,20 +86,51 @@ check "titled for the release" grep -q -- '--title Plan and release t3code-clien
 check "copying the operator from the source thread" grep -q 'git operator set --from source-thread' "$stub/start.message"
 check "naming the pinned version" grep -q 'pins T3 Code 0.1.13' "$stub/start.message"
 check "and covering every release since it" grep -q 'cover every stable release after 0.1.13 up to v0.1.14' "$stub/start.message"
+check "resuming handoff when a planned epic lacks an orchestrator" \
+    grep -Fq 'planned epic exists for v0.1.14 but its orchestrator was never launched' "$stub/start.message"
 check "handing off to a top-level thread via t3_thread_launch without delegate_task" \
     grep -Fq 'using `t3_thread_launch` (not `delegate_task`, and without `notifyOnCompletion`), targeting Codex `gpt-6.2-sol` at `reasoningEffort` high' "$stub/start.message"
 check "and settling itself via t3_thread_organize" grep -Fq 'settle this thread with `t3_thread_organize` (`action: "settle"`)' "$stub/start.message"
+check "and requiring a structured RESULT line" grep -Fq 'RESULT: {"status":"handed_off","orchestrator_thread_id":"<id>"}' "$stub/start.message"
 check "and leaving no unexpanded template variables" bash -c '! grep -q "\${" "$1"' _ "$stub/start.message"
 check "and the run that started it" grep -Eq 'Started by Dagu run t3code-release/[0-9a-f-]+' "$stub/start.message"
 check "and notifies with the thread" grep -q -- '--url https://t3/thread-0' "$stub/notify.log"
 check "and waits for the planning thread to finish" step done succeeded
+check "and verifies the handoff result" step verify succeeded
 
-PRECREATE=1 run reused v0.1.14
-check "succeeds when reusing an existing thread" grep -q 'Result: Succeeded' <<<"$status"
+REPLY='Already orchestrated.
+RESULT: {"status":"skipped","reason":"epic already orchestrated in thread-orch-0"}' run skipped-result v0.1.14
+check "accepts a verified skipped result" grep -q 'Result: Succeeded' <<<"$status"
+check "passes verify on skipped result" step verify succeeded
+
+REPLY='Could not launch the orchestrator.' run missing-result v0.1.14
+check "fails when planner completes without a RESULT line" grep -q 'Result: Failed' <<<"$status"
+check "fails the wait step on missing RESULT" step done failed
+check "alerts on missing RESULT" grep -Fq 't3code-release failed for v0.1.14' "$stub/notify.log"
+
+REPLY='Launch blocked.
+RESULT: {"status":"failed","reason":"t3_thread_launch failed"}' run failed-result v0.1.14
+check "fails when planner reports status failed" grep -q 'Result: Failed' <<<"$status"
+check "fails the wait step on failed RESULT" step done failed
+check "alerts on failed RESULT" grep -Fq 't3code-release failed for v0.1.14' "$stub/notify.log"
+
+REPLY='Handed off.
+RESULT: {"status":"handed_off"}' run missing-orch-id v0.1.14
+check "fails when handed_off omits orchestrator_thread_id" grep -q 'Result: Failed' <<<"$status"
+check "fails verify when orchestrator_thread_id is missing" step verify failed
+check "alerts when orchestrator_thread_id is missing" grep -Fq 't3code-release failed for v0.1.14' "$stub/notify.log"
+
+PRECREATE=open run reused v0.1.14
+check "succeeds when reusing an open thread" grep -q 'Result: Succeeded' <<<"$status"
 check "reuses the thread without starting a new one" test ! -e "$stub/start.argv"
 check "skips duplicate start notification" step tell skipped
 check "writes no notification on reuse" test ! -e "$stub/notify.log"
-check "still waits for the reused thread" step done succeeded
+check "still waits and verifies the reused thread" step verify succeeded
+
+PRECREATE=settled run settled-replay v0.1.14
+check "starts a new planner when earlier planner already settled" test -e "$stub/start.argv"
+check "notifies for the replacement planner" grep -q -- '--url https://t3/thread-1' "$stub/notify.log"
+check "succeeds after verifying replacement handoff" grep -q 'Result: Succeeded' <<<"$status"
 
 STUB_T3_STATUS=failed run failed-thread v0.1.14
 check "sends the start notification before waiting" grep -q -- '--url https://t3/thread-0' "$stub/notify.log"

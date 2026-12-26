@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # gh stand-in for tests/kiroshi-release/handler.sh: handles `gh api` reads of
-# packages/t3code-lib/package.json at ref=$TAG and logs calls to $STUB_STATE/gh.log.
+# releases/tags/<tag> and contents/packages/t3code-lib/package.json at ref=$TAG,
+# logging every call to $STUB_STATE/gh.log.
 set -euo pipefail
 printf 'GH_REPO=%s gh %s\n' "${GH_REPO:-}" "$*" >>"${STUB_STATE:?}/gh.log"
 if [ "${STUB_GH_FAIL:-0}" = "1" ]; then
@@ -11,9 +12,30 @@ if [ "${1:-}" != "api" ]; then
     echo "gh stub: unexpected command $*" >&2
     exit 2
 fi
-if [ -z "${STUB_TARGET_T3:-}" ]; then
-    printf '{}' | base64 -w 0
-else
-    printf '{"devDependencies":{"t3":"%s"}}' "$STUB_TARGET_T3" | base64 -w 0
-fi
-printf '\n'
+path=""
+for arg in "$@"; do
+    case "$arg" in
+        repos/*) path=$arg; break ;;
+    esac
+done
+case "$path" in
+    repos/*/releases/tags/*)
+        if [ "${STUB_GH_RELEASE_MISSING:-0}" = "1" ]; then
+            echo "HTTP 404: Not Found" >&2
+            exit 1
+        fi
+        printf '{"draft":%s,"prerelease":%s}\n' "${STUB_GH_RELEASE_DRAFT:-false}" "${STUB_GH_RELEASE_PRERELEASE:-false}"
+        ;;
+    repos/*/contents/packages/t3code-lib/package.json)
+        if [ -z "${STUB_TARGET_T3:-}" ]; then
+            printf '{}' | base64 -w 0
+        else
+            printf '{"devDependencies":{"t3":"%s"}}' "$STUB_TARGET_T3" | base64 -w 0
+        fi
+        printf '\n'
+        ;;
+    *)
+        echo "gh stub: unexpected api path $path" >&2
+        exit 2
+        ;;
+esac

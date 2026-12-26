@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Runs dags/kiroshi-release.yml in a scratch Dagu, with the shared sub-DAGs and scripts
-# of workflows main, its t3 test stub and local gh/notify-send stubs (stubs/), against
-# a scratch kiroshi project whose release-inputs/*.json pin upstream T3 Code releases
-# and whose packages/service/package.json pins @wyrd-company/t3code-lib. Checks that a
-# t3code-lib release advancing BOTH target T3 Code and t3code-lib starts the planning
-# thread, instructs top-level handoff and settle, notifies once, and waits; that
-# advancing only one of the two does nothing; that reused threads skip duplicate
-# notifications; and that invalid tags, prereleases, API errors, or missing pins fail
-# and alert.
+# of workflows main, its t3/npm test stubs and local gh/notify-send stubs (stubs/),
+# against a scratch kiroshi project whose release-inputs/*.json pin upstream T3 Code
+# releases and whose packages/service/package.json pins @wyrd-company/t3code-lib.
+# Checks that a published t3code-lib release advancing BOTH target T3 Code and
+# t3code-lib starts the planning thread, instructs top-level handoff and settle,
+# notifies once, waits and verifies the structured RESULT line; that tag-only or
+# unpublished-npm replays fail before planning or notifying; that advancing only one of
+# the two pins does nothing; that missing/failed/incomplete handoffs fail and alert; and
+# that invalid tags, prereleases, API errors, or missing pins fail and alert.
 # Usage: tests/kiroshi-release/handler.sh   (WORKFLOWS_MAIN=<main checkout> [/workflows/main])
 set -euo pipefail
 
@@ -23,8 +24,13 @@ check() { # check DESCRIPTION COMMAND...
     if "$@" >/dev/null 2>&1; then echo "ok   $case_name: $what"; else echo "FAIL $case_name: $what" >&2; failures=$((failures + 1)); fi
 }
 
+default_reply='Handed off.
+RESULT: {"status":"handed_off","orchestrator_thread_id":"thread-kiroshi-orch-1"}'
+
 # [INPUTS="0.1.9 0.1.16 0.1.17"] [PIN_LIB=0.11.0] [TARGET_T3=0.1.18] [BAD_INPUT=1]
-# [GH_FAIL=1] [PRECREATE=1] [STUB_T3_STATUS=STATUS] run NAME TAG [PARAM=VALUE...]
+# [GH_FAIL=1] [GH_RELEASE_MISSING=1] [GH_RELEASE_DRAFT=true] [GH_RELEASE_PRERELEASE=true]
+# [NPM_PUBLISHED=0] [PRECREATE=open|settled] [STUB_T3_STATUS=STATUS] [REPLY=TEXT]
+# run NAME TAG [PARAM=VALUE...]
 run() {
     case_name=$1
     local tag=$2; shift 2
@@ -44,17 +50,31 @@ run() {
         printf '{"dependencies": {"@wyrd-company/t3code-lib": "%s"}}\n' "${PIN_LIB-0.11.0}" \
             >"$project/main/packages/service/package.json"
     fi
-    if [ "${PRECREATE:-0}" = "1" ]; then
-        jq -n --arg title "Refresh and plan Kiroshi release for T3 Code v${TARGET_T3-0.1.18}" \
-            '[{threadId: "thread-existing", title: $title, status: "completed", archived: false, settledAt: null}]' \
+    local lib_ver="${tag#t3code-lib@}"
+    if [ "${NPM_PUBLISHED:-1}" = "1" ]; then
+        touch "$stub/npm-@wyrd-company_t3code-lib@$lib_ver"
+    fi
+    local expected_title="Refresh and plan Kiroshi release for T3 Code v${TARGET_T3-0.1.18} (t3code-lib $lib_ver)"
+    if [ "${PRECREATE:-}" = "open" ]; then
+        jq -n --arg title "$expected_title" \
+            '[{threadId: "thread-existing", title: $title, status: "completed", archived: false, settled: false}]' \
+            >"$stub/threads.json"
+    elif [ "${PRECREATE:-}" = "settled" ]; then
+        jq -n --arg title "$expected_title" \
+            '[{threadId: "thread-settled", title: $title, status: "completed", archived: false, settled: true}]' \
             >"$stub/threads.json"
     fi
+    printf '%s\n' "${REPLY-$default_reply}" >"$stub/reply.txt"
     cat >"$dir/base.yml" <<EOB
 env:
   - STUB_STATE: $stub
   - STUB_T3_STATUS: ${STUB_T3_STATUS:-completed}
+  - STUB_T3_REPLY_FILE: $stub/reply.txt
   - STUB_TARGET_T3: ${TARGET_T3-0.1.18}
   - STUB_GH_FAIL: ${GH_FAIL:-0}
+  - STUB_GH_RELEASE_MISSING: ${GH_RELEASE_MISSING:-0}
+  - STUB_GH_RELEASE_DRAFT: ${GH_RELEASE_DRAFT:-false}
+  - STUB_GH_RELEASE_PRERELEASE: ${GH_RELEASE_PRERELEASE:-false}
   - NTFY_TOPIC: sample-topic
   - XDG_STATE_HOME: $dir/xdg
   - PATH: $root/tests/kiroshi-release/stubs:$main/tests/reactions/stubs:$main/bin:${PATH}
@@ -77,18 +97,22 @@ EOB
     (cd "$dir" && dagu start --config "$dir/config.yml" "$root/dags/kiroshi-release.yml" -- \
         WATCH=kiroshi-t3code-stable REPO=wyrd-company/t3code-client TAG="$tag" VERSION="$tag" PRERELEASE=false \
         URL="https://github.com/wyrd-company/t3code-client/releases/tag/$tag" \
-        PROJECT="$project" OPERATOR_SOURCE=source-thread WAIT_SEC=30 POLL_SEC=1 "$@" >/dev/null 2>&1) || true
+        PROJECT="$project" OPERATOR_SOURCE=source-thread WAIT_SEC=30 NPM_WAIT_SEC=0 POLL_SEC=1 "$@" >/dev/null 2>&1) || true
     status=$(dagu status --config "$dir/config.yml" "$root/dags/kiroshi-release.yml" 2>/dev/null)
 }
 step() { grep -Eq "$1 .*\\[$2\\]|$1 \\[$2\\]" <<<"$status"; }
 
 run newer t3code-lib@0.13.0
-check "queries GitHub with GH_REPO for the t3code-lib release tag" \
+check "verifies published GitHub Release via gh api" \
+    grep -Fq 'GH_REPO=wyrd-company/t3code-client gh api -X GET repos/wyrd-company/t3code-client/releases/tags/t3code-lib%400.13.0' "$stub/gh.log"
+check "queries GitHub with GH_REPO for the t3code-lib release tag manifest" \
     grep -Fq 'GH_REPO=wyrd-company/t3code-client gh api -X GET repos/wyrd-company/t3code-client/contents/packages/t3code-lib/package.json -f ref=t3code-lib@0.13.0 --jq .content' "$stub/gh.log"
+check "confirms npm publication before planning" step published succeeded
 check "starts the planning thread" step plan succeeded
 check "in the kiroshi project, on Gemini Neon at high thought level" \
     grep -q -- "--provider antigravity --model gemini-4-neon --option thought_level=high $project -" "$stub/start.argv"
-check "titled for the targeted T3 Code release" grep -q -- '--title Refresh and plan Kiroshi release for T3 Code v0.1.18' "$stub/start.argv"
+check "titled with both target T3 Code and t3code-lib versions" \
+    grep -q -- '--title Refresh and plan Kiroshi release for T3 Code v0.1.18 (t3code-lib 0.13.0)' "$stub/start.argv"
 check "copying the operator from the source thread" grep -q 'git operator set --from source-thread' "$stub/start.message"
 check "naming the published t3code-lib release and target T3 Code version" \
     grep -Fq '`@wyrd-company/t3code-lib@0.13.0` (https://github.com/wyrd-company/t3code-client/releases/tag/t3code-lib@0.13.0) is published targeting upstream T3 Code v0.1.18' "$stub/start.message"
@@ -96,24 +120,88 @@ check "naming the latest semver pinned T3 version (0.1.17 over 0.1.9) and pinned
     grep -Fq 'is T3 Code 0.1.17 (`main/release-inputs/v0.1.17.json`) and `packages/service/package.json` pins `@wyrd-company/t3code-lib` 0.11.0' "$stub/start.message"
 check "instructing the t3code-lib bump in packages/service/package.json" \
     grep -Fq 'bump `@wyrd-company/t3code-lib` in `packages/service/package.json` (and lockfile, service code, and tests as needed) from 0.11.0 to 0.13.0' "$stub/start.message"
+check "forwarding newer t3code-lib to an active same-target orchestrator" \
+    grep -Fq 'message that orchestrator thread via `t3_thread_send` to bump to `@wyrd-company/t3code-lib@0.13.0`' "$stub/start.message"
+check "resuming handoff when a planned epic lacks an orchestrator" \
+    grep -Fq 'planned epic exists for v0.1.18 but its orchestrator was never launched' "$stub/start.message"
+check "avoiding overlapping orchestrators on catch-up polls" \
+    grep -Fq 'two Kiroshi release orchestrators do not overlap' "$stub/start.message"
 check "and covering every release since it" grep -Fq 'Cover every stable T3 Code release after 0.1.17 up to v0.1.18' "$stub/start.message"
 check "specifying boot,unit,browser for stock-reference.mjs" grep -Fq 'scripts/stock-reference.mjs` check and build (with `--checks boot,unit,browser`' "$stub/start.message"
 check "specifying typecheck,boot,unit,browser for kiroshi-build.mjs" grep -Fq 'scripts/kiroshi-build.mjs` check and build with `--checks typecheck,boot,unit,browser`' "$stub/start.message"
 check "handing off to a top-level thread via t3_thread_launch without delegate_task" \
     grep -Fq 'using `t3_thread_launch` (not `delegate_task`, and without `notifyOnCompletion`), favoring Gemini Neon' "$stub/start.message"
 check "and settling itself via t3_thread_organize" grep -Fq 'settle this thread with `t3_thread_organize` (`action: "settle"`)' "$stub/start.message"
+check "and requiring a structured RESULT line" grep -Fq 'RESULT: {"status":"handed_off","orchestrator_thread_id":"<id>"}' "$stub/start.message"
 check "and leaving no unexpanded template variables" bash -c '! grep -q "\${" "$1"' _ "$stub/start.message"
 check "and the run that started it" grep -Eq 'Started by Dagu run kiroshi-release/[0-9A-Za-z-]+ \(watch kiroshi-t3code-stable\)' "$stub/start.message"
 check "and notifies with the thread" grep -Fq -- '--url https://t3/thread-0' "$stub/notify.log"
 check "and names Kiroshi in the notification title" grep -Fq 'T3 Code v0.1.18 ready for Kiroshi' "$stub/notify.log"
 check "and waits for the planning thread to finish" step done succeeded
+check "and verifies the handoff result" step verify succeeded
 
-PRECREATE=1 run reused t3code-lib@0.13.0
-check "succeeds when reusing an existing thread" grep -q 'Result: Succeeded' <<<"$status"
+# Same target T3 Code with newer t3code-lib uses a distinct thread title
+run same-target-newer-lib t3code-lib@0.13.1
+check "uses a distinct title carrying t3code-lib 0.13.1" \
+    grep -q -- '--title Refresh and plan Kiroshi release for T3 Code v0.1.18 (t3code-lib 0.13.1)' "$stub/start.argv"
+
+# Publication guards before planning or notifying
+GH_RELEASE_MISSING=1 run tag-only-replay t3code-lib@0.13.0 SOURCE=replay PRERELEASE=unknown PUBLISHED_AT=
+check "rejects tag-only replay when no published GitHub Release exists" grep -q 'Result: Failed' <<<"$status"
+check "fails release_check on tag-only replay" step release_check failed
+check "starts no thread on tag-only replay" test ! -e "$stub/start.argv"
+check "does not send start notification on tag-only replay" bash -c '! grep -Fq "ready for Kiroshi" "$1"' _ "$stub/notify.log"
+check "alerts on tag-only replay failure" grep -Fq 'kiroshi-release failed for t3code-lib@0.13.0' "$stub/notify.log"
+
+GH_RELEASE_DRAFT=true run draft-release-replay t3code-lib@0.13.0 SOURCE=replay PRERELEASE=unknown
+check "rejects draft GitHub Release on replay" grep -q 'Result: Failed' <<<"$status"
+check "starts no thread for draft release" test ! -e "$stub/start.argv"
+
+GH_RELEASE_PRERELEASE=true run prerelease-api-replay t3code-lib@0.13.0 SOURCE=replay PRERELEASE=unknown
+check "rejects prerelease GitHub Release even when PRERELEASE=unknown" grep -q 'Result: Failed' <<<"$status"
+check "starts no thread for prerelease release" test ! -e "$stub/start.argv"
+
+NPM_PUBLISHED=0 run npm-unpublished t3code-lib@0.13.0
+check "fails when npm package is not yet published" grep -q 'Result: Failed' <<<"$status"
+check "fails published step when npm is missing" step published failed
+check "starts no thread before npm publication" test ! -e "$stub/start.argv"
+check "does not send start notification before npm publication" bash -c '! grep -Fq "ready for Kiroshi" "$1"' _ "$stub/notify.log"
+check "alerts when npm package is missing" grep -Fq 'kiroshi-release failed for t3code-lib@0.13.0' "$stub/notify.log"
+
+# Planner RESULT validation
+REPLY='Already covered.
+RESULT: {"status":"skipped","reason":"active orchestrator already covers v0.1.18 and t3code-lib 0.13.0"}' run skipped-result t3code-lib@0.13.0
+check "accepts a verified skipped result" grep -q 'Result: Succeeded' <<<"$status"
+check "passes verify on skipped result" step verify succeeded
+
+REPLY='Could not launch the orchestrator.' run missing-result t3code-lib@0.13.0
+check "fails when planner finishes without RESULT line" grep -q 'Result: Failed' <<<"$status"
+check "fails wait step on missing RESULT" step done failed
+check "alerts on missing RESULT" grep -Fq 'kiroshi-release failed for t3code-lib@0.13.0' "$stub/notify.log"
+
+REPLY='Blocked.
+RESULT: {"status":"failed","reason":"launch failed"}' run failed-result t3code-lib@0.13.0
+check "fails when planner reports failed RESULT" grep -q 'Result: Failed' <<<"$status"
+check "fails wait step on failed RESULT" step done failed
+check "alerts on failed RESULT" grep -Fq 'kiroshi-release failed for t3code-lib@0.13.0' "$stub/notify.log"
+
+REPLY='Handed off.
+RESULT: {"status":"handed_off"}' run missing-orch-id t3code-lib@0.13.0
+check "fails when handed_off omits orchestrator_thread_id" grep -q 'Result: Failed' <<<"$status"
+check "fails verify when orchestrator_thread_id is missing" step verify failed
+check "alerts when orchestrator_thread_id is missing" grep -Fq 'kiroshi-release failed for t3code-lib@0.13.0' "$stub/notify.log"
+
+PRECREATE=open run reused t3code-lib@0.13.0
+check "succeeds when reusing an open thread" grep -q 'Result: Succeeded' <<<"$status"
 check "reuses the thread without starting a new one" test ! -e "$stub/start.argv"
 check "skips duplicate start notification" step tell skipped
 check "writes no notification on reuse" test ! -e "$stub/notify.log"
-check "still waits for the reused thread" step done succeeded
+check "still waits and verifies the reused thread" step verify succeeded
+
+PRECREATE=settled run settled-replay t3code-lib@0.13.0
+check "starts a new planner when earlier planner already settled" test -e "$stub/start.argv"
+check "notifies for the replacement planner" grep -Fq -- '--url https://t3/thread-1' "$stub/notify.log"
+check "succeeds after verifying replacement handoff" grep -q 'Result: Succeeded' <<<"$status"
 
 STUB_T3_STATUS=failed run failed-thread t3code-lib@0.13.0
 check "a failed planning thread still sends the start notification" grep -Fq -- '--url https://t3/thread-0' "$stub/notify.log"
