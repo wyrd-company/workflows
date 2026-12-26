@@ -4,11 +4,13 @@
 # against a scratch kiroshi project whose release-inputs/*.json pin upstream T3 Code
 # releases and whose packages/service/package.json pins @wyrd-company/t3code-lib.
 # Checks that a published t3code-lib release advancing BOTH target T3 Code and
-# t3code-lib starts the planning thread, instructs top-level handoff and settle,
-# notifies once, waits and verifies the structured RESULT line; that tag-only or
-# unpublished-npm replays fail before planning or notifying; that advancing only one of
-# the two pins does nothing; that missing/failed/incomplete handoffs fail and alert; and
-# that invalid tags, prereleases, API errors, or missing pins fail and alert.
+# t3code-lib starts the planning thread, instructs operator registration before handoff,
+# top-level handoff and settle, notifies once, waits and verifies the structured RESULT
+# line; that tag-only or unpublished-npm replays fail before planning or notifying; that
+# advancing only one of the two pins does nothing; that an open running or confirmed
+# thread is reused without duplicate sends/notifications while a replay after a failed
+# unsettled planner sends a resume turn; that missing/failed/incomplete handoffs fail and
+# alert; and that invalid tags, prereleases, API errors, or missing pins fail and alert.
 # Usage: tests/kiroshi-release/handler.sh   (WORKFLOWS_MAIN=<main checkout> [/workflows/main])
 set -euo pipefail
 
@@ -29,12 +31,13 @@ RESULT: {"status":"handed_off","orchestrator_thread_id":"thread-kiroshi-orch-1"}
 
 # [INPUTS="0.1.9 0.1.16 0.1.17"] [PIN_LIB=0.11.0] [TARGET_T3=0.1.18] [BAD_INPUT=1]
 # [GH_FAIL=1] [GH_RELEASE_MISSING=1] [GH_RELEASE_DRAFT=true] [GH_RELEASE_PRERELEASE=true]
-# [NPM_PUBLISHED=0] [PRECREATE=open|settled] [STUB_T3_STATUS=STATUS] [REPLY=TEXT]
+# [NPM_PUBLISHED=0] [PRECREATE=open|settled] [STUB_T3_STATUS=STATUS]
+# [STUB_T3_RUNNING_SHOWS=N] [STUB_T3_PENDING=N] [REPLY=TEXT] [REUSE_DIR=NAME]
 # run NAME TAG [PARAM=VALUE...]
 run() {
     case_name=$1
     local tag=$2; shift 2
-    local dir="$scratch/$case_name"
+    local dir="$scratch/${REUSE_DIR:-$case_name}"
     local -x DAGU_HOME="$dir/dagu-home"
     stub="$dir/stub" project="$dir/kiroshi"
     mkdir -p "$stub" "$project/main/release-inputs" "$project/main/packages/service"
@@ -69,6 +72,8 @@ run() {
 env:
   - STUB_STATE: $stub
   - STUB_T3_STATUS: ${STUB_T3_STATUS:-completed}
+  - STUB_T3_RUNNING_SHOWS: ${STUB_T3_RUNNING_SHOWS:-0}
+  - STUB_T3_PENDING: ${STUB_T3_PENDING:-0}
   - STUB_T3_REPLY_FILE: $stub/reply.txt
   - STUB_TARGET_T3: ${TARGET_T3-0.1.18}
   - STUB_GH_FAIL: ${GH_FAIL:-0}
@@ -113,19 +118,20 @@ check "in the kiroshi project, on Gemini Neon at high thought level" \
     grep -q -- "--provider antigravity --model gemini-4-neon --option thought_level=high $project -" "$stub/start.argv"
 check "titled with both target T3 Code and t3code-lib versions" \
     grep -q -- '--title Refresh and plan Kiroshi release for T3 Code v0.1.18 (t3code-lib 0.13.0)' "$stub/start.argv"
-check "copying the operator from the source thread" grep -q 'git operator set --from source-thread' "$stub/start.message"
+check "registering and confirming operator before commit, push, or handoff" \
+    grep -Fq 'run `git operator set --from source-thread` and confirm `git operator` prints the operator handle first — before any commit, push, or `t3_thread_launch` handoff' "$stub/start.message"
 check "naming the published t3code-lib release and target T3 Code version" \
     grep -Fq '`@wyrd-company/t3code-lib@0.13.0` (https://github.com/wyrd-company/t3code-client/releases/tag/t3code-lib@0.13.0) is published targeting upstream T3 Code v0.1.18' "$stub/start.message"
 check "naming the latest semver pinned T3 version (0.1.17 over 0.1.9) and pinned lib" \
     grep -Fq 'is T3 Code 0.1.17 (`main/release-inputs/v0.1.17.json`) and `packages/service/package.json` pins `@wyrd-company/t3code-lib` 0.11.0' "$stub/start.message"
 check "instructing the t3code-lib bump in packages/service/package.json" \
     grep -Fq 'bump `@wyrd-company/t3code-lib` in `packages/service/package.json` (and lockfile, service code, and tests as needed) from 0.11.0 to 0.13.0' "$stub/start.message"
-check "forwarding newer t3code-lib to an active same-target orchestrator" \
-    grep -Fq 'message that orchestrator thread via `t3_thread_send` to bump to `@wyrd-company/t3code-lib@0.13.0`' "$stub/start.message"
+check "forwarding newer t3code-lib with confirmation before handoff" \
+    grep -Fq 'wait for its confirmation (via `t3_thread_wait`/`t3_thread_read` and the epic task record) that it recorded the updated target' "$stub/start.message"
 check "resuming handoff when a planned epic lacks an orchestrator" \
     grep -Fq 'planned epic exists for v0.1.18 but its orchestrator was never launched' "$stub/start.message"
-check "avoiding overlapping orchestrators on catch-up polls" \
-    grep -Fq 'two Kiroshi release orchestrators do not overlap' "$stub/start.message"
+check "stopping without steps 4-5 when extending an older orchestrator, or confirming older stopped before superseding" \
+    bash -c 'grep -Fq "stop without running steps 4–5" "$1" && grep -Fq "confirming the older orchestrator has stopped before continuing to steps 4–5" "$1"' _ "$stub/start.message"
 check "and covering every release since it" grep -Fq 'Cover every stable T3 Code release after 0.1.17 up to v0.1.18' "$stub/start.message"
 check "specifying boot,unit,browser for stock-reference.mjs" grep -Fq 'scripts/stock-reference.mjs` check and build (with `--checks boot,unit,browser`' "$stub/start.message"
 check "specifying typecheck,boot,unit,browser for kiroshi-build.mjs" grep -Fq 'scripts/kiroshi-build.mjs` check and build with `--checks typecheck,boot,unit,browser`' "$stub/start.message"
@@ -192,11 +198,34 @@ check "fails verify when orchestrator_thread_id is missing" step verify failed
 check "alerts when orchestrator_thread_id is missing" grep -Fq 'kiroshi-release failed for t3code-lib@0.13.0' "$stub/notify.log"
 
 PRECREATE=open run reused t3code-lib@0.13.0
-check "succeeds when reusing an open thread" grep -q 'Result: Succeeded' <<<"$status"
+check "succeeds when reusing an open confirmed thread" grep -q 'Result: Succeeded' <<<"$status"
 check "reuses the thread without starting a new one" test ! -e "$stub/start.argv"
 check "skips duplicate start notification" step tell skipped
 check "writes no notification on reuse" test ! -e "$stub/notify.log"
+check "does not send a duplicate turn to a confirmed planner" test ! -e "$stub/send.message"
 check "still waits and verifies the reused thread" step verify succeeded
+
+PRECREATE=open STUB_T3_RUNNING_SHOWS=1 run reused-running t3code-lib@0.13.0
+check "succeeds when reusing a still-running planner" grep -q 'Result: Succeeded' <<<"$status"
+check "skips duplicate start notification for running planner" step tell skipped
+check "does not send a duplicate turn to a running planner" test ! -e "$stub/send.message"
+check "waits until running planner finishes and verifies" step verify succeeded
+
+PRECREATE=open STUB_T3_PENDING=1 run reused-pending-request t3code-lib@0.13.0
+check "fails when reused thread waits on a pending request" grep -q 'Result: Failed' <<<"$status"
+check "does not answer pending request with a resume message" test ! -e "$stub/send.message"
+
+# Replay against the same isolated state after a failed unsettled planner sends a resume turn
+REPLY='Blocked.
+RESULT: {"status":"failed","reason":"t3_thread_launch failed"}' run replay-failed-1 t3code-lib@0.13.0
+check "first run fails on failed planner RESULT" grep -q 'Result: Failed' <<<"$status"
+check "first run recorded one start and no send" bash -c 'grep -qx "start thread-0" "$1" && ! grep -q "^send " "$1"' _ "$stub/events.log"
+REUSE_DIR=replay-failed-1 REPLY='Blocked.
+RESULT: {"status":"failed","reason":"t3_thread_launch failed"}' run replay-failed-2 t3code-lib@0.13.0
+check "replay reuses the open planner without starting a duplicate" bash -c '[ "$(grep -c "^start " "$1")" -eq 1 ]' _ "$stub/events.log"
+check "replay skips duplicate start notification" step tell skipped
+check "replay sends a resume turn to the failed unsettled planner" grep -qx 'send thread-0' "$stub/events.log"
+check "resume turn instructs registering operator before handoff" grep -Fq 'git operator set --from source-thread' "$stub/send.message"
 
 PRECREATE=settled run settled-replay t3code-lib@0.13.0
 check "starts a new planner when earlier planner already settled" test -e "$stub/start.argv"

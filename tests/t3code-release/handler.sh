@@ -2,11 +2,13 @@
 # Runs dags/t3code-release.yml in a scratch Dagu, with the shared sub-DAGs and scripts
 # of workflows main, its t3 test stub and a notify-send stub of its own (stubs/), against
 # a scratch t3code-client project whose package.json pins T3 Code 0.1.13. Checks that a
-# newer release starts the planning thread, instructs top-level handoff and settle,
-# notifies once, waits and verifies the structured RESULT line; that missing/failed/
-# incomplete handoff results fail and alert; that an open thread is reused without
-# duplicate notification while a settled thread starts a new planner; that the pinned or
-# an older release does nothing; and that a missing pin or watch param fails and notifies.
+# newer release starts the planning thread, instructs operator registration before
+# handoff, top-level handoff and settle, notifies once, waits and verifies the structured
+# RESULT line; that missing/failed/incomplete handoff results fail and alert; that an
+# open running or confirmed thread is reused without duplicate sends/notifications while
+# a replay after a failed unsettled planner sends a resume turn; that a settled thread
+# starts a new planner; that the pinned or an older release does nothing; and that a
+# missing pin or watch param fails and notifies.
 # Usage: tests/t3code-release/handler.sh   (WORKFLOWS_MAIN=<main checkout> [/workflows/main])
 set -euo pipefail
 
@@ -25,11 +27,12 @@ check() { # check DESCRIPTION COMMAND...
 default_reply='Handed off.
 RESULT: {"status":"handed_off","orchestrator_thread_id":"thread-orch-1"}'
 
-# [PIN=VERSION] [PRECREATE=open|settled] [STUB_T3_STATUS=STATUS] [REPLY=TEXT] run NAME TAG [PARAM=VALUE...]
+# [PIN=VERSION] [PRECREATE=open|settled] [STUB_T3_STATUS=STATUS] [STUB_T3_RUNNING_SHOWS=N]
+# [STUB_T3_PENDING=N] [REPLY=TEXT] [REUSE_DIR=NAME] run NAME TAG [PARAM=VALUE...]
 run() {
     case_name=$1
     local tag=$2; shift 2
-    local dir="$scratch/$case_name"
+    local dir="$scratch/${REUSE_DIR:-$case_name}"
     local -x DAGU_HOME="$dir/dagu"
     stub="$dir/stub" project="$dir/t3code-client"
     mkdir -p "$stub" "$project/main/packages/t3code-lib"
@@ -49,6 +52,8 @@ run() {
 env:
   - STUB_STATE: $stub
   - STUB_T3_STATUS: ${STUB_T3_STATUS:-completed}
+  - STUB_T3_RUNNING_SHOWS: ${STUB_T3_RUNNING_SHOWS:-0}
+  - STUB_T3_PENDING: ${STUB_T3_PENDING:-0}
   - STUB_T3_REPLY_FILE: $stub/reply.txt
   - NTFY_TOPIC: sample-topic
   - XDG_STATE_HOME: $dir/xdg
@@ -83,7 +88,8 @@ check "starts the planning thread" step plan succeeded
 check "in the t3code-client project, on Claude Opus 5.5 at high effort" \
     grep -q -- "--provider claudeAgent --model claude-opus-5-5 --option effort=high $project -" "$stub/start.argv"
 check "titled for the release" grep -q -- '--title Plan and release t3code-client for T3 Code v0.1.14' "$stub/start.argv"
-check "copying the operator from the source thread" grep -q 'git operator set --from source-thread' "$stub/start.message"
+check "registering and confirming operator before commit, push, or handoff" \
+    grep -Fq 'run `git operator set --from source-thread` and confirm `git operator` prints the operator handle first — before any commit, push, or `t3_thread_launch` handoff' "$stub/start.message"
 check "naming the pinned version" grep -q 'pins T3 Code 0.1.13' "$stub/start.message"
 check "and covering every release since it" grep -q 'cover every stable release after 0.1.13 up to v0.1.14' "$stub/start.message"
 check "resuming handoff when a planned epic lacks an orchestrator" \
@@ -121,11 +127,34 @@ check "fails verify when orchestrator_thread_id is missing" step verify failed
 check "alerts when orchestrator_thread_id is missing" grep -Fq 't3code-release failed for v0.1.14' "$stub/notify.log"
 
 PRECREATE=open run reused v0.1.14
-check "succeeds when reusing an open thread" grep -q 'Result: Succeeded' <<<"$status"
+check "succeeds when reusing an open confirmed thread" grep -q 'Result: Succeeded' <<<"$status"
 check "reuses the thread without starting a new one" test ! -e "$stub/start.argv"
 check "skips duplicate start notification" step tell skipped
 check "writes no notification on reuse" test ! -e "$stub/notify.log"
+check "does not send a duplicate turn to a confirmed planner" test ! -e "$stub/send.message"
 check "still waits and verifies the reused thread" step verify succeeded
+
+PRECREATE=open STUB_T3_RUNNING_SHOWS=1 run reused-running v0.1.14
+check "succeeds when reusing a still-running planner" grep -q 'Result: Succeeded' <<<"$status"
+check "skips duplicate start notification for running planner" step tell skipped
+check "does not send a duplicate turn to a running planner" test ! -e "$stub/send.message"
+check "waits until running planner finishes and verifies" step verify succeeded
+
+PRECREATE=open STUB_T3_PENDING=1 run reused-pending-request v0.1.14
+check "fails when reused thread waits on a pending request" grep -q 'Result: Failed' <<<"$status"
+check "does not answer pending request with a resume message" test ! -e "$stub/send.message"
+
+# Replay against the same isolated state after a failed unsettled planner sends a resume turn
+REPLY='Launch blocked.
+RESULT: {"status":"failed","reason":"t3_thread_launch failed"}' run replay-failed-1 v0.1.14
+check "first run fails on failed planner RESULT" grep -q 'Result: Failed' <<<"$status"
+check "first run recorded one start and no send" bash -c 'grep -qx "start thread-0" "$1" && ! grep -q "^send " "$1"' _ "$stub/events.log"
+REUSE_DIR=replay-failed-1 REPLY='Launch blocked.
+RESULT: {"status":"failed","reason":"t3_thread_launch failed"}' run replay-failed-2 v0.1.14
+check "replay reuses the open planner without starting a duplicate" bash -c '[ "$(grep -c "^start " "$1")" -eq 1 ]' _ "$stub/events.log"
+check "replay skips duplicate start notification" step tell skipped
+check "replay sends a resume turn to the failed unsettled planner" grep -qx 'send thread-0' "$stub/events.log"
+check "resume turn instructs registering operator before handoff" grep -Fq 'git operator set --from source-thread' "$stub/send.message"
 
 PRECREATE=settled run settled-replay v0.1.14
 check "starts a new planner when earlier planner already settled" test -e "$stub/start.argv"
