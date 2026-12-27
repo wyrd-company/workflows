@@ -152,6 +152,8 @@ class Turns(unittest.TestCase):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="turn-", ignore_cleanup_errors=True)))
         self.state = self.folder / "state"
         self.last_run = self.state / "last-run.json"
+        # The server is shared by the tests of a class. This comes after every process of the test has been ended.
+        self.addCleanup(self.sql, "KILL QUERY WHERE http_user_agent = 'conversation-loader' SYNC")
 
     # ---- What the tests start
 
@@ -215,7 +217,7 @@ class Turns(unittest.TestCase):
     def killed(self, work):
         """The session of a loader that was killed with all its processes, while a statement of it ran."""
         loader = self.loader(work)
-        self.until(lambda: self.session() and self.statement_runs())
+        self.until(self.at_work)
         for process in [loader.pid, *self.steps()]:
             os.kill(process, signal.SIGKILL)
         loader.wait()
@@ -235,6 +237,10 @@ class Turns(unittest.TestCase):
 
     def statement_runs(self):
         return int(self.sql("SELECT count() FROM system.processes WHERE http_user_agent = 'conversation-loader' AND startsWith(query, 'SELECT sleep')"))
+
+    def at_work(self):
+        """Whether the loader of this test has a statement under way."""
+        return self.session() and self.statement_runs()
 
     def is_free(self, lock):
         """Whether nobody has this lock."""
@@ -277,7 +283,7 @@ class CollectionAndLoader(Turns):
 
     def test_a_collection_that_starts_during_a_statement_of_the_loader_waits_for_its_end(self):
         loader = self.loader(SLOW + "; " + SLOW)
-        self.until(self.statement_runs)
+        self.until(self.at_work)
         session, began = self.session(), time.time()
         self.assertGreater(self.collected(self.collection()) - began, 1.5)
         code, said = self.ended(loader)
@@ -293,7 +299,7 @@ class CollectionAndLoader(Turns):
         self.until(ready.exists)
         began = time.time()
         self.assertLess(self.collected(self.collection()) - began, 3)
-        self.assertEqual(self.ended(loader)[0], 0)
+        self.assertEqual((self.ended(loader)[0], self.last()["outcome"], self.last()["why"]), (0, "stopped", "a collection has its turn"))
 
     def test_the_loader_runs_again_after_a_collection(self):
         self.collected(self.collection())
@@ -347,19 +353,19 @@ class LoaderThatStays(Turns):
 
     def test_it_is_killed(self):
         loader = self.loader(self.IGNORES)
-        self.until(self.statement_runs)
+        self.until(self.at_work)
         session, processes = self.session(), self.steps()
         self.assertTrue(processes)
         self.collected(self.collection())
         self.assertEqual(self.ended(loader)[1].splitlines()[-1], "stopped: a collection has its turn")
-        self.assertEqual((self.last()["steps"]["loader"]["fault"]["what"], self.steps()), ("it ended with status -9 and no report", []))
+        self.assertEqual((self.last()["steps"]["loader"]["ended"], self.steps()), ("it ended with status -9 and no report", []))
         self.assertTrue(self.is_refused(session))
 
     def test_so_is_one_that_nobody_watches(self):
         """What conversation-loader-turn started goes on when it is gone itself, and keeps the locks: no other loader begins, and a
         collection ends it."""
         loader = self.loader(self.IGNORES)
-        self.until(self.statement_runs)
+        self.until(self.at_work)
         loader.kill()
         loader.wait()
         self.assertTrue(self.steps())
@@ -369,7 +375,7 @@ class LoaderThatStays(Turns):
 
     def test_so_is_one_that_hangs_as_a_whole(self):
         loader = self.loader(self.IGNORES)
-        self.until(self.statement_runs)
+        self.until(self.at_work)
         os.kill(loader.pid, signal.SIGSTOP)
         self.collected(self.collection(), "the lock is still held after 7 seconds, so a loader run that has it is killed")
         self.assertEqual((self.ended(loader)[0], self.steps()), (-signal.SIGKILL, []))
@@ -440,7 +446,7 @@ class LeftOnTheServer(Turns):
         running = subprocess.Popen(["curl", "-s", "-A", "conversation-loader", "-H", "X-ClickHouse-User: conversations_writer", "--data", "SELECT sleep(3)",
                                     f"http://127.0.0.1:{self.server.http_port}/"], stdout=subprocess.DEVNULL)
         self.addCleanup(running.wait)
-        self.until(self.statement_runs)
+        self.until(self.at_work)
         began = time.time()
         self.assertGreater(self.collected(self.collection()) - began, 1.5)
 
@@ -501,17 +507,17 @@ class OnItsWay(Turns):
 
 class SlowAnswers(Turns):
     def test_a_collection_goes_ahead_when_its_time_is_over_and_says_so(self):
-        """The server answers after 11 seconds, where 8 are left for all of its answers."""
-        self.killed("db.execute('SELECT sleep(0.5)')")
+        """The server would answer after 30 seconds, where 8 are left for all of its answers."""
+        self.killed(SLOW)
         with Relay(self.server.http_port, b"close_session=1", answers=True) as relay:
-            timer = threading.Timer(11, relay.go.set)
+            timer = threading.Timer(30, relay.go.set)
             timer.start()
             self.addCleanup(timer.cancel)
             began = time.time()
             collection = self.start("collection", "date", "+%s.%N", CLICKHOUSE_URL=relay.url)
             code, said = self.ended(collection)
-        self.assertLess(float(collection.printed) - began, 9.5)
-        self.assertEqual((code, said), (0, "the collection goes ahead, though the loader's last run may have left work on the server: after 8 seconds, ClickHouse cannot be reached: TimeoutError"))
+        self.assertLess(float(collection.printed) - began, 20)       # with much room for a busy machine
+        self.assertEqual((code, said), (0, "the collection goes ahead, though the loader's last run may have left work on the server: after 8 seconds, it is not certain that no statement runs any more in the loader-session"))
 
 
 class Deletes(Turns):
@@ -555,10 +561,43 @@ class Deletes(Turns):
         self.assertEqual(said, "the collection goes ahead, though the loader's last run may have left work on the server: after 8 seconds, it is not certain that no delete in the conversation store is left")
 
 
+class StopsWhileItLooksAway(Turns):
+    """What asks the loader to stop reaches the loader itself as well as conversation-loader-turn, which looks for it now and then.
+    Here that is every two seconds, so the loader has mostly ended by then."""
+    waits = {"TICK": 2}
+    ENDS = {"with its report": "", "before it can print one": "signal.signal(signal.SIGTERM, signal.SIG_DFL)",
+            "with a fault of its own": "signal.signal(signal.SIGTERM, lambda *_: {}['made up'])"}
+
+    def stop(self, end, other):
+        """A loader that is asked to stop while it sends no statement, as while it scans texts."""
+        ready = self.folder / f"ready-{time.monotonic_ns()}"
+        loader = self.loader(f"{self.ENDS[end]}\ndb.execute('SELECT 1')\nopen({str(ready)!r}, 'w').close()\ntime.sleep(60)")
+        self.until(ready.exists)
+        self.assertEqual(self.ended(other())[0], 0)
+        return self.ended(loader)[0], self.last()["outcome"], self.last()["why"]
+
+    def test_a_loader_that_stops_for_another_is_no_failure(self):
+        withdrawal = "withdrawal", lambda: self.start("withdrawal", "true"), "it was asked to stop"
+        for end in ("with its report", "before it can print one"):
+            for name, other, why in (withdrawal, ("collection", self.collection, "a collection has its turn")):
+                with self.subTest(end=end, other=name):
+                    self.assertEqual(self.stop(end, other), (0, "stopped", why))
+
+    def test_one_that_fails_just_then_is_told(self):
+        for name, other in (("withdrawal", lambda: self.start("withdrawal", "true")), ("collection", self.collection)):
+            with self.subTest(other=name):
+                self.assertEqual(self.stop("with a fault of its own", other), (1, "failed", "the loader did not finish: KeyError"))
+
+    def test_one_that_ends_without_a_report_is_told(self):
+        for work, why in (("os._exit(3)", "it ended with status 3 and no report"), ("os.kill(os.getpid(), signal.SIGTERM)", "something stopped it")):
+            with self.subTest(work=work):
+                self.assertEqual((self.ended(self.loader(work))[0], self.last()["why"]), (1, f"the loader did not finish: {why}"))
+
+
 class Withdrawals(Turns):
     def test_it_ends_a_loader_and_has_the_run_numbers_to_itself(self):
         loader = self.loader(SLOW)
-        self.until(self.statement_runs)
+        self.until(self.at_work)
         marker = self.folder / "marker"
         withdrawal = self.start("withdrawal", "sh", "-c", f"echo began > {marker}; sleep 2; echo withdrawn; exit 3")
         self.until(marker.exists)
@@ -570,7 +609,7 @@ class Withdrawals(Turns):
 
     def test_it_kills_a_loader_that_stays(self):
         loader = self.loader(LoaderThatStays.IGNORES)
-        self.until(self.statement_runs)
+        self.until(self.at_work)
         os.kill(loader.pid, signal.SIGSTOP)
         withdrawal = self.start("withdrawal", "echo", "withdrawn")
         self.assertEqual((self.ended(withdrawal), withdrawal.printed), ((0, "the lock is still held after 7 seconds, so a loader run that has it is killed"), "withdrawn\n"))

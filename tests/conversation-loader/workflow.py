@@ -85,7 +85,7 @@ class Stops(Workflow):
     def test_a_run_that_dagu_stops_leaves_nothing(self):
         """As a withdrawal does before it is queued."""
         started = self.start_in_background("stopped")
-        self.until(self.statement_runs)
+        self.until(self.at_work)
         session = self.session()
         began = time.monotonic()
         self.dagu("stop", "--run-id", "stopped")
@@ -125,6 +125,7 @@ class Queue(Workflow):
         self.dagu("enqueue", "--run-id", "load", f"KAIZEN={self.made_up}")
         self.dagu("enqueue", "--run-id", "withdraw", dag=other)
         self.until(self.trace.exists, 60)
+        self.until(lambda: self.status("withdraw", other) == "Succeeded")       # or Dagu still writes when its folder goes
         ended = self.last()["ended"]
         self.assertEqual((self.last()["dagu run"], self.last()["outcome"]), ("load", "finished"))       # it was not stopped
         self.assertGreaterEqual(float(self.trace.read_text()), time.mktime(time.strptime(ended[:19], "%Y-%m-%dT%H:%M:%S")) - time.timezone - 1)

@@ -189,7 +189,8 @@ class Server:
                 if is_done():
                     return
             except Unreachable as fault:
-                left = str(fault)
+                if time.monotonic() < self.until:       # a request that the limit cut short says nothing of the server
+                    left = str(fault)
             time.sleep(TICK)
 
     def ask(self, sql, **parameters):
@@ -409,9 +410,20 @@ def load(locks, reports, check):
     try:
         for name, command in steps():
             check()
-            run(name, command, environment, locks, reports, check)
-            if not reports[name].get("finished"):
-                raise Failed(f"the {name} did not finish: {reports[name].get('fault', {}).get('what', 'something stopped it')}")
+            stopped = None
+            try:
+                run(name, command, environment, locks, reports, check)
+            except Stopped as why:
+                stopped = why
+            result = reports[name]
+            if "fault" in result:           # a person is told of it, also when the step was to stop just then
+                raise Failed(f"the {name} did not finish: {result['fault']['what']}")
+            if stopped:
+                raise stopped
+            if not result["finished"]:
+                if "ended" not in result:   # a withdrawal asks the step itself to stop, which can have ended before this script looks
+                    check()
+                raise Failed(f"the {name} did not finish: {result.get('ended', 'something stopped it')}")
     except (Stopped, Failed):
         # What ended the run is what counts. The id stays recorded when the server is not done in time.
         server.allow(WIND_UP)
@@ -455,12 +467,15 @@ def run(name, command, environment, locks, reports, check):
 
 
 def report(printed, status):
+    """What the step printed. It has a `fault` when the step failed, and none when it was stopped."""
     printed.seek(0)
     with suppress(ValueError):
         found = json.load(printed)
         if "finished" in found:
             return found
-    return {"finished": False, "fault": {"what": f"it ended with status {status} and no report"}}
+    if status in (-signal.SIGTERM, 128 + signal.SIGTERM):       # it was stopped before it could print one
+        return {"finished": False}
+    return {"finished": False, "ended": f"it ended with status {status} and no report"}
 
 
 def main():
