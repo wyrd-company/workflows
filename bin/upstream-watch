@@ -268,10 +268,14 @@ def _budget_remaining():
     return None if _poll_deadline is None else _poll_deadline - time.monotonic()
 
 
+class _AttemptTimeout(Exception):
+    pass
+
+
 @contextlib.contextmanager
 def _attempt_deadline(seconds):
     def on_alarm(_signum, _frame):
-        raise TimeoutError("timed out")
+        raise _AttemptTimeout("timed out")
 
     def disarm():
         signal.setitimer(signal.ITIMER_REAL, 0)
@@ -315,7 +319,7 @@ def _request(label, url, *, headers, parse, data=None, method=None, on_http_erro
             if on_http_error is not None:
                 return on_http_error(e)
             raise Fail(f"{label}: {e}")
-        except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+        except (_AttemptTimeout, urllib.error.URLError, OSError, http.client.HTTPException) as e:
             if attempt < retries:
                 delay = backoff * (2 ** attempt)
                 remaining = _budget_remaining()

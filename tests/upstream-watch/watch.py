@@ -13,6 +13,7 @@ import json
 import atexit
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -108,7 +109,7 @@ class Fake(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             for _ in range(count):
                 try:
-                    self.wfile.write(b"1\r\n \r\n")
+                    self.wfile.write(b"0")
                     self.wfile.flush()
                 except OSError:
                     self.close_connection = True
@@ -1529,6 +1530,46 @@ after_first_hit = time.monotonic() - Fake.hit_times[0][1] if Fake.hit_times else
 check("slow chunked framing is cut off at the elapsed-time deadline",
       r.returncode == 1 and after_first_hit < 0.6 and "timed out" in r.stderr
       and Fake.hits.count("/repos/acme/tool/issues/7/timeline") == 1)
+
+c = Case("connect-fallback-deadline")
+c.add()
+addrs = socket.getaddrinfo("localhost", server.server_port, 0, socket.SOCK_STREAM)
+if len(addrs) >= 2 and addrs[0][0] == socket.AF_INET6 and addrs[1][0] == socket.AF_INET:
+    fallback_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+    fallback_srv.daemon_threads = True
+    fallback_port = fallback_srv.server_port
+    threading.Thread(target=fallback_srv.serve_forever, daemon=True).start()
+    v6_stall = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    v6_stall.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+    v6_stall.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    v6_stall.bind(("::1", fallback_port))
+    v6_stall.listen(1)
+    fillers = []
+    try:
+        for _ in range(16):
+            s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            s.setblocking(False)
+            try:
+                s.connect(("::1", fallback_port))
+            except BlockingIOError:
+                pass
+            fillers.append(s)
+        time.sleep(0.05)
+        Fake.faults = {"/repos/acme/tool/issues/7": [("slow-headers", 20, 0.04)]}
+        r = c.run("poll", env={"UPSTREAM_WATCH_API": f"http://localhost:{fallback_port}",
+                               "UPSTREAM_WATCH_API_TIMEOUT": "0.2",
+                               "UPSTREAM_WATCH_API_RETRIES": "0",
+                               "UPSTREAM_WATCH_API_BACKOFF": "0",
+                               "UPSTREAM_WATCH_POLL_BUDGET": "0.22"})
+        check("attempt deadline is not consumed by TCP connect address fallback",
+              r.returncode == 1 and "timed out" in r.stderr and Fake.hits == [])
+    finally:
+        for s in fillers:
+            s.close()
+        v6_stall.close()
+        fallback_srv.shutdown()
+else:
+    check("localhost resolves dual-stack addresses for connect-fallback deadline test", False)
 
 server.shutdown()
 print(f"{checks - failures}/{checks} checks passed")
