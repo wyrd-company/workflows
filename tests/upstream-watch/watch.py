@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 from pathlib import Path
 
@@ -36,14 +37,37 @@ else:
 class Fake(http.server.BaseHTTPRequestHandler):
     routes = {}   # path (without query) -> body
     hits = []
+    faults = {}   # key -> list of fault actions (int status, "drop", ("sleep", sec))
+    lock = threading.Lock()
     editor = None
     reviews = []
     rollup = None
     reasons = {}
 
+    def _apply_fault(self, key):
+        with Fake.lock:
+            Fake.hits.append(key)
+            queue = Fake.faults.get(key)
+            fault = queue.pop(0) if queue else None
+        if fault is None:
+            return False
+        if isinstance(fault, int):
+            self.send_response(fault)
+            self.end_headers()
+            return True
+        if fault == "drop":
+            self.close_connection = True
+            return True
+        if isinstance(fault, tuple) and fault[0] == "sleep":
+            time.sleep(fault[1])
+            self.close_connection = True
+            return True
+        raise ValueError(f"unknown fault: {fault!r}")
+
     def do_GET(self):
         path, _, query = self.path.partition("?")
-        Fake.hits.append(path)
+        if self._apply_fault(path):
+            return
         if path not in Fake.routes:
             self.send_response(404)
             self.end_headers()
@@ -75,8 +99,10 @@ class Fake(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0))
-        Fake.hits.append("POST " + self.path)
-        request = json.loads(self.rfile.read(n))
+        raw = self.rfile.read(n)
+        if self._apply_fault("POST " + self.path):
+            return
+        request = json.loads(raw)
         query, variables = request["query"], request["variables"]
         if "RemovedFromMergeQueueEvent" in query:
             data = {"nodes": [{"id": rid, "reason": Fake.reasons.get(rid)} for rid in variables["ids"]]}
@@ -110,6 +136,7 @@ class Fake(http.server.BaseHTTPRequestHandler):
 
 
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+server.daemon_threads = True
 threading.Thread(target=server.serve_forever, daemon=True).start()
 API = f"http://127.0.0.1:{server.server_port}"
 
@@ -213,16 +240,20 @@ exit 0
         Fake.reviews = copy.deepcopy(self.reviews)
         Fake.reasons = copy.deepcopy(self.reasons)
         Fake.routes = copy.deepcopy(r)
+        Fake.faults = {}
 
     def touch(self, t="2026-11-21T00:00:00Z"):
         self.issue["updated_at"] = t
         self.publish()
 
-    def run(self, *args, now=None):
+    def run(self, *args, now=None, env=None):
         e = dict(self.env)
         if now:
             e["UPSTREAM_WATCH_NOW"] = now
-        Fake.hits = []
+        if env:
+            e.update(env)
+        with Fake.lock:
+            Fake.hits = []
         return subprocess.run([BIN, *args], capture_output=True, text=True, env=e)
 
     def add(self, *args):
@@ -1245,6 +1276,111 @@ check("clearing settings does not re-enqueue seen events", c.run("poll").returnc
 c = Case("add-delivery-settings", kind="pull")
 check("add stores both optional delivery settings", c.add("--thread-id", target, "--prompt", prompt).returncode == 0
       and c.watches()[0]["thread_id"] == target and c.watches()[0]["prompt"] == prompt)
+
+# --- API retry and backoff handling -------------------------------------------
+
+c = Case("api-retries-5xx")
+c.add()
+c.timeline.append(comment(3, "maintainer", "after 5xx", "MEMBER", "2026-11-21T00:00:00Z"))
+c.touch()
+Fake.faults = {"/repos/acme/tool/issues/7": [502, 503]}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_BACKOFF": "0.05"})
+q = c.enqueued()
+check("api recovers after transient HTTP 502 and 503 with exponential backoff",
+      r.returncode == 0 and len(q) == 1 and "issuecomment-3" in q[0]["CHANGES"]
+      and Fake.hits.count("/repos/acme/tool/issues/7") == 3
+      and "retrying in 0.05s (1/2)" in r.stderr and "retrying in 0.1s (2/2)" in r.stderr)
+Fake.faults = {"/repos/acme/tool/issues/7": [504], "/repos/acme/tool/issues/7/timeline": [500]}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_BACKOFF": "0"})
+check("api recovers after HTTP 500 and 504 while preserving 304 ETag handling",
+      r.returncode == 0 and len(c.enqueued()) == 1
+      and Fake.hits == ["/repos/acme/tool/issues/7", "/repos/acme/tool/issues/7",
+                        "/repos/acme/tool/issues/7/timeline", "/repos/acme/tool/issues/7/timeline"])
+
+c = Case("api-retries-network")
+c.add()
+c.timeline.append(comment(3, "maintainer", "after timeout", "MEMBER", "2026-11-21T00:00:00Z"))
+c.touch()
+Fake.faults = {"/repos/acme/tool/issues/7": [("sleep", 0.35), "drop"]}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_TIMEOUT": "0.15", "UPSTREAM_WATCH_API_BACKOFF": "0"})
+q = c.enqueued()
+check("api recovers after transient timeout and dropped connection",
+      r.returncode == 0 and len(q) == 1 and "issuecomment-3" in q[0]["CHANGES"]
+      and Fake.hits.count("/repos/acme/tool/issues/7") == 3 and "timed out" in r.stderr)
+
+c = Case("graphql-retries")
+c.add()
+Fake.editor = {"login": "maintainer"}
+c.issue["body"] = "edited once"
+c.touch("2026-11-21T00:01:00Z")
+Fake.faults = {"POST /graphql": [502, 503]}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_BACKOFF": "0"})
+q = c.enqueued()
+check("graphql recovers after transient HTTP 502 and 503",
+      r.returncode == 0 and len(q) == 1 and "description edited by @maintainer" in q[0]["CHANGES"]
+      and Fake.hits.count("POST /graphql") == 3)
+c.issue["body"] = "edited twice"
+c.touch("2026-11-21T00:02:00Z")
+Fake.faults = {"POST /graphql": [("sleep", 0.35), "drop"]}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_TIMEOUT": "0.15", "UPSTREAM_WATCH_API_BACKOFF": "0"})
+q = c.enqueued()
+check("graphql recovers after transient timeout and dropped connection",
+      r.returncode == 0 and len(q) == 2 and "description edited by @maintainer" in q[1]["CHANGES"]
+      and Fake.hits.count("POST /graphql") == 3 and "timed out" in r.stderr)
+
+c = Case("no-retry-4xx-and-304")
+c.add()
+r = c.run("poll", env={"UPSTREAM_WATCH_API_BACKOFF": "0"})
+check("304 responses are not retried",
+      r.returncode == 0 and Fake.hits == ["/repos/acme/tool/issues/7", "/repos/acme/tool/issues/7/timeline"])
+for code in (403, 404):
+    Fake.faults = {"/repos/acme/tool/issues/7": [code]}
+    r = c.run("poll", env={"UPSTREAM_WATCH_API_BACKOFF": "0"})
+    check(f"api does not retry HTTP {code}",
+          r.returncode == 1 and f"HTTP {code}" in r.stderr and Fake.hits == ["/repos/acme/tool/issues/7"])
+Fake.editor = {"login": "maintainer"}
+c.issue["body"] = "edited for graphql 4xx"
+c.touch("2026-11-21T00:01:00Z")
+for code in (403, 404):
+    Fake.faults = {"POST /graphql": [code]}
+    r = c.run("poll", env={"UPSTREAM_WATCH_API_BACKOFF": "0"})
+    check(f"graphql does not retry HTTP {code}",
+          r.returncode == 1 and str(code) in r.stderr and Fake.hits.count("POST /graphql") == 1)
+
+c = Case("no-retry-httpfail-semantics", kind="pull")
+c.branch_checks = [{"context": "ci"}]
+c.publish()
+c.add()
+Fake.faults = {"/repos/acme/tool/branches/main": [403]}
+r = c.run("poll", now="2026-11-21T00:15:00Z", env={"UPSTREAM_WATCH_API_BACKOFF": "0"})
+check("callers keep HttpFail 403 handling without retrying",
+      r.returncode == 0 and not c.enqueued() and Fake.hits.count("/repos/acme/tool/branches/main") == 1)
+
+c = Case("retries-exhausted")
+c.add()
+Fake.faults = {"/repos/acme/tool/issues/7": [503, 503, 503, 503]}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_BACKOFF": "0"})
+check("api fails non-zero when 5xx retries are exhausted",
+      r.returncode == 1 and "GET /repos/acme/tool/issues/7: HTTP 503" in r.stderr
+      and "failed watches: acme/tool#7" in r.stderr and Fake.hits == ["/repos/acme/tool/issues/7"] * 3)
+Fake.faults = {"/repos/acme/tool/issues/7": [("sleep", 0.35)] * 4}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_TIMEOUT": "0.15", "UPSTREAM_WATCH_API_BACKOFF": "0"})
+check("api fails non-zero when timeout retries are exhausted",
+      r.returncode == 1 and "timed out" in r.stderr and "failed watches: acme/tool#7" in r.stderr
+      and Fake.hits == ["/repos/acme/tool/issues/7"] * 3)
+Fake.editor = {"login": "maintainer"}
+c.issue["body"] = "edited for graphql exhaustion"
+c.touch("2026-11-21T00:01:00Z")
+Fake.faults = {"POST /graphql": [503, 503, 503, 503]}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_BACKOFF": "0"})
+check("graphql fails non-zero when 5xx retries are exhausted",
+      r.returncode == 1 and "POST /graphql:" in r.stderr and "503" in r.stderr
+      and "failed watches: acme/tool#7" in r.stderr and Fake.hits.count("POST /graphql") == 3)
+Fake.faults = {"POST /graphql": [("sleep", 0.35)] * 4}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_TIMEOUT": "0.15", "UPSTREAM_WATCH_API_BACKOFF": "0"})
+check("graphql fails non-zero when timeout retries are exhausted",
+      r.returncode == 1 and "POST /graphql:" in r.stderr and "timed out" in r.stderr
+      and "failed watches: acme/tool#7" in r.stderr and Fake.hits.count("POST /graphql") == 3)
 
 server.shutdown()
 print(f"{checks - failures}/{checks} checks passed")
