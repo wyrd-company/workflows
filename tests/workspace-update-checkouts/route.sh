@@ -393,7 +393,8 @@ g -C "$tmp/f/workspace-dotfiles" merge -q --no-commit --no-ff -s ours refs/heads
 check "fork guard: clean-status pending merge has empty porcelain status" [ -z "$(g -C "$tmp/f/workspace-dotfiles" status --porcelain)" ]
 if alone route boblangley/workspace-dotfiles refs/heads/main; then fail "fork guard: refuses update during clean-status pending merge"; else pass "fork guard: refuses update during clean-status pending merge"; fi
 check "fork guard: reports Git operation in progress" grep -q 'has a Git operation in progress' "$tmp/route.err"
-check "fork guard: leaves HEAD and MERGE_HEAD intact" [ "$(head_of "$tmp/f/workspace-dotfiles")" = "$fork_before" ] && [ -e "$tmp/f/workspace-dotfiles/.git/MERGE_HEAD" ]
+check "fork guard: leaves HEAD intact during pending merge" [ "$(head_of "$tmp/f/workspace-dotfiles")" = "$fork_before" ]
+check "fork guard: leaves MERGE_HEAD intact during pending merge" test -e "$tmp/f/workspace-dotfiles/.git/MERGE_HEAD"
 g -C "$tmp/f/workspace-dotfiles" merge --abort
 
 # Concurrent branch-switch, ignored-file TOCTOU, remote repoint, interrupt, and ref-movement tests
@@ -513,24 +514,31 @@ g -C "$tmp/f/workspace-dotfiles" branch -q --set-upstream-to=origin/main main
 
 # P1: concurrent switch to topic (distinct tree topic.txt) right before switch and right before tx
 check "fork race: refuses switch to distinct-tree topic right before switch" fork_race topic-before-switch
-check "fork race: restores topic cleanly with topic.txt and leaves main untouched" [ "$(g -C "$tmp/f/workspace-dotfiles" symbolic-ref HEAD) $(head_of "$tmp/f/workspace-dotfiles") $(g -C "$tmp/f/workspace-dotfiles" rev-parse refs/heads/main) $(cat "$tmp/f/workspace-dotfiles/topic.txt")" = "refs/heads/topic $topic_tip $fork_before from-topic" ] && [ -z "$(g -C "$tmp/f/workspace-dotfiles" status --porcelain)" ]
+check "fork race: restores topic with topic.txt and leaves main untouched" [ "$(g -C "$tmp/f/workspace-dotfiles" symbolic-ref HEAD) $(head_of "$tmp/f/workspace-dotfiles") $(g -C "$tmp/f/workspace-dotfiles" rev-parse refs/heads/main) $(cat "$tmp/f/workspace-dotfiles/topic.txt")" = "refs/heads/topic $topic_tip $fork_before from-topic" ]
+check "fork race: leaves clean status after restoring topic before switch" [ -z "$(g -C "$tmp/f/workspace-dotfiles" status --porcelain)" ]
 g -C "$tmp/f/workspace-dotfiles" switch -q main
 
 check "fork race: refuses switch to distinct-tree topic right before ref transaction" fork_race topic-before-tx
-check "fork race: keeps topic cleanly with topic.txt and leaves main untouched" [ "$(g -C "$tmp/f/workspace-dotfiles" symbolic-ref HEAD) $(head_of "$tmp/f/workspace-dotfiles") $(g -C "$tmp/f/workspace-dotfiles" rev-parse refs/heads/main) $(cat "$tmp/f/workspace-dotfiles/topic.txt")" = "refs/heads/topic $topic_tip $fork_before from-topic" ] && [ -z "$(g -C "$tmp/f/workspace-dotfiles" status --porcelain)" ]
+check "fork race: keeps topic with topic.txt and leaves main untouched" [ "$(g -C "$tmp/f/workspace-dotfiles" symbolic-ref HEAD) $(head_of "$tmp/f/workspace-dotfiles") $(g -C "$tmp/f/workspace-dotfiles" rev-parse refs/heads/main) $(cat "$tmp/f/workspace-dotfiles/topic.txt")" = "refs/heads/topic $topic_tip $fork_before from-topic" ]
+check "fork race: leaves clean status after topic switch before ref transaction" [ -z "$(g -C "$tmp/f/workspace-dotfiles" status --porcelain)" ]
 g -C "$tmp/f/workspace-dotfiles" switch -q main
 
 check "fork race: refuses switch -c newwork right before ref transaction" fork_race new-branch-before-tx
-check "fork race: keeps newwork checked out cleanly and main unchanged" [ "$(g -C "$tmp/f/workspace-dotfiles" symbolic-ref HEAD) $(head_of "$tmp/f/workspace-dotfiles") $(g -C "$tmp/f/workspace-dotfiles" rev-parse refs/heads/main)" = "refs/heads/newwork $fork_after $fork_before" ] && [ -z "$(g -C "$tmp/f/workspace-dotfiles" status --porcelain)" ]
+check "fork race: keeps newwork checked out and main unchanged" [ "$(g -C "$tmp/f/workspace-dotfiles" symbolic-ref HEAD) $(head_of "$tmp/f/workspace-dotfiles") $(g -C "$tmp/f/workspace-dotfiles" rev-parse refs/heads/main)" = "refs/heads/newwork $fork_after $fork_before" ]
+check "fork race: leaves clean status on newwork" [ -z "$(g -C "$tmp/f/workspace-dotfiles" status --porcelain)" ]
 g -C "$tmp/f/workspace-dotfiles" switch -q main
 g -C "$tmp/f/workspace-dotfiles" branch -q -D newwork
 
 check "fork race: refuses switch --detach <other> right before switch" fork_race detach-before-switch
-check "fork race: restores checkout detached at chosen commit (not fetched tip)" [ -z "$(g -C "$tmp/f/workspace-dotfiles" symbolic-ref --quiet HEAD || true)" ] && [ "$(head_of "$tmp/f/workspace-dotfiles")" = "$base_tip" ] && [ -z "$(g -C "$tmp/f/workspace-dotfiles" status --porcelain)" ]
+check "fork race: restores checkout detached after <other> detach race" [ -z "$(g -C "$tmp/f/workspace-dotfiles" symbolic-ref --quiet HEAD || true)" ]
+check "fork race: restores exact <other> detached commit (not fetched tip)" [ "$(head_of "$tmp/f/workspace-dotfiles")" = "$base_tip" ]
+check "fork race: leaves clean status after restoring <other> detached commit" [ -z "$(g -C "$tmp/f/workspace-dotfiles" status --porcelain)" ]
 g -C "$tmp/f/workspace-dotfiles" switch -q main
 
 check "fork race: refuses switch --detach <before> right before switch" fork_race detach-same-before-switch
-check "fork race: restores checkout detached at <before>" [ -z "$(g -C "$tmp/f/workspace-dotfiles" symbolic-ref --quiet HEAD || true)" ] && [ "$(head_of "$tmp/f/workspace-dotfiles")" = "$fork_before" ] && [ -z "$(g -C "$tmp/f/workspace-dotfiles" status --porcelain)" ]
+check "fork race: restores checkout detached after <before> detach race" [ -z "$(g -C "$tmp/f/workspace-dotfiles" symbolic-ref --quiet HEAD || true)" ]
+check "fork race: restores exact <before> detached commit" [ "$(head_of "$tmp/f/workspace-dotfiles")" = "$fork_before" ]
+check "fork race: leaves clean status after restoring <before> detached commit" [ -z "$(g -C "$tmp/f/workspace-dotfiles" status --porcelain)" ]
 g -C "$tmp/f/workspace-dotfiles" switch -q main
 
 check "fork race: refuses rewrite when tracking ref moves" fork_race tracking-ref
@@ -548,8 +556,11 @@ rm -f "$tmp/race-fired" "$tmp/switch-done"
 if PATH="$tmp/forkwrap:$PATH" FORK_RACE=term-before-tx alone route boblangley/workspace-dotfiles refs/heads/main; then fail "fork interrupt: exits non-zero when killed before ref transaction"; else pass "fork interrupt: exits non-zero when killed before ref transaction"; fi
 int_branch=$(g -C "$tmp/f/workspace-dotfiles" symbolic-ref --quiet HEAD 2>/dev/null || true)
 int_branch="${int_branch#refs/heads/}"
-check "fork interrupt: leaves clean working tree on temporary fork-sync branch (no staged files on old main)" [ "${int_branch#workspace-checkouts-fork-sync-}" != "$int_branch" ] && [ -z "$(g -C "$tmp/f/workspace-dotfiles" status --porcelain)" ] && [ "$(g -C "$tmp/f/workspace-dotfiles" rev-parse refs/heads/main)" = "$fork_before" ]
-check "fork interrupt: trowel keeps subscription while on interrupted fork-sync branch" quiet alone "$bin" trowel && [ "$(cat "$fork_snippet")" = "$snippet_before" ]
+check "fork interrupt: leaves checkout on temporary fork-sync branch" [ "${int_branch#workspace-checkouts-fork-sync-}" != "$int_branch" ]
+check "fork interrupt: leaves clean working tree (no staged files on old main)" [ -z "$(g -C "$tmp/f/workspace-dotfiles" status --porcelain)" ]
+check "fork interrupt: leaves refs/heads/main at old tip" [ "$(g -C "$tmp/f/workspace-dotfiles" rev-parse refs/heads/main)" = "$fork_before" ]
+check "fork interrupt: trowel succeeds while on interrupted fork-sync branch" quiet alone "$bin" trowel
+check "fork interrupt: trowel keeps subscription while on interrupted fork-sync branch" [ "$(cat "$fork_snippet")" = "$snippet_before" ]
 if alone route boblangley/workspace-dotfiles refs/heads/main; then fail "fork interrupt: subsequent push fails visibly"; else pass "fork interrupt: subsequent push fails visibly"; fi
 check "fork interrupt: reports exact recovery command" grep -Fq "switch main && git -C $tmp/f/workspace-dotfiles branch -D $int_branch" "$tmp/route.err"
 g -C "$tmp/f/workspace-dotfiles" switch -q main
@@ -597,7 +608,8 @@ register "$tmp/q/ffguards"
 g -C "$tmp/q/ffguards" merge -q --no-commit --no-ff -s ours refs/heads/other-branch
 check "route: clean-status pending merge has empty porcelain status" [ -z "$(g -C "$tmp/q/ffguards" status --porcelain)" ]
 if alone route acme/ffguards refs/heads/main; then fail "route: refuses fast-forward during clean-status pending merge"; else pass "route: refuses fast-forward during clean-status pending merge"; fi
-check "route: keeps HEAD and MERGE_HEAD during pending merge" [ "$(head_of "$tmp/q/ffguards")" = "$ffg_before" ] && [ -e "$tmp/q/ffguards/.git/MERGE_HEAD" ]
+check "route: keeps HEAD during pending merge" [ "$(head_of "$tmp/q/ffguards")" = "$ffg_before" ]
+check "route: keeps MERGE_HEAD during pending merge" test -e "$tmp/q/ffguards/.git/MERGE_HEAD"
 g -C "$tmp/q/ffguards" merge --abort
 
 # P0: ignored file created at entry to git merge (after preflight) must not be overwritten
@@ -668,11 +680,13 @@ g -C "$tmp/q/race" checkout -q main
 
 # Issue #4 fast-forward races: switching right before git merge --ff-only
 if PATH="$tmp/gitwrap:$PATH" FF_RACE=switch-before-ff alone route acme/race refs/heads/main; then fail "route: exits 1 when switched to diverged topic right before fast-forward"; else pass "route: exits 1 when switched to diverged topic right before fast-forward"; fi
-check "route: leaves diverged topic cleanly with topic.txt and main unchanged" [ "$(g -C "$tmp/q/race" symbolic-ref HEAD) $(g -C "$tmp/q/race" rev-parse topic) $(g -C "$tmp/q/race" rev-parse main)" = "refs/heads/topic $race_topic $race_main" ] && [ -z "$(g -C "$tmp/q/race" status --porcelain)" ]
+check "route: leaves diverged topic with topic.txt and main unchanged" [ "$(g -C "$tmp/q/race" symbolic-ref HEAD) $(g -C "$tmp/q/race" rev-parse topic) $(g -C "$tmp/q/race" rev-parse main) $(cat "$tmp/q/race/topic.txt")" = "refs/heads/topic $race_topic $race_main topic-only" ]
+check "route: leaves clean status on diverged topic" [ -z "$(g -C "$tmp/q/race" status --porcelain)" ]
 g -C "$tmp/q/race" checkout -q main
 g -C "$tmp/q/race" branch -q same-tip "$race_main"
 if PATH="$tmp/gitwrap:$PATH" FF_RACE=switch-same-before-ff alone route acme/race refs/heads/main; then fail "route: exits 1 when switched to same-tip branch right before fast-forward"; else pass "route: exits 1 when switched to same-tip branch right before fast-forward"; fi
 check "route: reports branch change during fast-forward" grep -q "changed branch during fast-forward" "$tmp/route.err"
+check "route: leaves main unchanged and records ORIG_HEAD when same-tip races fast-forward" [ "$(g -C "$tmp/q/race" rev-parse refs/heads/main) $(g -C "$tmp/q/race" rev-parse ORIG_HEAD)" = "$race_main $race_main" ]
 g -C "$tmp/q/race" checkout -q main
 g -C "$tmp/q/race" branch -q -D same-tip
 g -C "$tmp/q/race" reset -q --hard "$race_main"
