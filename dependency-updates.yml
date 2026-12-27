@@ -13,7 +13,6 @@ repos:  # each repository, and the T3 project its review threads open in
   wyrd-company/xolotl: /workspace/apps/xolotl
   wyrd-company/homebrew-tools: /workspace/infrastructure/homebrew-tools
   wyrd-company/.github: /workspace/infrastructure/.github
-  wyrd-company/release-process-testbed: /workspace/infrastructure/release-process-testbed
   wyrd-company/repo.wyrd.foo: /workspace/infrastructure/repo.wyrd.foo
   wyrd-company/wyrd-infrastructure: /workspace/infrastructure/wyrd-infrastructure
   wyrd-company/agent-svgtools: /workspace/tools/agent-svgtools
