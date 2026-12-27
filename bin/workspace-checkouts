@@ -135,8 +135,18 @@ paths() {
     done | awk '!seen[$0]++'
 }
 
-# path<TAB>owner/name<TAB>refs/heads/<branch><TAB>remote for each registered checkout on a tracking branch
-cmd_list() {
+main_checked_out_elsewhere() {
+    git -C "$1" worktree list --porcelain 2>/dev/null | awk '
+        /^worktree / { branch = ""; prunable = 0; next }
+        /^branch / { branch = $2; next }
+        /^prunable( |$)/ { prunable = 1; next }
+        /^$/ { if (branch == "refs/heads/main" && !prunable) found = 1; next }
+        END { if (branch == "refs/heads/main" && !prunable) found = 1; exit !found }
+    '
+}
+
+# path<TAB>owner/name<TAB>refs/heads/<branch><TAB>remote<TAB>local_head<TAB>remote_url
+list_checkouts() {
     local all path top head remote ref url repo fork_repos="${1-}"
     all=$(paths) || return 1
     if [ "$#" -eq 0 ]; then
@@ -155,12 +165,14 @@ cmd_list() {
             continue
         fi
         head=$(git -C "$path" symbolic-ref --quiet HEAD || true)
-        if [ -z "$head" ]; then
-            # An interrupted update may leave a fork-synced checkout detached.
-            # Keep its main subscription so route reports the problem on later
-            # pushes, unless another worktree already has refs/heads/main checked out.
+        if [ -z "$head" ] || [[ "$head" == refs/heads/workspace-checkouts-fork-sync-* ]]; then
+            # An interrupted fork-sync update may leave a fork-synced checkout
+            # detached or on its temporary fork-sync branch. Keep its main
+            # subscription so route reports how to recover on later pushes.
+            # For detached heads, skip sibling worktrees when an active
+            # (non-prunable) worktree already has refs/heads/main checked out.
             if [ -n "$fork_repos" ] &&
-                ! git -C "$path" worktree list --porcelain 2>/dev/null | grep -Fxq 'branch refs/heads/main'; then
+                { [ -n "$head" ] || ! main_checked_out_elsewhere "$path"; }; then
                 remote='' ref=''
                 read -r remote ref < <(git -C "$path" for-each-ref --format='%(upstream:remotename) %(upstream:remoteref)' refs/heads/main) || true
                 if [ -n "${remote:-}" ] && [ "${ref:-}" = refs/heads/main ]; then
@@ -168,14 +180,22 @@ cmd_list() {
                     if [ -n "$url" ]; then
                         repo=$(repo_of "$url")
                         if grep -Fxq -- "$repo" <<<"$fork_repos"; then
-                            log "$path is on a detached head; reattach it to main before updating"
-                            printf '%s\t%s\t%s\t%s\n' "$path" "$repo" "$ref" "$remote"
+                            if [ -z "$head" ]; then
+                                log "$path is on a detached head; reattach it to main before updating"
+                            else
+                                log "$path was left on interrupted fork-sync branch ${head#refs/heads/}; run 'git -C $path switch main && git -C $path branch -D ${head#refs/heads/}' before updating"
+                            fi
+                            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$path" "$repo" "$ref" "$remote" "$head" "$url"
                             continue
                         fi
                     fi
                 fi
             fi
-            log "$path is on a detached head; ignored"
+            if [ -z "$head" ]; then
+                log "$path is on a detached head; ignored"
+            else
+                log "$path: ${head#refs/heads/} tracks no remote branch; ignored"
+            fi
             continue
         fi
         remote='' ref=''
@@ -185,130 +205,120 @@ cmd_list() {
             continue
         fi
         url=$(git -C "$path" remote get-url "$remote")
-        printf '%s\t%s\t%s\t%s\n' "$path" "$(repo_of "$url")" "$ref" "$remote"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$path" "$(repo_of "$url")" "$ref" "$remote" "$head" "$url"
     done <<<"$all"
+}
+
+# path<TAB>owner/name<TAB>refs/heads/<branch><TAB>remote for each registered checkout on a tracking branch
+cmd_list() {
+    local all
+    all=$(list_checkouts "$@") || return 1
+    [ -n "$all" ] && cut -f1-4 <<<"$all" || true
+}
+
+checkout_has_in_progress_op() {
+    local path="$1" op p
+    for op in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG rebase-merge rebase-apply; do
+        p=$(git -C "$path" rev-parse --path-format=absolute --git-path "$op" 2>/dev/null || true)
+        [ -n "$p" ] && [ -e "$p" ] && return 0
+    done
+    return 1
 }
 
 checkout_is_clean() {
     local status
     # Untracked files count too: they may be someone's work in progress. Explicit,
-    # so a checkout's status.showUntrackedFiles=no cannot hide them.
-    status=$(GIT_OPTIONAL_LOCKS=0 git -C "$1" status --porcelain --untracked-files=normal) && [ -z "$status" ]
+    # so a checkout's status.showUntrackedFiles=no cannot hide them. Do not set
+    # GIT_OPTIONAL_LOCKS=0 so Git refreshes stale index stat entries cleanly.
+    status=$(git -C "$1" status --porcelain --untracked-files=normal) && [ -z "$status" ]
 }
 
-# Fails when updating $path from $before to $target would overwrite an ignored
-# (or untracked) file or directory on disk. Counterpart to --no-overwrite-ignore
-# for git read-tree -m -u, which otherwise overwrites ignored files.
-no_ignored_collision() {
-    local path="$1" before="$2" target="$3" p dir diff_fd diff_pid status=0
-    exec {diff_fd}< <(git -C "$path" diff --no-renames --name-only --diff-filter=A -z "$before" "$target")
-    diff_pid=$!
-    while IFS= read -r -d '' -u "$diff_fd" p; do
-        [ -n "$p" ] || continue
-        if [ -L "$path/$p" ] || { [ -e "$path/$p" ] && [ ! -d "$path/$p" ]; }; then
-            log "$path would overwrite ignored or untracked file '$p'; not updating"
-            status=1
-            break
-        fi
-        if [ -d "$path/$p" ]; then
-            if [ -z "$(git -C "$path" ls-tree --name-only "$before" -- "$p")" ] ||
-                [ -n "$(git -C "$path" ls-files --others --ignored --exclude-standard --directory -- "$p")" ]; then
-                log "$path would overwrite ignored directory '$p'; not updating"
-                status=1
-                break
-            fi
-        fi
-        dir="$p"
-        while [[ "$dir" == */* ]]; do
-            dir="${dir%/*}"
-            if [ -L "$path/$dir" ] || { [ -e "$path/$dir" ] && [ ! -d "$path/$dir" ]; }; then
-                if [ -z "$(git -C "$path" ls-tree --name-only "$before" -- "$dir")" ]; then
-                    log "$path would overwrite ignored or untracked file '$dir'; not updating"
-                    status=1
-                    break 2
-                fi
-            fi
-        done
-    done
-    exec {diff_fd}<&-
-    if [ "$status" -ne 0 ]; then
-        wait "$diff_pid" 2>/dev/null || true
-        return 1
-    fi
-    wait "$diff_pid"
-}
-
-# Atomically updates a clean checked-out branch from $before to $target while
-# holding HEAD.lock, the branch lock, and the tracking ref lock across the
-# working-tree update. Works without detaching HEAD, without reflogs
-# (core.logAllRefUpdates=false), and without short branch names (tag named main).
-apply_checked_out_update() (
-    local path="$1" head="$2" tracking="$3" before="$4" target="$5" mode="$6"
-    local msg extra_cmd line rc=1 tx_in tx_out tx_pid
-    if [ "$mode" = fork-sync ]; then
-        msg="workspace-checkouts: follow fork-sync"
-        extra_cmd=$(printf 'update refs/workspace-checkouts/fork-sync/%s %s\n' "$before" "$before")
-    else
-        msg="workspace-checkouts: fast-forward"
-        extra_cmd=$(printf 'update ORIG_HEAD %s\n' "$before")
-    fi
-
-    coproc TX { git -C "$path" update-ref --stdin -m "$msg"; }
-    tx_in="${TX[1]}" tx_out="${TX[0]}" tx_pid="$TX_PID"
-    cleanup_tx() {
-        exec {tx_in}>&- 2>/dev/null || true
-        exec {tx_out}<&- 2>/dev/null || true
-        wait "$tx_pid" 2>/dev/null || true
-    }
-    trap cleanup_tx EXIT
-
-    {
-        printf 'start\n'
-        printf 'verify %s %s\n' "$tracking" "$target"
-        printf 'update HEAD %s %s\n' "$target" "$before"
-        printf '%s\n' "$extra_cmd"
-        printf 'prepare\n'
-    } >&"$tx_in" 2>/dev/null || exit 1
-
-    if IFS= read -r -u "$tx_out" line && [ "$line" = "start: ok" ] &&
-        IFS= read -r -u "$tx_out" line && [ "$line" = "prepare: ok" ]; then
-        # HEAD.lock is held from prepare through commit, blocking concurrent
-        # branch switches (switch -c, switch --detach, checkout, commit). Verify
-        # HEAD still names the matched symref and upstream, the tree is clean,
-        # and no ignored file collides before applying the tree delta.
-        if [ "$(git -C "$path" symbolic-ref --quiet HEAD || true)" = "$head" ] &&
-            [ "$(git -C "$path" rev-parse --symbolic-full-name '@{upstream}' 2>/dev/null || true)" = "$tracking" ] &&
-            checkout_is_clean "$path" &&
-            no_ignored_collision "$path" "$before" "$target" &&
-            git -C "$path" read-tree -m -u "$before" "$target"; then
-            printf 'commit\n' >&"$tx_in"
-            if IFS= read -r -u "$tx_out" line && [ "$line" = "commit: ok" ]; then
-                rc=0
-            fi
-        else
-            printf 'abort\n' >&"$tx_in" 2>/dev/null || true
-            IFS= read -r -u "$tx_out" line || true
-        fi
-    fi
-    exit "$rc"
-)
-
-follow_fork_sync() {
-    local path="$1" remote="$2" tracking="$3" before="$4" target="$5" refs
+follow_fork_sync() (
+    local path="$1" remote="$2" remote_url="$3" tracking="$4" before="$5" target="$6"
+    local refs tmp_branch tmp_ref reflog prev
     # fork-sync publishes a lightweight tag for the old main before it rewrites
-    # main. Ask the tracking remote itself: a local tag may be stale or unrelated.
-    refs=$(git -C "$path" ls-remote --refs "$remote" refs/heads/main 'refs/tags/fork-sync/backup-*') || return 1
+    # main. Ask the verified remote URL directly: a local tag may be stale and a
+    # repointed remote name must not substitute another repository.
+    refs=$(git -C "$path" ls-remote --refs "$remote_url" refs/heads/main 'refs/tags/fork-sync/backup-*') || return 1
     printf '%s\n' "$refs" | awk -v old="$before" -v new="$target" '
         $1 == old && $2 ~ /^refs\/tags\/fork-sync\/backup-[0-9]{8}T[0-9]{6}Z$/ { backup = 1 }
         $1 == new && $2 == "refs/heads/main" { tip = 1 }
         END { exit !(backup && tip) }
     ' || return 1
 
-    apply_checked_out_update "$path" refs/heads/main "$tracking" "$before" "$target" fork-sync
-}
+    # Recheck the checkout after the remote query before creating a temporary
+    # branch and switching the working tree with --no-overwrite-ignore.
+    if [ "$(git -C "$path" symbolic-ref --quiet HEAD || true)" != refs/heads/main ] ||
+        [ "$(git -C "$path" rev-parse --verify HEAD 2>/dev/null || true)" != "$before" ] ||
+        [ "$(git -C "$path" rev-parse --symbolic-full-name '@{upstream}' 2>/dev/null || true)" != "$tracking" ] ||
+        [ "$(git -C "$path" remote get-url "$remote" 2>/dev/null || true)" != "$remote_url" ] ||
+        checkout_has_in_progress_op "$path" ||
+        ! checkout_is_clean "$path"; then
+        return 1
+    fi
+
+    tmp_branch="workspace-checkouts-fork-sync-$$-$RANDOM"
+    tmp_ref="refs/heads/$tmp_branch"
+    cleanup_tmp_branch() {
+        if [ "$(git -C "$path" symbolic-ref --quiet HEAD || true)" != "$tmp_ref" ]; then
+            git -C "$path" update-ref -d "$tmp_ref" "$target" >/dev/null 2>&1 || true
+        fi
+    }
+    trap cleanup_tmp_branch EXIT
+
+    if ! printf 'verify %s %s\nverify refs/heads/main %s\ncreate %s %s\n' \
+        "$tracking" "$target" "$before" "$tmp_ref" "$target" |
+        git -C "$path" update-ref --stdin; then
+        return 1
+    fi
+
+    # Switch to the temporary branch with --no-overwrite-ignore so Git enforces
+    # ignored-file, untracked-file, and index-lock protections natively while
+    # leaving refs/heads/main untouched until the final ref transaction.
+    # Force HEAD reflog logging for this switch alone so we can verify the exact
+    # pre-switch ref and OID even when core.logAllRefUpdates=false or a tag
+    # named main exists, without using @{-1}.
+    if ! git -C "$path" -c core.logAllRefUpdates=always switch --quiet --no-overwrite-ignore "$tmp_branch"; then
+        return 1
+    fi
+
+    reflog=$(git -C "$path" log -g -1 --format=%gs HEAD 2>/dev/null || true)
+    if [ "$reflog" = "checkout: moving from main to $tmp_branch" ] &&
+        printf 'verify %s %s\nupdate refs/heads/main %s %s\nupdate refs/workspace-checkouts/fork-sync/%s %s\noption no-deref\nsymref-update HEAD refs/heads/main ref %s\n' \
+            "$tracking" "$target" "$target" "$before" "$before" "$before" "$tmp_ref" |
+        git -C "$path" update-ref --stdin -m 'workspace-checkouts: follow fork-sync'; then
+        git -C "$path" update-ref -d "$tmp_ref" "$target" >/dev/null 2>&1 || true
+        return 0
+    fi
+
+    # Restore the previous branch or detached commit only if HEAD is still on our
+    # temporary branch; if a concurrent user switched elsewhere, leave them there.
+    if [ "$(git -C "$path" symbolic-ref --quiet HEAD || true)" = "$tmp_ref" ]; then
+        if [ "$reflog" = "checkout: moving from main to $tmp_branch" ]; then
+            git -C "$path" switch --quiet --no-overwrite-ignore main ||
+                log "$path could not reattach to main after the ref update failed"
+        else
+            prev=""
+            case "$reflog" in
+                "checkout: moving from "*" to $tmp_branch")
+                    prev="${reflog#checkout: moving from }"
+                    prev="${prev% to "$tmp_branch"}"
+                    ;;
+            esac
+            if [ -n "$prev" ] && git -C "$path" show-ref --verify --quiet "refs/heads/$prev"; then
+                git -C "$path" switch --quiet --no-overwrite-ignore "$prev" ||
+                    log "$path could not restore $prev after detecting a concurrent branch switch"
+            elif [ -n "$prev" ] && git -C "$path" rev-parse --verify --quiet "${prev}^{commit}" >/dev/null; then
+                git -C "$path" switch --quiet --no-overwrite-ignore --detach "$prev" ||
+                    log "$path could not restore detached commit $prev after detecting a concurrent branch switch"
+            fi
+        fi
+    fi
+    return 1
+)
 
 cmd_route() {
-    local repo ref sha failed=0 matched=0 all fork_repos path r rf remote before head tracking target
+    local repo ref sha failed=0 matched=0 all fork_repos path r rf remote matched_head matched_url before head tracking target after_head
     repo=$(echo "${REPO:?REPO is required}" | tr '[:upper:]' '[:lower:]')
     ref="${REF:?REF is required}"
     sha="${SHA:-}"
@@ -317,13 +327,28 @@ cmd_route() {
         return 0
     fi
     fork_repos=$(fork_sync_repos) || return 1
-    all=$(cmd_list "$fork_repos") || return 1
-    while IFS=$'\t' read -r path r rf remote; do
+    all=$(list_checkouts "$fork_repos") || return 1
+    while IFS=$'\t' read -r path r rf remote matched_head matched_url; do
         [ -n "$path" ] && [ "$r" = "$repo" ] && [ "$rf" = "$ref" ] || continue
         matched=$((matched + 1))
         head=$(git -C "$path" symbolic-ref --quiet HEAD || true)
         if [ -z "$head" ]; then
             log "$path is on a detached head; not updating"
+            failed=1
+            continue
+        fi
+        if [[ "$head" == refs/heads/workspace-checkouts-fork-sync-* ]]; then
+            log "$path is on interrupted fork-sync branch ${head#refs/heads/}; not updating"
+            failed=1
+            continue
+        fi
+        if [ "$head" != "$matched_head" ]; then
+            log "$path changed branch since it was matched; not updating"
+            failed=1
+            continue
+        fi
+        if checkout_has_in_progress_op "$path"; then
+            log "$path has a Git operation in progress; not updating"
             failed=1
             continue
         fi
@@ -334,29 +359,36 @@ cmd_route() {
         fi
         before=$(git -C "$path" rev-parse --verify HEAD)
         tracking=$(git -C "$path" rev-parse --symbolic-full-name '@{upstream}' 2>/dev/null || true)
-        # The list was read before earlier checkouts were fetched: the branch matched
-        # then must still be the one checked out, tracking the pushed branch
-        if [ "$(git -C "$path" for-each-ref --format='%(upstream:remotename) %(upstream:remoteref)' "$head")" != "$remote $rf" ]; then
+        # The list was read before earlier checkouts were fetched: the branch and
+        # remote URL matched then must still be the ones checked out and tracked.
+        if [ "$(git -C "$path" for-each-ref --format='%(upstream:remotename) %(upstream:remoteref)' "$head")" != "$remote $rf" ] ||
+            [ "$(git -C "$path" remote get-url "$remote" 2>/dev/null || true)" != "$matched_url" ] ||
+            [ -z "$tracking" ]; then
             log "$path changed branch since it was matched; not updating"
             failed=1
             continue
         fi
-        if ! git -C "$path" fetch --quiet --no-write-fetch-head "$remote"; then
+        if ! git -C "$path" fetch --quiet --no-tags --no-write-fetch-head "$matched_url" "+$rf:$tracking"; then
             log "$path cannot fetch $remote; not updating"
             failed=1
             continue
         fi
-        # The checkout may have changed while fetching: update only the branch matched
-        # above, still tracking the same remote branch
+        # The checkout may have changed while fetching: update only the branch and
+        # remote matched above, still tracking the same remote branch.
         if [ "$(git -C "$path" symbolic-ref --quiet HEAD || true)" != "$head" ] ||
             [ "$(git -C "$path" rev-parse --symbolic-full-name '@{upstream}' 2>/dev/null || true)" != "$tracking" ] ||
-            [ -z "$tracking" ]; then
+            [ "$(git -C "$path" remote get-url "$remote" 2>/dev/null || true)" != "$matched_url" ]; then
             log "$path changed branch while fetching; not updating"
             failed=1
             continue
         fi
         if [ "$(git -C "$path" rev-parse --verify HEAD)" != "$before" ]; then
             log "$path changed commits while fetching; not updating"
+            failed=1
+            continue
+        fi
+        if checkout_has_in_progress_op "$path"; then
+            log "$path has a Git operation in progress; not updating"
             failed=1
             continue
         fi
@@ -370,13 +402,22 @@ cmd_route() {
             continue
         fi
         if git -C "$path" merge-base --is-ancestor "$before" "$target"; then
-            if ! apply_checked_out_update "$path" "$head" "$tracking" "$before" "$target" ff; then
+            # Not git pull: a merge overwrites ignored files that incoming commits
+            # start to track, even on a fast-forward, unless told not to, and
+            # merge.autostash would stash a local change made since the check above.
+            if ! git -C "$path" merge --ff-only --no-overwrite-ignore --no-autostash --quiet "$target"; then
                 log "$path cannot fast-forward to $repo ${ref#refs/heads/}; not updating"
                 failed=1
                 continue
             fi
+            after_head=$(git -C "$path" symbolic-ref --quiet HEAD || true)
+            if [ "$after_head" != "$head" ]; then
+                log "$path changed branch during fast-forward (now on ${after_head:-detached}); check ORIG_HEAD if the other branch moved"
+                failed=1
+                continue
+            fi
         elif [ "$head" = refs/heads/main ] && [ "$rf" = refs/heads/main ] && [ -n "$fork_repos" ] &&
-            grep -Fxq -- "$r" <<<"$fork_repos" && follow_fork_sync "$path" "$remote" "$tracking" "$before" "$target"; then
+            grep -Fxq -- "$r" <<<"$fork_repos" && follow_fork_sync "$path" "$remote" "$matched_url" "$tracking" "$before" "$target"; then
             echo "$path: followed fork-sync; previous tip saved at refs/workspace-checkouts/fork-sync/$before"
         else
             log "$path cannot fast-forward to $repo ${ref#refs/heads/}; not updating"

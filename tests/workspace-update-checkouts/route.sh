@@ -327,6 +327,12 @@ register "$tmp/f/wf-main" "$tmp/f/wf-local"
 wf_list="$(alone "$bin" list 2>"$tmp/wf-list.err")"
 check "list: detached sibling worktree is ignored when main is checked out elsewhere" grep -q 'wf-local is on a detached head; ignored' "$tmp/wf-list.err"
 check "list: detached sibling worktree is not emitted as main" [ "$(grep -c 'wf-local' <<<"$wf_list" || true)" = 0 ]
+# A deleted (prunable) main worktree must not suppress a genuine detached checkout
+rm -rf "$tmp/f/wf-main"
+register "$tmp/f/wf-local"
+wf_prunable_list="$(alone "$bin" list 2>"$tmp/wf-prunable.err")"
+check "list: prunable sibling main worktree does not suppress detached fork checkout" grep -q 'wf-local is on a detached head; reattach it to main before updating' "$tmp/wf-prunable.err"
+check "list: detached fork checkout is still emitted when sibling main is prunable" grep -Fq "$tmp/f/wf-local	boblangley/workflows	refs/heads/main	origin" <<<"$wf_prunable_list"
 
 # All four fork-synced repos match automatically; non-forked and upstream repos stay ff-only
 setup_diverged() {
@@ -374,37 +380,99 @@ g -C "$tmp/f/workspace-dotfiles" update-ref ORIG_HEAD "$base_tip"
 g -C "$tmp/f/workspace-dotfiles" fetch -q origin workspace/a
 dotfiles_fetch_before=$(g -C "$tmp/f/workspace-dotfiles" rev-parse FETCH_HEAD)
 
-# Concurrent branch-switch and ref-movement race tests in follow_fork_sync
+# Give topic a distinct committed file (topic.txt) so race tests verify index and tree cleanliness
+g -C "$tmp/f/workspace-dotfiles" switch -q topic
+echo from-topic >"$tmp/f/workspace-dotfiles/topic.txt"
+g -C "$tmp/f/workspace-dotfiles" add topic.txt
+g -C "$tmp/f/workspace-dotfiles" commit -q -m "topic file"
+topic_tip=$(head_of "$tmp/f/workspace-dotfiles")
+g -C "$tmp/f/workspace-dotfiles" switch -q main
+
+# Pending clean-status merge (MERGE_HEAD via -s ours) must be refused on fork-sync
+g -C "$tmp/f/workspace-dotfiles" merge -q --no-commit --no-ff -s ours refs/heads/topic
+check "fork guard: clean-status pending merge has empty porcelain status" [ -z "$(g -C "$tmp/f/workspace-dotfiles" status --porcelain)" ]
+if alone route boblangley/workspace-dotfiles refs/heads/main; then fail "fork guard: refuses update during clean-status pending merge"; else pass "fork guard: refuses update during clean-status pending merge"; fi
+check "fork guard: reports Git operation in progress" grep -q 'has a Git operation in progress' "$tmp/route.err"
+check "fork guard: leaves HEAD and MERGE_HEAD intact" [ "$(head_of "$tmp/f/workspace-dotfiles")" = "$fork_before" ] && [ -e "$tmp/f/workspace-dotfiles/.git/MERGE_HEAD" ]
+g -C "$tmp/f/workspace-dotfiles" merge --abort
+
+# Concurrent branch-switch, ignored-file TOCTOU, remote repoint, interrupt, and ref-movement tests
 mkdir "$tmp/forkwrap"
 cat >"$tmp/forkwrap/git" <<EOF
 #!/bin/sh
+# Detect switch / update-ref subcommands even when preceded by -c key=val
+sub=""
+i=1
+prev_flag=""
+for arg in "\$@"; do
+    if [ -n "\$prev_flag" ]; then
+        prev_flag=""
+        continue
+    fi
+    case "\$arg" in
+        -C|-c) prev_flag=1 ;;
+        -*) ;;
+        *) sub="\$arg"; break ;;
+    esac
+done
 if [ "\$2" = "$tmp/f/workspace-dotfiles" ]; then
-    case "\$3:\$FORK_RACE" in
+    case "\$sub:\$FORK_RACE" in
         ls-remote:remote-main)
             "$realgit" -C "$fork_remote" update-ref refs/heads/main "$base_tip" "$fork_after" || exit \$? ;;
-        update-ref:new-branch-before-tx)
-            "$realgit" -C "$tmp/f/workspace-dotfiles" switch -q -c newwork || exit \$? ;;
-        update-ref:detach-before-tx)
-            "$realgit" -C "$tmp/f/workspace-dotfiles" switch -q --detach "$base_tip" || exit \$? ;;
-        update-ref:detach-same-before-tx)
-            "$realgit" -C "$tmp/f/workspace-dotfiles" switch -q --detach "$fork_before" || exit \$? ;;
-        update-ref:tracking-ref)
-            "$realgit" -C "$tmp/f/workspace-dotfiles" update-ref refs/remotes/origin/main "$base_tip" "$fork_after" || exit \$? ;;
-        update-ref:local-main)
-            "$realgit" -C "$tmp/f/workspace-dotfiles" update-ref refs/heads/main "$base_tip" "$fork_before" || exit \$? ;;
-        read-tree:switch-during-tx)
-            if "$realgit" -C "$tmp/f/workspace-dotfiles" switch -q -c blocked-branch 2>"$tmp/lock-race.err"; then
-                echo "UNEXPECTED_SWITCH_SUCCEEDED" >"$tmp/lock-race.err"
+        switch:ignored-at-switch)
+            echo local >"$tmp/f/workspace-dotfiles/ignored.txt" ;;
+        switch:topic-before-switch)
+            if [ ! -e "$tmp/race-fired" ]; then
+                touch "$tmp/race-fired"
+                "$realgit" -C "$tmp/f/workspace-dotfiles" switch -q topic || exit \$?
             fi ;;
-        read-tree:detach-during-tx)
-            if "$realgit" -C "$tmp/f/workspace-dotfiles" switch -q --detach "$base_tip" 2>"$tmp/lock-race.err"; then
-                echo "UNEXPECTED_DETACH_SUCCEEDED" >"$tmp/lock-race.err"
+        switch:detach-before-switch)
+            if [ ! -e "$tmp/race-fired" ]; then
+                touch "$tmp/race-fired"
+                "$realgit" -C "$tmp/f/workspace-dotfiles" switch -q --detach "$base_tip" || exit \$?
+            fi ;;
+        switch:detach-same-before-switch)
+            if [ ! -e "$tmp/race-fired" ]; then
+                touch "$tmp/race-fired"
+                "$realgit" -C "$tmp/f/workspace-dotfiles" switch -q --detach "$fork_before" || exit \$?
+            fi ;;
+        update-ref:new-branch-before-tx)
+            if [ -e "$tmp/switch-done" ] && [ ! -e "$tmp/race-fired" ]; then
+                touch "$tmp/race-fired"
+                "$realgit" -C "$tmp/f/workspace-dotfiles" switch -q -c newwork || exit \$?
+            fi ;;
+        update-ref:topic-before-tx)
+            if [ -e "$tmp/switch-done" ] && [ ! -e "$tmp/race-fired" ]; then
+                touch "$tmp/race-fired"
+                "$realgit" -C "$tmp/f/workspace-dotfiles" switch -q topic || exit \$?
+            fi ;;
+        update-ref:tracking-ref)
+            if [ -e "$tmp/switch-done" ] && [ ! -e "$tmp/race-fired" ]; then
+                touch "$tmp/race-fired"
+                "$realgit" -C "$tmp/f/workspace-dotfiles" update-ref refs/remotes/origin/main "$base_tip" "$fork_after" || exit \$?
+            fi ;;
+        update-ref:local-main)
+            if [ -e "$tmp/switch-done" ] && [ ! -e "$tmp/race-fired" ]; then
+                touch "$tmp/race-fired"
+                "$realgit" -C "$tmp/f/workspace-dotfiles" update-ref refs/heads/main "$base_tip" "$fork_before" || exit \$?
+            fi ;;
+        update-ref:term-before-tx)
+            if [ -e "$tmp/switch-done" ] && [ ! -e "$tmp/race-fired" ]; then
+                touch "$tmp/race-fired"
+                kill -TERM "\$PPID" 2>/dev/null || true
+                exit 143
             fi ;;
     esac
 fi
 "$realgit" "\$@" || exit \$?
 if [ "\$2" = "$tmp/f/workspace-dotfiles" ]; then
-    case "\$3:\$FORK_RACE" in
+    case "\$sub:\$FORK_RACE" in
+        switch:*) touch "$tmp/switch-done" ;;
+        remote:repoint-after-discover)
+            if [ ! -e "$tmp/race-fired" ]; then
+                touch "$tmp/race-fired"
+                "$realgit" -C "$tmp/f/workspace-dotfiles" remote set-url origin "$tmp/gh/boblangley/other-app.git"
+            fi ;;
         ls-remote:checkout-branch) "$realgit" -C "$tmp/f/workspace-dotfiles" switch -q topic ;;
         ls-remote:untracked-file) echo draft >"$tmp/f/workspace-dotfiles/draft.txt" ;;
         ls-remote:upstream) "$realgit" -C "$tmp/f/workspace-dotfiles" branch -q --set-upstream-to=origin/workspace/a main ;;
@@ -412,68 +480,154 @@ if [ "\$2" = "$tmp/f/workspace-dotfiles" ]; then
 fi
 EOF
 chmod +x "$tmp/forkwrap/git"
+fork_race() { rm -f "$tmp/race-fired" "$tmp/switch-done"; PATH="$tmp/forkwrap:$PATH" FORK_RACE="$1" expect_refusal boblangley/workspace-dotfiles refs/heads/main; }
 
-PATH="$tmp/forkwrap:$PATH" FORK_RACE=remote-main check "fork race: requires remote to still advertise fetched tip" expect_refusal boblangley/workspace-dotfiles refs/heads/main
+# P0: ignored file created at entry to git switch (after preflight clean check) must not be overwritten
+check "fork guard: refuses ignored file created at entry to git switch" fork_race ignored-at-switch
+check "fork guard: preserves late ignored file bytes and old HEAD" [ "$(cat "$tmp/f/workspace-dotfiles/ignored.txt") $(head_of "$tmp/f/workspace-dotfiles") $(g -C "$tmp/f/workspace-dotfiles" symbolic-ref HEAD)" = "local $fork_before refs/heads/main" ]
+if quiet g -C "$tmp/f/workspace-dotfiles" show-ref --verify "$saved"; then fail "fork guard: no recovery ref after late ignored collision"; else pass "fork guard: no recovery ref after late ignored collision"; fi
+check "fork guard: cleans up temporary fork-sync branch after late ignored collision" [ -z "$(g -C "$tmp/f/workspace-dotfiles" for-each-ref --format='%(refname)' 'refs/heads/workspace-checkouts-fork-sync-*')" ]
+rm "$tmp/f/workspace-dotfiles/ignored.txt"
+
+# P1: repointing origin URL after discovery to another repo with a backup tag must be refused
+g -C "$tmp/gh/boblangley/other-app.git" fetch -q --no-tags "$tmp/f/workspace-dotfiles" "HEAD:refs/tags/fork-sync/backup-20261224T062700Z"
+rm -f "$tmp/race-fired" "$tmp/switch-done"
+if PATH="$tmp/forkwrap:$PATH" FORK_RACE=repoint-after-discover alone route boblangley/workspace-dotfiles refs/heads/main; then fail "fork race: refuses update when remote URL is repointed after discovery"; else pass "fork race: refuses update when remote URL is repointed after discovery"; fi
+check "fork race: leaves HEAD unchanged when remote URL is repointed" [ "$(head_of "$tmp/f/workspace-dotfiles")" = "$fork_before" ]
+g -C "$tmp/f/workspace-dotfiles" remote set-url origin "$fork_remote"
+
+check "fork race: requires remote to still advertise fetched tip" fork_race remote-main
 g -C "$fork_remote" update-ref refs/heads/main "$fork_after" "$base_tip"
 
-PATH="$tmp/forkwrap:$PATH" FORK_RACE=checkout-branch check "fork race: detects branch change during remote query" expect_refusal boblangley/workspace-dotfiles refs/heads/main
-check "fork race: leaves branch selected during remote query" [ "$(g -C "$tmp/f/workspace-dotfiles" symbolic-ref HEAD) $(head_of "$tmp/f/workspace-dotfiles")" = "refs/heads/topic $fork_before" ]
+check "fork race: detects branch change during remote query" fork_race checkout-branch
+check "fork race: leaves branch selected during remote query" [ "$(g -C "$tmp/f/workspace-dotfiles" symbolic-ref HEAD) $(head_of "$tmp/f/workspace-dotfiles")" = "refs/heads/topic $topic_tip" ]
 g -C "$tmp/f/workspace-dotfiles" switch -q main
 
-PATH="$tmp/forkwrap:$PATH" FORK_RACE=untracked-file check "fork race: refuses local file created during remote query" expect_refusal boblangley/workspace-dotfiles refs/heads/main
+check "fork race: refuses local file created during remote query" fork_race untracked-file
 check "fork race: keeps file created during remote query" [ "$(cat "$tmp/f/workspace-dotfiles/draft.txt")" = draft ]
 rm "$tmp/f/workspace-dotfiles/draft.txt"
 
-PATH="$tmp/forkwrap:$PATH" FORK_RACE=upstream check "fork race: refuses upstream change during remote query" expect_refusal boblangley/workspace-dotfiles refs/heads/main
+check "fork race: refuses upstream change during remote query" fork_race upstream
 check "fork race: keeps upstream chosen during remote query" [ "$(g -C "$tmp/f/workspace-dotfiles" rev-parse --symbolic-full-name '@{upstream}')" = refs/remotes/origin/workspace/a ]
 g -C "$tmp/f/workspace-dotfiles" branch -q --set-upstream-to=origin/main main
 
-PATH="$tmp/forkwrap:$PATH" FORK_RACE=new-branch-before-tx check "fork race: refuses switch -c newwork right before ref transaction" expect_refusal boblangley/workspace-dotfiles refs/heads/main
-check "fork race: keeps newwork checked out and main unchanged" [ "$(g -C "$tmp/f/workspace-dotfiles" symbolic-ref HEAD) $(head_of "$tmp/f/workspace-dotfiles") $(g -C "$tmp/f/workspace-dotfiles" rev-parse refs/heads/main)" = "refs/heads/newwork $fork_before $fork_before" ]
+# P1: concurrent switch to topic (distinct tree topic.txt) right before switch and right before tx
+check "fork race: refuses switch to distinct-tree topic right before switch" fork_race topic-before-switch
+check "fork race: restores topic cleanly with topic.txt and leaves main untouched" [ "$(g -C "$tmp/f/workspace-dotfiles" symbolic-ref HEAD) $(head_of "$tmp/f/workspace-dotfiles") $(g -C "$tmp/f/workspace-dotfiles" rev-parse refs/heads/main) $(cat "$tmp/f/workspace-dotfiles/topic.txt")" = "refs/heads/topic $topic_tip $fork_before from-topic" ] && [ -z "$(g -C "$tmp/f/workspace-dotfiles" status --porcelain)" ]
+g -C "$tmp/f/workspace-dotfiles" switch -q main
+
+check "fork race: refuses switch to distinct-tree topic right before ref transaction" fork_race topic-before-tx
+check "fork race: keeps topic cleanly with topic.txt and leaves main untouched" [ "$(g -C "$tmp/f/workspace-dotfiles" symbolic-ref HEAD) $(head_of "$tmp/f/workspace-dotfiles") $(g -C "$tmp/f/workspace-dotfiles" rev-parse refs/heads/main) $(cat "$tmp/f/workspace-dotfiles/topic.txt")" = "refs/heads/topic $topic_tip $fork_before from-topic" ] && [ -z "$(g -C "$tmp/f/workspace-dotfiles" status --porcelain)" ]
+g -C "$tmp/f/workspace-dotfiles" switch -q main
+
+check "fork race: refuses switch -c newwork right before ref transaction" fork_race new-branch-before-tx
+check "fork race: keeps newwork checked out cleanly and main unchanged" [ "$(g -C "$tmp/f/workspace-dotfiles" symbolic-ref HEAD) $(head_of "$tmp/f/workspace-dotfiles") $(g -C "$tmp/f/workspace-dotfiles" rev-parse refs/heads/main)" = "refs/heads/newwork $fork_after $fork_before" ] && [ -z "$(g -C "$tmp/f/workspace-dotfiles" status --porcelain)" ]
 g -C "$tmp/f/workspace-dotfiles" switch -q main
 g -C "$tmp/f/workspace-dotfiles" branch -q -D newwork
 
-PATH="$tmp/forkwrap:$PATH" FORK_RACE=detach-before-tx check "fork race: refuses switch --detach <other> right before ref transaction" expect_refusal boblangley/workspace-dotfiles refs/heads/main
-check "fork race: leaves checkout detached at chosen commit (not fetched tip)" [ -z "$(g -C "$tmp/f/workspace-dotfiles" symbolic-ref --quiet HEAD || true)" ] && [ "$(head_of "$tmp/f/workspace-dotfiles")" = "$base_tip" ]
+check "fork race: refuses switch --detach <other> right before switch" fork_race detach-before-switch
+check "fork race: restores checkout detached at chosen commit (not fetched tip)" [ -z "$(g -C "$tmp/f/workspace-dotfiles" symbolic-ref --quiet HEAD || true)" ] && [ "$(head_of "$tmp/f/workspace-dotfiles")" = "$base_tip" ] && [ -z "$(g -C "$tmp/f/workspace-dotfiles" status --porcelain)" ]
 g -C "$tmp/f/workspace-dotfiles" switch -q main
 
-PATH="$tmp/forkwrap:$PATH" FORK_RACE=detach-same-before-tx check "fork race: refuses switch --detach <before> right before ref transaction" expect_refusal boblangley/workspace-dotfiles refs/heads/main
-check "fork race: leaves checkout detached at <before>" [ -z "$(g -C "$tmp/f/workspace-dotfiles" symbolic-ref --quiet HEAD || true)" ] && [ "$(head_of "$tmp/f/workspace-dotfiles")" = "$fork_before" ]
+check "fork race: refuses switch --detach <before> right before switch" fork_race detach-same-before-switch
+check "fork race: restores checkout detached at <before>" [ -z "$(g -C "$tmp/f/workspace-dotfiles" symbolic-ref --quiet HEAD || true)" ] && [ "$(head_of "$tmp/f/workspace-dotfiles")" = "$fork_before" ] && [ -z "$(g -C "$tmp/f/workspace-dotfiles" status --porcelain)" ]
 g -C "$tmp/f/workspace-dotfiles" switch -q main
 
-PATH="$tmp/forkwrap:$PATH" FORK_RACE=tracking-ref check "fork race: refuses rewrite when tracking ref moves" expect_refusal boblangley/workspace-dotfiles refs/heads/main
-check "fork race: preserves moved tracking ref and old main" [ "$(g -C "$tmp/f/workspace-dotfiles" rev-parse refs/remotes/origin/main) $(g -C "$tmp/f/workspace-dotfiles" symbolic-ref HEAD) $(head_of "$tmp/f/workspace-dotfiles")" = "$base_tip refs/heads/main $fork_before" ]
+check "fork race: refuses rewrite when tracking ref moves" fork_race tracking-ref
+check "fork race: preserves moved tracking ref and reattaches old main" [ "$(g -C "$tmp/f/workspace-dotfiles" rev-parse refs/remotes/origin/main) $(g -C "$tmp/f/workspace-dotfiles" symbolic-ref HEAD) $(head_of "$tmp/f/workspace-dotfiles")" = "$base_tip refs/heads/main $fork_before" ]
 
-PATH="$tmp/forkwrap:$PATH" FORK_RACE=local-main check "fork race: refuses to replace concurrently updated main" expect_refusal boblangley/workspace-dotfiles refs/heads/main
+check "fork race: refuses to replace concurrently updated main" fork_race local-main
 check "fork race: reports ref transaction conflict" grep -q 'cannot lock ref .* but expected' "$tmp/route.err"
-check "fork race: preserves concurrent main tip" [ "$(g -C "$tmp/f/workspace-dotfiles" symbolic-ref HEAD) $(head_of "$tmp/f/workspace-dotfiles")" = "refs/heads/main $base_tip" ]
+check "fork race: reattaches concurrent main tip" [ "$(g -C "$tmp/f/workspace-dotfiles" symbolic-ref HEAD) $(head_of "$tmp/f/workspace-dotfiles")" = "refs/heads/main $base_tip" ]
 
-# Concurrent switch -c during prepared transaction is blocked by HEAD.lock while rewrite succeeds
-# (with core.logAllRefUpdates=false and tag 'main' both active!)
+# P1: interrupted fork-sync (SIGTERM after switch, before update-ref) stays clean, keeps subscription, and recovers
 g -C "$tmp/f/workspace-dotfiles" reset -q --hard "$fork_before"
-PATH="$tmp/forkwrap:$PATH" FORK_RACE=switch-during-tx check "fork rewrite: succeeds with logAllRefUpdates=false, tag main, and blocks concurrent switch -c" alone route boblangley/workspace-dotfiles refs/heads/main
-check "fork race: concurrent switch -c during transaction was blocked by HEAD.lock" grep -q "cannot lock ref 'HEAD'" "$tmp/lock-race.err"
+check "trowel: snapshot subscription before interrupted fork-sync" quiet alone "$bin" trowel
+snippet_before=$(cat "$fork_snippet")
+rm -f "$tmp/race-fired" "$tmp/switch-done"
+if PATH="$tmp/forkwrap:$PATH" FORK_RACE=term-before-tx alone route boblangley/workspace-dotfiles refs/heads/main; then fail "fork interrupt: exits non-zero when killed before ref transaction"; else pass "fork interrupt: exits non-zero when killed before ref transaction"; fi
+int_branch=$(g -C "$tmp/f/workspace-dotfiles" symbolic-ref --quiet HEAD 2>/dev/null || true)
+int_branch="${int_branch#refs/heads/}"
+check "fork interrupt: leaves clean working tree on temporary fork-sync branch (no staged files on old main)" [ "${int_branch#workspace-checkouts-fork-sync-}" != "$int_branch" ] && [ -z "$(g -C "$tmp/f/workspace-dotfiles" status --porcelain)" ] && [ "$(g -C "$tmp/f/workspace-dotfiles" rev-parse refs/heads/main)" = "$fork_before" ]
+check "fork interrupt: trowel keeps subscription while on interrupted fork-sync branch" quiet alone "$bin" trowel && [ "$(cat "$fork_snippet")" = "$snippet_before" ]
+if alone route boblangley/workspace-dotfiles refs/heads/main; then fail "fork interrupt: subsequent push fails visibly"; else pass "fork interrupt: subsequent push fails visibly"; fi
+check "fork interrupt: reports exact recovery command" grep -Fq "switch main && git -C $tmp/f/workspace-dotfiles branch -D $int_branch" "$tmp/route.err"
+g -C "$tmp/f/workspace-dotfiles" switch -q main
+g -C "$tmp/f/workspace-dotfiles" branch -q -D "$int_branch"
+
+# P1: stale index stat mtime on an unchanged tracked file must still succeed on fork-sync
+touch -m -t 200101010000 "$tmp/f/workspace-dotfiles/.gitignore"
+# Succeeds with core.logAllRefUpdates=false, empty reflogs, and tag named 'main'
+rm -rf "$tmp/f/workspace-dotfiles/.git/logs"
+check "fork rewrite: succeeds with logAllRefUpdates=false, tag main, and stale mtime" alone route boblangley/workspace-dotfiles refs/heads/main
 check "fork rewrite: installs rewritten tip and tracked files" [ "$(cat "$tmp/f/workspace-dotfiles/ignored.txt") $(head_of "$tmp/f/workspace-dotfiles")" = "remote $fork_after" ]
 check "fork rewrite: stays attached to refs/heads/main" [ "$(g -C "$tmp/f/workspace-dotfiles" symbolic-ref HEAD) $(g -C "$tmp/f/workspace-dotfiles" rev-parse refs/heads/main)" = "refs/heads/main $fork_after" ]
+check "fork rewrite: deletes temporary fork-sync branch" [ -z "$(g -C "$tmp/f/workspace-dotfiles" for-each-ref --format='%(refname)' 'refs/heads/workspace-checkouts-fork-sync-*')" ]
 check "fork rewrite: preserves previous tip in local recovery ref" [ "$(g -C "$tmp/f/workspace-dotfiles" rev-parse "$saved")" = "$fork_before" ]
 check "fork rewrite: preserves earlier ORIG_HEAD" [ "$(g -C "$tmp/f/workspace-dotfiles" rev-parse ORIG_HEAD)" = "$base_tip" ]
 check "fork rewrite: preserves earlier FETCH_HEAD" [ "$(g -C "$tmp/f/workspace-dotfiles" rev-parse FETCH_HEAD)" = "$dotfiles_fetch_before" ]
 check "fork rewrite: leaves a clean checkout" [ -z "$(g -C "$tmp/f/workspace-dotfiles" status --porcelain)" ]
 check "fork rewrite: tag named main still exists untouched" [ "$(g -C "$tmp/f/workspace-dotfiles" rev-parse refs/tags/main)" = "$base_tip" ]
 
-# Also prove concurrent switch --detach during prepared transaction is blocked by HEAD.lock
-g -C "$tmp/f/workspace-dotfiles" reset -q --hard "$fork_before"
-PATH="$tmp/forkwrap:$PATH" FORK_RACE=detach-during-tx check "fork race: blocks concurrent switch --detach during transaction" alone route boblangley/workspace-dotfiles refs/heads/main
-check "fork race: concurrent switch --detach hit HEAD.lock" grep -q "cannot lock ref 'HEAD'" "$tmp/lock-race.err"
-check "fork race: checkout remained attached on refs/heads/main" [ "$(g -C "$tmp/f/workspace-dotfiles" symbolic-ref HEAD) $(head_of "$tmp/f/workspace-dotfiles")" = "refs/heads/main $fork_after" ]
-
 # Restore non-fork config state for the remaining tests
 rm -f "$WORKSPACE_CHECKOUTS_WORKSPACE_CONFIG"
 
-# A branch switch while fetching must not fast-forward the branch switched to
+# Fast-forward P0 (late ignored file at entry to git merge), P1 (pending MERGE_HEAD, stale mtime), and P3 (post-merge hook)
+origin acme/ffguards
+echo ignored.txt >"$tmp/seed/acme/ffguards/.gitignore"
+echo v1 >"$tmp/seed/acme/ffguards/tracked.txt"
+g -C "$tmp/seed/acme/ffguards" add .gitignore tracked.txt
+g -C "$tmp/seed/acme/ffguards" commit -q -m base
+g -C "$tmp/seed/acme/ffguards" push -q origin HEAD:main
+clone acme/ffguards "$tmp/q/ffguards" main
+g -C "$tmp/q/ffguards" checkout -q -b other-branch
+echo side >"$tmp/q/ffguards/side.txt"
+g -C "$tmp/q/ffguards" add side.txt
+g -C "$tmp/q/ffguards" commit -q -m side
+g -C "$tmp/q/ffguards" checkout -q main
+echo v2 >"$tmp/seed/acme/ffguards/tracked.txt"
+echo upstream >"$tmp/seed/acme/ffguards/ignored.txt"
+g -C "$tmp/seed/acme/ffguards" add -f tracked.txt ignored.txt
+g -C "$tmp/seed/acme/ffguards" commit -q -m "modify tracked and track ignored"
+g -C "$tmp/seed/acme/ffguards" push -q origin HEAD:main
+ffg_before=$(head_of "$tmp/q/ffguards")
+register "$tmp/q/ffguards"
+
+# Pending clean-status merge on fast-forward
+g -C "$tmp/q/ffguards" merge -q --no-commit --no-ff -s ours refs/heads/other-branch
+check "route: clean-status pending merge has empty porcelain status" [ -z "$(g -C "$tmp/q/ffguards" status --porcelain)" ]
+if alone route acme/ffguards refs/heads/main; then fail "route: refuses fast-forward during clean-status pending merge"; else pass "route: refuses fast-forward during clean-status pending merge"; fi
+check "route: keeps HEAD and MERGE_HEAD during pending merge" [ "$(head_of "$tmp/q/ffguards")" = "$ffg_before" ] && [ -e "$tmp/q/ffguards/.git/MERGE_HEAD" ]
+g -C "$tmp/q/ffguards" merge --abort
+
+# P0: ignored file created at entry to git merge (after preflight) must not be overwritten
+mkdir -p "$tmp/ffwrap"
+cat >"$tmp/ffwrap/git" <<EOF
+#!/bin/sh
+if [ "\$2" = "$tmp/q/ffguards" ] && [ "\$3" = merge ]; then
+    echo local >"$tmp/q/ffguards/ignored.txt"
+fi
+exec "$realgit" "\$@"
+EOF
+chmod +x "$tmp/ffwrap/git"
+if PATH="$tmp/ffwrap:$PATH" alone route acme/ffguards refs/heads/main; then fail "route: refuses ignored file created at entry to git merge"; else pass "route: refuses ignored file created at entry to git merge"; fi
+check "route: preserves late ignored file bytes and HEAD on fast-forward" [ "$(cat "$tmp/q/ffguards/ignored.txt") $(head_of "$tmp/q/ffguards")" = "local $ffg_before" ]
+rm "$tmp/q/ffguards/ignored.txt"
+
+# P1: stale index stat mtime on an unchanged tracked file + P3: post-merge hook still runs on fast-forward
+touch -m -t 200101010000 "$tmp/q/ffguards/tracked.txt"
+printf '#!/bin/sh\necho ran >"%s"\n' "$tmp/post-merge-ran" >"$tmp/q/ffguards/.git/hooks/post-merge"
+chmod +x "$tmp/q/ffguards/.git/hooks/post-merge"
+check "route: fast-forwards cleanly with stale index stat mtime" alone route acme/ffguards refs/heads/main
+check "route: updated tracked file and ran post-merge hook" [ "$(cat "$tmp/q/ffguards/tracked.txt") $(cat "$tmp/post-merge-ran" 2>/dev/null || true)" = "v2 ran" ]
+
+# A branch switch while fetching or between discovery and routing must not fast-forward the wrong branch
 origin acme/race
 clone acme/race "$tmp/q/race" main
 g -C "$tmp/q/race" checkout -q -b topic --track origin/workspace/a
+echo topic-only >"$tmp/q/race/topic.txt"
+g -C "$tmp/q/race" add topic.txt
+g -C "$tmp/q/race" commit -q -m "topic commit"
 g -C "$tmp/q/race" checkout -q main
 advance acme/race main
 advance acme/race workspace/a
@@ -484,36 +638,43 @@ cat >"$tmp/gitwrap/git" <<EOF
 #!/bin/sh
 if [ "\$2" = "$tmp/q/race" ]; then
     case "\$3:\${FF_RACE:-}" in
-        update-ref:switch-before-ff)
+        merge:switch-before-ff)
             "$realgit" -C "$tmp/q/race" switch -q topic || exit \$? ;;
-        update-ref:switch-same-before-ff)
+        merge:switch-same-before-ff)
             "$realgit" -C "$tmp/q/race" switch -q same-tip || exit \$? ;;
-        read-tree:switch-during-ff)
-            if "$realgit" -C "$tmp/q/race" switch -q topic 2>"$tmp/ff-lock.err"; then
-                echo "UNEXPECTED_FF_SWITCH" >"$tmp/ff-lock.err"
-            fi ;;
     esac
 fi
 "$realgit" "\$@"
 rc=\$?
+if [ "\$2" = "$tmp/q/race" ] && [ "\$3:\${FF_RACE:-}" = "remote:switch-after-discover" ] && [ ! -e "$tmp/disc-fired" ]; then
+    touch "$tmp/disc-fired"
+    "$realgit" -C "$tmp/q/race" switch -q twin
+fi
 # After a fetch in the checkout named in switch-when, switch the one in switch-what
 case " \$* " in *" fetch "*) [ -z "\${FF_RACE:-}" ] && [ "\$2" != "\$(cat "$tmp/switch-when")" ] || [ -n "\${FF_RACE:-}" ] || "$realgit" -C "\$(cat "$tmp/switch-what")" checkout -q "\$(cat "$tmp/switch-to")" ;; esac
 exit \$rc
 EOF
 chmod +x "$tmp/gitwrap/git"
 register "$tmp/q/race"
-# Issue #4 fast-forward races: switching to another branch right before or during fast-forward
+# P1: switching from main to twin (same upstream & commit) between discovery and routing must be refused
+g -C "$tmp/q/race" checkout -q -b twin --track origin/main
+g -C "$tmp/q/race" reset -q --hard "$race_main"
 g -C "$tmp/q/race" checkout -q main
-if PATH="$tmp/gitwrap:$PATH" FF_RACE=switch-before-ff alone route acme/race refs/heads/main; then fail "route: exits 1 when switched to topic right before fast-forward"; else pass "route: exits 1 when switched to topic right before fast-forward"; fi
-check "route: does not fast-forward topic when switched right before fast-forward" [ "$(g -C "$tmp/q/race" symbolic-ref HEAD) $(g -C "$tmp/q/race" rev-parse topic) $(g -C "$tmp/q/race" rev-parse main)" = "refs/heads/topic $race_topic $race_main" ]
+rm -f "$tmp/disc-fired"
+if PATH="$tmp/gitwrap:$PATH" FF_RACE=switch-after-discover alone route acme/race refs/heads/main; then fail "route: exits 1 when switched to twin between discovery and routing"; else pass "route: exits 1 when switched to twin between discovery and routing"; fi
+check "route: reports branch changed since matched for twin" grep -q "race changed branch since it was matched" "$tmp/route.err"
+check "route: leaves both twin and main at old commit" [ "$(g -C "$tmp/q/race" symbolic-ref HEAD) $(g -C "$tmp/q/race" rev-parse twin) $(g -C "$tmp/q/race" rev-parse main)" = "refs/heads/twin $race_main $race_main" ]
+g -C "$tmp/q/race" checkout -q main
+
+# Issue #4 fast-forward races: switching right before git merge --ff-only
+if PATH="$tmp/gitwrap:$PATH" FF_RACE=switch-before-ff alone route acme/race refs/heads/main; then fail "route: exits 1 when switched to diverged topic right before fast-forward"; else pass "route: exits 1 when switched to diverged topic right before fast-forward"; fi
+check "route: leaves diverged topic cleanly with topic.txt and main unchanged" [ "$(g -C "$tmp/q/race" symbolic-ref HEAD) $(g -C "$tmp/q/race" rev-parse topic) $(g -C "$tmp/q/race" rev-parse main)" = "refs/heads/topic $race_topic $race_main" ] && [ -z "$(g -C "$tmp/q/race" status --porcelain)" ]
 g -C "$tmp/q/race" checkout -q main
 g -C "$tmp/q/race" branch -q same-tip "$race_main"
-if PATH="$tmp/gitwrap:$PATH" FF_RACE=switch-same-before-ff alone route acme/race refs/heads/main; then fail "route: exits 1 when switched to branch at same commit right before fast-forward"; else pass "route: exits 1 when switched to branch at same commit right before fast-forward"; fi
-check "route: does not fast-forward same-tip branch when switched right before fast-forward" [ "$(g -C "$tmp/q/race" symbolic-ref HEAD) $(g -C "$tmp/q/race" rev-parse same-tip) $(g -C "$tmp/q/race" rev-parse main)" = "refs/heads/same-tip $race_main $race_main" ]
+if PATH="$tmp/gitwrap:$PATH" FF_RACE=switch-same-before-ff alone route acme/race refs/heads/main; then fail "route: exits 1 when switched to same-tip branch right before fast-forward"; else pass "route: exits 1 when switched to same-tip branch right before fast-forward"; fi
+check "route: reports branch change during fast-forward" grep -q "changed branch during fast-forward" "$tmp/route.err"
 g -C "$tmp/q/race" checkout -q main
 g -C "$tmp/q/race" branch -q -D same-tip
-if PATH="$tmp/gitwrap:$PATH" FF_RACE=switch-during-ff alone route acme/race refs/heads/main; then pass "route: blocks concurrent switch during fast-forward transaction"; else fail "route: blocks concurrent switch during fast-forward transaction"; fi
-check "route: concurrent switch during fast-forward hit HEAD.lock" grep -q "cannot lock ref 'HEAD'" "$tmp/ff-lock.err"
 g -C "$tmp/q/race" reset -q --hard "$race_main"
 echo "$tmp/q/race" >"$tmp/switch-when"
 echo "$tmp/q/race" >"$tmp/switch-what"
@@ -523,8 +684,6 @@ check "route: says the branch changed" grep -q "race changed branch while fetchi
 check "route: leaves the branch switched to" [ "$(g -C "$tmp/q/race" rev-parse topic)" = "$race_topic" ]
 check "route: leaves the matched branch" [ "$(g -C "$tmp/q/race" rev-parse main)" = "$race_main" ]
 # The same, to a second branch that tracks the same remote branch
-g -C "$tmp/q/race" checkout -q -b twin --track origin/main
-g -C "$tmp/q/race" reset -q --hard "$race_main"
 g -C "$tmp/q/race" checkout -q main
 echo twin >"$tmp/switch-to"
 if PATH="$tmp/gitwrap:$PATH" alone route acme/race refs/heads/main; then fail "route: exits 1 when switched to a branch tracking the same remote branch"; else pass "route: exits 1 when switched to a branch tracking the same remote branch"; fi
