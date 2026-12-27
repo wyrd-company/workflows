@@ -14,7 +14,7 @@ The loader is the kaizen repository's code, in `conversations/loader/`, and [its
    jq '{outcome, why, ended, "last finished"}' /workspace/.kaizen-data/conversation-store/last-run.json
    ```
 
-   With the schedule on, `last finished` is less than half an hour ago, but for the hours from 01:00 UTC, when collection has its turn. When there is no such file, no run has done anything in this workspace.
+   With the schedule on, `last finished` is less than half an hour ago, but for the hours from 09:00 UTC in winter and 08:00 UTC in summer (01:00 in Los Angeles), when collection has its turn. When there is no such file, no run has done anything in this workspace.
 
 2. Is any work outstanding? This counts the exchanges that are older than half an hour and that no run has read yet, those that are stored in parts included. It reads as the loader's account, because no other one sees what was read, and `readonly=1` keeps it from changing anything.
 
