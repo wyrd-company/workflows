@@ -53,6 +53,7 @@ STATUS_FAILURES = {"failure", "error"}
 API_TIMEOUT = 30.0
 API_RETRIES = 2
 API_BACKOFF = 2.0
+API_POLL_BUDGET = 480.0  # leaves margin under standard-upstream-watch's 600s timeout
 TRANSIENT_HTTP = {500, 502, 503, 504}
 
 # Timeline events that count as a change, and what to call them. Events not listed
@@ -239,6 +240,7 @@ def yq_edit(expr, **values):
 # --- GitHub ----------------------------------------------------------------
 
 _token = None
+_poll_deadline = None
 
 
 def token():
@@ -260,33 +262,45 @@ def token():
     return _token
 
 
+def _budget_remaining():
+    return None if _poll_deadline is None else _poll_deadline - time.monotonic()
+
+
 def _request(label, url, *, headers, read, data=None, method=None, on_http_error=None):
     timeout = float(env("UPSTREAM_WATCH_API_TIMEOUT", str(API_TIMEOUT)))
     retries = max(0, int(env("UPSTREAM_WATCH_API_RETRIES", str(API_RETRIES))))
     backoff = max(0.0, float(env("UPSTREAM_WATCH_API_BACKOFF", str(API_BACKOFF))))
     for attempt in range(retries + 1):
+        remaining = _budget_remaining()
+        if remaining is not None and remaining <= 0:
+            raise Fail(f"{label}: poll time budget exhausted")
+        attempt_timeout = min(timeout, remaining) if remaining is not None else timeout
         try:
             req = urllib.request.Request(url, data=data, headers=headers, method=method)
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with urllib.request.urlopen(req, timeout=attempt_timeout) as r:
                 return read(r)
         except urllib.error.HTTPError as e:
             e.close()
             if e.code in TRANSIENT_HTTP and attempt < retries:
                 delay = backoff * (2 ** attempt)
-                log(f"{label}: HTTP {e.code}; retrying in {delay:g}s ({attempt + 1}/{retries})")
-                if delay:
-                    time.sleep(delay)
-                continue
+                remaining = _budget_remaining()
+                if remaining is None or remaining > delay:
+                    log(f"{label}: HTTP {e.code}; retrying in {delay:g}s ({attempt + 1}/{retries})")
+                    if delay:
+                        time.sleep(delay)
+                    continue
             if on_http_error is not None:
                 return on_http_error(e)
             raise Fail(f"{label}: {e}")
         except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
             if attempt < retries:
                 delay = backoff * (2 ** attempt)
-                log(f"{label}: {e}; retrying in {delay:g}s ({attempt + 1}/{retries})")
-                if delay:
-                    time.sleep(delay)
-                continue
+                remaining = _budget_remaining()
+                if remaining is None or remaining > delay:
+                    log(f"{label}: {e}; retrying in {delay:g}s ({attempt + 1}/{retries})")
+                    if delay:
+                        time.sleep(delay)
+                    continue
             raise Fail(f"{label}: {e}")
         except ValueError as e:
             raise Fail(f"{label}: {e}")
@@ -1063,21 +1077,27 @@ def poll_one(w, dry_run, orgs):
 
 
 def cmd_poll(dry_run):
+    global _poll_deadline
+    budget = max(0.0, float(env("UPSTREAM_WATCH_POLL_BUDGET", str(API_POLL_BUDGET))))
+    _poll_deadline = time.monotonic() + budget
     held = lock()
-    watches = load_watches()
-    orgs = own_orgs() if watches else set()
-    failed = []
-    for w in watches:
-        try:
-            err = poll_one(w, dry_run, orgs)
-        except Fail as e:
-            err = str(e)
-        except Exception as e:  # a bug for one watch must not stop the others
-            err = f"unexpected {e!r}"
-        if err:
-            log(f"{w['key']}: {err}")
-            failed.append(w["key"])
-    held.close()
+    try:
+        watches = load_watches()
+        orgs = own_orgs() if watches else set()
+        failed = []
+        for w in watches:
+            try:
+                err = poll_one(w, dry_run, orgs)
+            except Fail as e:
+                err = str(e)
+            except Exception as e:  # a bug for one watch must not stop the others
+                err = f"unexpected {e!r}"
+            if err:
+                log(f"{w['key']}: {err}")
+                failed.append(w["key"])
+    finally:
+        _poll_deadline = None
+        held.close()
     if failed:
         raise Fail(f"failed watches: {', '.join(failed)}")
 

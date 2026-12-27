@@ -1284,11 +1284,14 @@ c.add()
 c.timeline.append(comment(3, "maintainer", "after 5xx", "MEMBER", "2026-11-21T00:00:00Z"))
 c.touch()
 Fake.faults = {"/repos/acme/tool/issues/7": [502, 503]}
+started = time.monotonic()
 r = c.run("poll", env={"UPSTREAM_WATCH_API_BACKOFF": "0.05"})
+elapsed = time.monotonic() - started
 q = c.enqueued()
 check("api recovers after transient HTTP 502 and 503 with exponential backoff",
       r.returncode == 0 and len(q) == 1 and "issuecomment-3" in q[0]["CHANGES"]
       and Fake.hits.count("/repos/acme/tool/issues/7") == 3
+      and elapsed >= 0.14
       and "retrying in 0.05s (1/2)" in r.stderr and "retrying in 0.1s (2/2)" in r.stderr)
 Fake.faults = {"/repos/acme/tool/issues/7": [504], "/repos/acme/tool/issues/7/timeline": [500]}
 r = c.run("poll", env={"UPSTREAM_WATCH_API_BACKOFF": "0"})
@@ -1381,6 +1384,41 @@ r = c.run("poll", env={"UPSTREAM_WATCH_API_TIMEOUT": "0.15", "UPSTREAM_WATCH_API
 check("graphql fails non-zero when timeout retries are exhausted",
       r.returncode == 1 and "POST /graphql:" in r.stderr and "timed out" in r.stderr
       and "failed watches: acme/tool#7" in r.stderr and Fake.hits.count("POST /graphql") == 3)
+
+c = Case("poll-budget")
+c.add()
+for num in range(8, 13):
+    issue = dict(c.issue, number=num, html_url=f"https://github.com/acme/tool/issues/{num}")
+    Fake.routes[f"/repos/acme/tool/issues/{num}"] = issue
+    Fake.routes[f"/repos/acme/tool/issues/{num}/timeline"] = [comment(1, OP, f"opening {num}")]
+    r = c.run("add", issue["html_url"], "--project", "/workspace/demo", "--operator", OP)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr)
+c.timeline.append(comment(3, "maintainer", "recovered before outage", "MEMBER", "2026-11-21T00:00:00Z"))
+c.issue["updated_at"] = "2026-11-21T00:00:00Z"
+Fake.routes["/repos/acme/tool/issues/7"] = copy.deepcopy(c.issue)
+Fake.routes["/repos/acme/tool/issues/7/timeline"] = copy.deepcopy(c.timeline)
+Fake.faults = {
+    "/repos/acme/tool/issues/7": [("sleep", 0.35), ("sleep", 0.35)],
+    **{f"/repos/acme/tool/issues/{num}": [("sleep", 0.35)] * 4 for num in range(8, 13)},
+}
+started = time.monotonic()
+r = c.run("poll", env={"UPSTREAM_WATCH_API_TIMEOUT": "0.2", "UPSTREAM_WATCH_API_BACKOFF": "0.05",
+                       "UPSTREAM_WATCH_POLL_BUDGET": "0.9"})
+elapsed = time.monotonic() - started
+outage_hits = sum(Fake.hits.count(f"/repos/acme/tool/issues/{num}") for num in range(8, 13))
+check("multi-watch outage stays within poll time budget and reports every failed watch",
+      r.returncode == 1 and elapsed < 1.6 and len(c.enqueued()) == 1
+      and "issuecomment-3" in c.enqueued()[0]["CHANGES"]
+      and outage_hits < 15
+      and "failed watches: acme/tool#8, acme/tool#9, acme/tool#10, acme/tool#11, acme/tool#12" in r.stderr)
+Fake.faults = {"/repos/acme/tool/issues/7": [503, 503]}
+started = time.monotonic()
+r = c.run("poll", env={"UPSTREAM_WATCH_API_BACKOFF": "5.0", "UPSTREAM_WATCH_POLL_BUDGET": "0.4"})
+elapsed = time.monotonic() - started
+check("retry sleep is skipped when it would exceed remaining poll budget",
+      r.returncode == 1 and elapsed < 1.0 and "GET /repos/acme/tool/issues/7: HTTP 503" in r.stderr
+      and Fake.hits.count("/repos/acme/tool/issues/7") == 1)
 
 server.shutdown()
 print(f"{checks - failures}/{checks} checks passed")
