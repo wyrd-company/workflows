@@ -37,7 +37,8 @@ else:
 class Fake(http.server.BaseHTTPRequestHandler):
     routes = {}   # path (without query) -> body
     hits = []
-    faults = {}   # key -> list of fault actions (int status, "drop", ("sleep", sec))
+    hit_times = []
+    faults = {}   # key -> list of fault actions (int status, "drop", ("sleep", sec), ("drip", count, size, interval))
     lock = threading.Lock()
     editor = None
     reviews = []
@@ -47,6 +48,7 @@ class Fake(http.server.BaseHTTPRequestHandler):
     def _apply_fault(self, key):
         with Fake.lock:
             Fake.hits.append(key)
+            Fake.hit_times.append((key, time.monotonic()))
             queue = Fake.faults.get(key)
             fault = queue.pop(0) if queue else None
         if fault is None:
@@ -61,6 +63,22 @@ class Fake(http.server.BaseHTTPRequestHandler):
         if isinstance(fault, tuple) and fault[0] == "sleep":
             time.sleep(fault[1])
             self.close_connection = True
+            return True
+        if isinstance(fault, tuple) and fault[0] == "drip":
+            _, count, size, interval = fault
+            chunk = b" " * size
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(count * size))
+            self.end_headers()
+            for _ in range(count):
+                try:
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                except OSError:
+                    self.close_connection = True
+                    return True
+                time.sleep(interval)
             return True
         raise ValueError(f"unknown fault: {fault!r}")
 
@@ -199,7 +217,11 @@ class Case:
                         UPSTREAM_WATCHES=f"{self.dir}/upstream-watches.yml",
                         UPSTREAM_WATCH_STATE=f"{self.dir}/state",
                         UPSTREAM_WATCH_DAGU=f"{self.dir}/dagu", UPSTREAM_WATCH_DAGU_CONFIG="/dev/null",
-                        UPSTREAM_WATCH_NOW="2026-11-21T00:00:00Z")
+                        UPSTREAM_WATCH_NOW="2026-11-21T00:00:00Z",
+                        UPSTREAM_WATCH_API_TIMEOUT="30",
+                        UPSTREAM_WATCH_API_RETRIES="2",
+                        UPSTREAM_WATCH_API_BACKOFF="2",
+                        UPSTREAM_WATCH_POLL_BUDGET="480")
         with open(f"{self.dir}/dagu", "w") as f:
             f.write(f"""#!/usr/bin/env bash
 [ -f {self.dir}/dagu-fail ] && {{ echo "Error: queue is down" >&2; exit 1; }}
@@ -254,6 +276,7 @@ exit 0
             e.update(env)
         with Fake.lock:
             Fake.hits = []
+            Fake.hit_times = []
         return subprocess.run([BIN, *args], capture_output=True, text=True, env=e)
 
     def add(self, *args):
@@ -1284,15 +1307,16 @@ c.add()
 c.timeline.append(comment(3, "maintainer", "after 5xx", "MEMBER", "2026-11-21T00:00:00Z"))
 c.touch()
 Fake.faults = {"/repos/acme/tool/issues/7": [502, 503]}
-started = time.monotonic()
-r = c.run("poll", env={"UPSTREAM_WATCH_API_BACKOFF": "0.05"})
-elapsed = time.monotonic() - started
+r = c.run("poll", env={"UPSTREAM_WATCH_API_BACKOFF": "0.1"})
 q = c.enqueued()
+issue_times = [t for k, t in Fake.hit_times if k == "/repos/acme/tool/issues/7"]
 check("api recovers after transient HTTP 502 and 503 with exponential backoff",
       r.returncode == 0 and len(q) == 1 and "issuecomment-3" in q[0]["CHANGES"]
-      and Fake.hits.count("/repos/acme/tool/issues/7") == 3
-      and elapsed >= 0.14
-      and "retrying in 0.05s (1/2)" in r.stderr and "retrying in 0.1s (2/2)" in r.stderr)
+      and len(issue_times) == 3
+      and issue_times[1] - issue_times[0] >= 0.08
+      and issue_times[2] - issue_times[1] >= 0.16
+      and (issue_times[2] - issue_times[1]) > (issue_times[1] - issue_times[0])
+      and "retrying in 0.1s (1/2)" in r.stderr and "retrying in 0.2s (2/2)" in r.stderr)
 Fake.faults = {"/repos/acme/tool/issues/7": [504], "/repos/acme/tool/issues/7/timeline": [500]}
 r = c.run("poll", env={"UPSTREAM_WATCH_API_BACKOFF": "0"})
 check("api recovers after HTTP 500 and 504 while preserving 304 ETag handling",
@@ -1402,23 +1426,34 @@ Fake.faults = {
     "/repos/acme/tool/issues/7": [("sleep", 0.35), ("sleep", 0.35)],
     **{f"/repos/acme/tool/issues/{num}": [("sleep", 0.35)] * 4 for num in range(8, 13)},
 }
-started = time.monotonic()
 r = c.run("poll", env={"UPSTREAM_WATCH_API_TIMEOUT": "0.2", "UPSTREAM_WATCH_API_BACKOFF": "0.05",
                        "UPSTREAM_WATCH_POLL_BUDGET": "0.9"})
-elapsed = time.monotonic() - started
+after_first_hit = time.monotonic() - Fake.hit_times[0][1] if Fake.hit_times else 999.0
 outage_hits = sum(Fake.hits.count(f"/repos/acme/tool/issues/{num}") for num in range(8, 13))
 check("multi-watch outage stays within poll time budget and reports every failed watch",
-      r.returncode == 1 and elapsed < 1.6 and len(c.enqueued()) == 1
+      r.returncode == 1 and after_first_hit < 1.5 and len(c.enqueued()) == 1
       and "issuecomment-3" in c.enqueued()[0]["CHANGES"]
       and outage_hits < 15
       and "failed watches: acme/tool#8, acme/tool#9, acme/tool#10, acme/tool#11, acme/tool#12" in r.stderr)
 Fake.faults = {"/repos/acme/tool/issues/7": [503, 503]}
-started = time.monotonic()
 r = c.run("poll", env={"UPSTREAM_WATCH_API_BACKOFF": "5.0", "UPSTREAM_WATCH_POLL_BUDGET": "0.4"})
-elapsed = time.monotonic() - started
+t7 = next(t for k, t in Fake.hit_times if k == "/repos/acme/tool/issues/7")
+t8 = next(t for k, t in Fake.hit_times if k == "/repos/acme/tool/issues/8")
 check("retry sleep is skipped when it would exceed remaining poll budget",
-      r.returncode == 1 and elapsed < 1.0 and "GET /repos/acme/tool/issues/7: HTTP 503" in r.stderr
+      r.returncode == 1 and (t8 - t7) < 0.5 and "GET /repos/acme/tool/issues/7: HTTP 503" in r.stderr
       and Fake.hits.count("/repos/acme/tool/issues/7") == 1)
+Fake.faults = {
+    "/repos/acme/tool/issues/7": [("sleep", 0.4)] * 4,
+    "/repos/acme/tool/issues/8/timeline": [("drip", 64, 16384, 0.04)] * 3,
+    **{f"/repos/acme/tool/issues/{num}": [("sleep", 0.4)] * 4 for num in range(9, 13)},
+}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_TIMEOUT": "0.3", "UPSTREAM_WATCH_API_BACKOFF": "0.02",
+                       "UPSTREAM_WATCH_POLL_BUDGET": "1.2"})
+after_first_hit = time.monotonic() - Fake.hit_times[0][1] if Fake.hit_times else 999.0
+check("progressive slow response body is cut off by the poll deadline so all failed watches report",
+      r.returncode == 1 and after_first_hit < 1.8 and "timed out" in r.stderr
+      and Fake.hits.count("/repos/acme/tool/issues/8/timeline") == 1
+      and "failed watches: acme/tool#7, acme/tool#8, acme/tool#9, acme/tool#10, acme/tool#11, acme/tool#12" in r.stderr)
 
 server.shutdown()
 print(f"{checks - failures}/{checks} checks passed")
