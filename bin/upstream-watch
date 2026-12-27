@@ -20,6 +20,7 @@ the workspace branch after add, update or remove.
 """
 import argparse
 import base64
+import contextlib
 import datetime
 import fcntl
 import hashlib
@@ -27,6 +28,7 @@ import http.client
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -266,20 +268,21 @@ def _budget_remaining():
     return None if _poll_deadline is None else _poll_deadline - time.monotonic()
 
 
-def _read_body(r, deadline):
-    chunks = []
-    sock = getattr(getattr(getattr(r, "fp", None), "raw", None), "_sock", None)
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("timed out")
-        if sock is not None:
-            sock.settimeout(remaining)
-        chunk = r.read1(65536)
-        if not chunk:
-            break
-        chunks.append(chunk)
-    return b"".join(chunks)
+@contextlib.contextmanager
+def _attempt_deadline(seconds):
+    def on_alarm(_signum, _frame):
+        raise TimeoutError("timed out")
+
+    def disarm():
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+    prev = signal.signal(signal.SIGALRM, on_alarm)
+    signal.setitimer(signal.ITIMER_REAL, max(seconds, 0.001))
+    try:
+        yield disarm
+    finally:
+        disarm()
+        signal.signal(signal.SIGALRM, prev)
 
 
 def _request(label, url, *, headers, parse, data=None, method=None, on_http_error=None):
@@ -287,16 +290,18 @@ def _request(label, url, *, headers, parse, data=None, method=None, on_http_erro
     retries = max(0, int(env("UPSTREAM_WATCH_API_RETRIES", str(API_RETRIES))))
     backoff = max(0.0, float(env("UPSTREAM_WATCH_API_BACKOFF", str(API_BACKOFF))))
     for attempt in range(retries + 1):
-        started = time.monotonic()
-        remaining = None if _poll_deadline is None else _poll_deadline - started
+        remaining = _budget_remaining()
         if remaining is not None and remaining <= 0:
             raise Fail(f"{label}: poll time budget exhausted")
         attempt_timeout = min(timeout, remaining) if remaining is not None else timeout
-        deadline = started + attempt_timeout
         try:
             req = urllib.request.Request(url, data=data, headers=headers, method=method)
-            with urllib.request.urlopen(req, timeout=attempt_timeout) as r:
-                return parse(r, _read_body(r, deadline))
+            with _attempt_deadline(attempt_timeout) as disarm:
+                with urllib.request.urlopen(req, timeout=attempt_timeout) as r:
+                    raw = r.read()
+                    disarm()
+                    status, resp_headers = r.status, r.headers
+            return parse(status, resp_headers, raw)
         except urllib.error.HTTPError as e:
             e.close()
             if e.code in TRANSIENT_HTTP and attempt < retries:
@@ -333,10 +338,10 @@ def api(path, etag=None):
     if etag:
         headers["If-None-Match"] = etag
 
-    def parse(r, raw):
+    def parse(status, resp_headers, raw):
         body = json.loads(raw or b"null")
-        nxt = re.search(r'<([^>]+)>;\s*rel="next"', r.headers.get("Link", ""))
-        return r.status, body, r.headers.get("ETag", ""), nxt.group(1) if nxt else None
+        nxt = re.search(r'<([^>]+)>;\s*rel="next"', resp_headers.get("Link", ""))
+        return status, body, resp_headers.get("ETag", ""), nxt.group(1) if nxt else None
 
     def on_http_error(e):
         if e.code == 304:
@@ -352,7 +357,7 @@ def graphql(query, variables):
     headers = {"Accept": "application/json", "User-Agent": USER_AGENT, "Content-Type": "application/json",
                "Authorization": f"Bearer {token()}"}
     body = _request("POST /graphql", base + "/graphql", headers=headers, data=data, method="POST",
-                    parse=lambda r, raw: json.loads(raw or b"null") or {})
+                    parse=lambda _status, _headers, raw: json.loads(raw or b"null") or {})
     if body.get("errors"):
         raise Fail(f"POST /graphql: {body['errors'][0].get('message', body['errors'])}")
     return body.get("data") or {}

@@ -80,6 +80,42 @@ class Fake(http.server.BaseHTTPRequestHandler):
                     return True
                 time.sleep(interval)
             return True
+        if isinstance(fault, tuple) and fault[0] == "eof-after-headers":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(fault[1]))
+            self.end_headers()
+            self.close_connection = True
+            return True
+        if isinstance(fault, tuple) and fault[0] == "slow-headers":
+            _, count, interval = fault
+            try:
+                self.wfile.write(b"HTTP/1.1 200 OK\r\n")
+                self.wfile.flush()
+                for i in range(count):
+                    self.wfile.write(f"X-Pad-{i}: value\r\n".encode())
+                    self.wfile.flush()
+                    time.sleep(interval)
+            except OSError:
+                pass
+            self.close_connection = True
+            return True
+        if isinstance(fault, tuple) and fault[0] == "slow-chunked":
+            _, count, interval = fault
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for _ in range(count):
+                try:
+                    self.wfile.write(b"1\r\n \r\n")
+                    self.wfile.flush()
+                except OSError:
+                    self.close_connection = True
+                    return True
+                time.sleep(interval)
+            self.close_connection = True
+            return True
         raise ValueError(f"unknown fault: {fault!r}")
 
     def do_GET(self):
@@ -112,6 +148,7 @@ class Fake(http.server.BaseHTTPRequestHandler):
             self.send_header("Link", link)
         self.send_header("ETag", etag)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
@@ -146,6 +183,7 @@ class Fake(http.server.BaseHTTPRequestHandler):
         body = json.dumps({"data": data}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
@@ -1334,6 +1372,14 @@ q = c.enqueued()
 check("api recovers after transient timeout and dropped connection",
       r.returncode == 0 and len(q) == 1 and "issuecomment-3" in q[0]["CHANGES"]
       and Fake.hits.count("/repos/acme/tool/issues/7") == 3 and "timed out" in r.stderr)
+c.timeline.append(comment(4, "maintainer", "after truncated body", "MEMBER", "2026-11-21T00:05:00Z"))
+c.touch("2026-11-21T00:05:00Z")
+Fake.faults = {"/repos/acme/tool/issues/7": [("eof-after-headers", 25)]}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_BACKOFF": "0"})
+q = c.enqueued()
+check("api retries when connection drops after fixed-length headers",
+      r.returncode == 0 and len(q) == 2 and "issuecomment-4" in q[1]["CHANGES"]
+      and Fake.hits.count("/repos/acme/tool/issues/7") == 2)
 
 c = Case("graphql-retries")
 c.add()
@@ -1354,6 +1400,14 @@ q = c.enqueued()
 check("graphql recovers after transient timeout and dropped connection",
       r.returncode == 0 and len(q) == 2 and "description edited by @maintainer" in q[1]["CHANGES"]
       and Fake.hits.count("POST /graphql") == 3 and "timed out" in r.stderr)
+c.issue["body"] = "edited thrice"
+c.touch("2026-11-21T00:03:00Z")
+Fake.faults = {"POST /graphql": [("eof-after-headers", 25)]}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_BACKOFF": "0"})
+q = c.enqueued()
+check("graphql retries when connection drops after fixed-length headers",
+      r.returncode == 0 and len(q) == 3 and "description edited by @maintainer" in q[2]["CHANGES"]
+      and Fake.hits.count("POST /graphql") == 2)
 
 c = Case("no-retry-4xx-and-304")
 c.add()
@@ -1454,6 +1508,27 @@ check("progressive slow response body is cut off by the poll deadline so all fai
       r.returncode == 1 and after_first_hit < 1.8 and "timed out" in r.stderr
       and Fake.hits.count("/repos/acme/tool/issues/8/timeline") == 1
       and "failed watches: acme/tool#7, acme/tool#8, acme/tool#9, acme/tool#10, acme/tool#11, acme/tool#12" in r.stderr)
+Fake.faults = {
+    "/repos/acme/tool/issues/7": [("sleep", 0.4)] * 4,
+    "/repos/acme/tool/issues/8/timeline": [("slow-headers", 25, 0.08)] * 3,
+    **{f"/repos/acme/tool/issues/{num}": [("sleep", 0.4)] * 4 for num in range(9, 13)},
+}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_TIMEOUT": "0.3", "UPSTREAM_WATCH_API_BACKOFF": "0.02",
+                       "UPSTREAM_WATCH_POLL_BUDGET": "1.2"})
+after_first_hit = time.monotonic() - Fake.hit_times[0][1] if Fake.hit_times else 999.0
+check("progressive slow response headers are cut off by the poll deadline so all failed watches report",
+      r.returncode == 1 and after_first_hit < 1.8 and "timed out" in r.stderr
+      and Fake.hits.count("/repos/acme/tool/issues/8/timeline") == 1
+      and "failed watches: acme/tool#7, acme/tool#8, acme/tool#9, acme/tool#10, acme/tool#11, acme/tool#12" in r.stderr)
+Fake.faults = {
+    "/repos/acme/tool/issues/7/timeline": [("slow-chunked", 25, 0.08)],
+}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_TIMEOUT": "0.2", "UPSTREAM_WATCH_API_RETRIES": "0",
+                       "UPSTREAM_WATCH_API_BACKOFF": "0", "UPSTREAM_WATCH_POLL_BUDGET": "0.25"})
+after_first_hit = time.monotonic() - Fake.hit_times[0][1] if Fake.hit_times else 999.0
+check("slow chunked framing is cut off at the elapsed-time deadline",
+      r.returncode == 1 and after_first_hit < 0.6 and "timed out" in r.stderr
+      and Fake.hits.count("/repos/acme/tool/issues/7/timeline") == 1)
 
 server.shutdown()
 print(f"{checks - failures}/{checks} checks passed")
