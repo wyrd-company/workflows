@@ -194,6 +194,16 @@ check("a repeated timeout defers work and keeps the same review slot",
       p.returncode == 0 and "review is still pending" in p.stderr and saved().get("open")
       and not tools(calls, "t3-thread-start") and not tools(calls, "dagu")
       and len(tools(calls, "t3-thread-wait")) == 1, p.stderr)
+with_diagnostic = dict(late, wait_timeout_status="running", wait_diagnostic="connect ECONNREFUSED")
+p, calls = run(["handle", REPO], with_diagnostic)
+check("a recovered T3 read error before the timeout still defers work",
+      p.returncode == 0 and "review is still pending" in p.stderr and saved().get("open")
+      and not tools(calls, "t3-thread-start") and not tools(calls, "dagu"), p.stderr)
+without_status = dict(late, wait_timeout_status="unknown")
+p, calls = run(["handle", REPO], without_status)
+check("a timeout before the helper gets a status still defers work",
+      p.returncode == 0 and "review is still pending" in p.stderr and saved().get("open")
+      and not tools(calls, "t3-thread-start") and not tools(calls, "dagu"), p.stderr)
 late["wait"] = "error"
 p, calls = run(["handle", REPO], late)
 check("a T3 read error after a timeout still fails",

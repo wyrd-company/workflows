@@ -398,7 +398,6 @@ def release(state_path, state, key, forget_head, drop_thread=False):
     entry = state[key]
     entry["open"] = False
     entry.pop("launch", None)
-    entry.pop("timeout_reported", None)
     if forget_head:  # so the next run sends this head again
         entry.pop("head", None)
     if drop_thread:  # so the next run starts a new thread
@@ -498,11 +497,11 @@ def wait(cfg, repo, key, state_path, state, approvers, *, requeue_repo=False):
             time.sleep(min(float(env("DEPENDENCY_UPDATES_SLOT_POLL", "60")), max(0, left)))
             continue
         error = w.stderr.strip()
-        # Match the wait helper's deadline for this thread. Read errors and terminal
-        # failures still need their own failure signal, even after a reported timeout.
-        if re.fullmatch(rf"thread {re.escape(thread_id)} still "
-                        rf"(idle|pending|preparing|queued|starting|running|waiting) after {timeout}s", error):
-            return review_timed_out(state_path, state, key, f"{repo}#{key}: {error}")
+        # The helper writes its outcome last, after any transient T3 diagnostics.
+        # A deadline can arrive before the helper reads a status.
+        outcome = error.rsplit("\n", 1)[-1]
+        if re.fullmatch(rf"thread {re.escape(thread_id)} still [a-z_]+ after {timeout}s", outcome):
+            return review_timed_out(state_path, state, key, f"{repo}#{key}: {outcome}")
         if " ended " in error:
             release(state_path, state, key, forget_head=True)
         raise Fail(f"{label} did not finish: {error or w.returncode}")
