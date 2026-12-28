@@ -948,7 +948,7 @@ embed.main()
         self.assertEqual(self.ended(self.start_embed())[0], 0)
         self.assertEqual((self.last()["steps"]["embedder"]["pieces stored"], self.counts()), (2, "2\t2"))
         for route, authorization, request in self.gateway.requests:
-            self.assertEqual((route, authorization), ("/v1/embeddings", "Bearer made-up-gateway-key"))
+            self.assertEqual((route, authorization), ("/vercel/v1/embeddings", "Bearer made-up-gateway-key"))
             self.assertEqual((request["model"], request["dimensions"], request["providerOptions"]),
                              ("vercel/google/gemini-embedding-2", 1024, {"gateway": {"zeroDataRetention": True}}))
 
