@@ -474,7 +474,7 @@ def wait(cfg, repo, key, state_path, state, approvers, *, requeue_repo=False):
                 enqueue(HANDLE_DAG, {"REPO": repo})
             return True
         if not registered:  # again, in case the last run failed here
-            thread_bot(thread_id, REVIEWER[0], repo.split("/")[0])
+            thread_bot(thread_id, REVIEWER[0])
             registered = True
         left = deadline - time.monotonic()
         label = f"{repo}#{key}: thread {thread_id}"
@@ -530,7 +530,7 @@ def review(cfg, repo, pr, state_path, state, approvers):
     # whose title is unique to this attempt, recorded before it is sent: when the answer
     # is lost, the next run finds the thread by that title instead of starting another.
     title = f"Renovate: {repo}#{pr['number']} at {pr['headRefOid'][:7]} ({uuid.uuid4().hex[:6]})"
-    thread_bot("check", repo.split("/")[0])  # before a thread starts that could not commit
+    thread_bot("check")  # before a thread starts that could not commit
     if not thread:  # a project T3 does not have fails here, before the slot is taken
         t3_threads_titled(cfg["repos"][repo], title)
     # A new head for a saved thread is marked as being sent, with the head before it, so a

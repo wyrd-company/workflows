@@ -26,6 +26,8 @@ elif name == "t3-thread-bot":
     if fx.get("bot_fails"):
         print("t3-thread-bot: no token for the workflow", file=sys.stderr)
         sys.exit(1)
+    if args == ["check"]:
+        print("SIGNED_BY=the-signer")
 elif name == "t3-thread-start":
     if fx.get("start_fails"):
         print("t3 timed out", file=sys.stderr)

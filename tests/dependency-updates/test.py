@@ -128,7 +128,7 @@ check("the reviewer is neon at medium effort on antigravity",
       and "thought_level=medium" in start[0]["args"], start)
 check("the workflow checks its token before it starts the thread, then gives the thread its agent's bot",
       [c["args"] for c in calls if c["tool"] in ("t3-thread-bot", "t3-thread-start")]
-      == [["check", REPO.split("/")[0]], start[0]["args"], ["thread-1", "antigravity", REPO.split("/")[0]]], calls)
+      == [["check"], start[0]["args"], ["thread-1", "antigravity"]], calls)
 check("the first message names the operator to contact", "operator to contact is someone" in start[0]["stdin"], start)
 check("it waits for the thread", len(tools(calls, "t3-thread-wait")) == 1, calls)
 check("a new thread's title carries its head",

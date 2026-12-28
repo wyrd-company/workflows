@@ -23,10 +23,6 @@ for tool in ("t3", "t3-thread-start", "t3-thread-bot", "notify-send", "dagu"):
     os.symlink(os.path.join(HERE, "stub.py"), os.path.join(stubs, tool))
 skills = os.path.join(tmp, "skills")
 state_dir = os.path.join(tmp, "state")
-config = os.path.join(tmp, "config.yml")
-with open(config, "w") as f:
-    f.write("org: example-org\n")
-os.symlink(shutil.which("yq"), os.path.join(stubs, "yq"))
 failures = []
 
 
@@ -51,7 +47,6 @@ def run(args, fixture=None, env_extra=None):
     open(log_path, "w").close()
     env = {"PATH": f"{stubs}:/usr/bin:/bin", "HOME": tmp, "WM_FIXTURE": fx_path, "WM_LOG": log_path,
            "WORKSPACE_MANAGER_SKILLS": skills, "WORKSPACE_MANAGER_STATE": state_dir,
-           "WORKSPACE_MANAGER_OPERATOR": "someone", "WORKSPACE_MANAGER_CONFIG": config,
            **(env_extra or {})}
     out = subprocess.run([BIN, *args], capture_output=True, text=True, env=env)
     calls = [json.loads(line) for line in open(log_path)]
@@ -102,8 +97,9 @@ check("never reconciled: on Neon at high effort on Antigravity, in the /workspac
       and s[0]["args"][s[0]["args"].index("--project") + 1] == "/workspace", s)
 check("never reconciled: checks the token before the thread starts, then gives the thread its agent's bot",
       [c["args"] for c in calls if c["tool"] in ("t3-thread-bot", "t3-thread-start")]
-      == [["check", "example-org"], s[0]["args"], ["thread-1", "antigravity", "example-org"]], calls)
-check("never reconciled: names the operator to contact", "operator to contact is someone" in s[0]["stdin"], s)
+      == [["check"], s[0]["args"], ["thread-1", "antigravity"]], calls)
+check("never reconciled: names the signer of the token as the operator to contact",
+      "operator to contact is the-signer" in s[0]["stdin"], s)
 check("never reconciled: records the thread and target",
       state().get("thread") == "thread-1" and state().get("target") == first and "launch" not in state(), state())
 
@@ -111,7 +107,7 @@ check("never reconciled: records the thread and target",
 out, calls = run(["standard"], {"threads": {"thread-1": {}}, "new_thread": "thread-2"})
 check("open thread: starts no other", out.returncode == 0 and not starts(calls), out.stdout + out.stderr)
 check("open thread: gives it its agent's bot again, in case that failed before",
-      [c["args"] for c in calls if c["tool"] == "t3-thread-bot"] == [["thread-1", "antigravity", "example-org"]], calls)
+      [c["args"] for c in calls if c["tool"] == "t3-thread-bot"] == [["thread-1", "antigravity"]], calls)
 out, calls = run(["standard"], {"threads": {"thread-1": {}}, "new_thread": "thread-2", "bot_fails": True})
 check("open thread that gets no bot: fails the run and keeps the thread",
       out.returncode == 1 and "no token" in out.stderr and not starts(calls) and state().get("thread") == "thread-1", out.stderr)
