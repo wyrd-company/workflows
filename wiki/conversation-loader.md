@@ -90,10 +90,10 @@ The first run of the embedder has all published history to process. The search t
 | What happened | When it is told |
 |---|---|
 | A run failed | At once. The same cause is told again once a day at most, while it lasts or when it comes back. |
-| Exchanges that could not be read, or sessions that could not be published | Once they have failed on every run for an hour, all in one message, and one message a day at most. After that when there are more of them, and else once a week. |
+| Exchanges that could not be read, sessions that could not be published, or texts the embedding service refused | After the problem lasts an hour, with one message a day at most. After that, when the count grows or once a week. The message gives counts and fixed reasons. |
 | A run was stopped, or it was not its turn | No run failure alert. Publishing notices still follow their usual schedule when the publisher finished. |
 
-The second kind does not make a run fail. Once the publisher finishes, its notices are sent on their usual schedule even if the embedding step fails or is stopped. The loader tries these exchanges and sessions again on every run. The messages hold counts and reasons and no name of a session, as they pass through a public service. A run that failed also starts the triage of failed runs, as in every workflow.
+These notices do not make a run fail. Once the publisher finishes, its notices follow their usual schedule even if embedding fails or is stopped. A refused text stays searchable by keyword and the embedder tries it again on each run. With a 15-minute schedule, a persistently refused 1,000-token input could be submitted 96 times a day. At 0.20 US dollars per million tokens that is about 0.02 US dollars a day if all those input tokens are billed. A service check and successful requests made while isolating a refusal can add billable tokens. Use the count in `last-run.json` and the Xolotl service logs to investigate. If the repeat submissions need to stop during investigation, pause the loader's automatic runs and resume them once the service or input is corrected. The messages hold counts and reasons and no name of a session, as they pass through a public service. A run that failed also starts the triage of failed runs, as in every workflow.
 
 ## When something cannot be loaded
 

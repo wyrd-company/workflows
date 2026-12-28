@@ -106,6 +106,40 @@ class Telling(unittest.TestCase):
         trouble, = self.after(run, multiple=True)
         self.assertIn("2 session(s) not brought up to date: not assembled.", trouble["--message"])
 
+    def test_refused_texts_get_scheduled_notices_after_a_finished_run(self):
+        publisher = {"finished": True, "exchanges": {}, "failed": [], "hidden": []}
+        embedder = {"finished": True, "refused texts": 120}
+        done = {"outcome": "finished", "steps": {"loader": publisher, "embedder": embedder}}
+        failed = {"outcome": "failed", "why": "the embedder did not finish", "steps": {
+            "loader": publisher, "embedder": {"finished": False, "refused texts": 900}}}
+
+        self.assertIsNone(self.after(done))
+        self.pass_time(HOUR / 2)
+        failure, = self.after(failed, multiple=True)
+        self.assertNotIn("900", failure["--message"])
+        self.pass_time(HOUR / 2)
+        notice, = self.after(done, multiple=True)
+        self.assertIn("120 text(s) refused by the embedding service and searchable by keyword.", notice["--message"])
+        self.assertIsNone(self.after(done))
+        self.pass_time(DAY)
+        self.assertIsNone(self.after(done))
+        embedder["refused texts"] = 121
+        self.assertIn("121 text(s)", self.after(done)["--message"])
+        self.pass_time(7 * DAY)
+        self.assertIn("121 text(s)", self.after(done)["--message"])
+        embedder["refused texts"] = 0
+        self.assertIsNone(self.after(done))
+        self.assertEqual(json.loads((self.state / "told.json").read_text())["troubles"], {})
+
+    def test_an_unfinished_publisher_does_not_read_or_clear_trouble_counts(self):
+        self.finished({"failed: unknown format": 1})
+        previous = json.loads((self.state / "told.json").read_text())["troubles"]
+        self.assertTrue(previous)
+        failure, = self.after({"outcome": "failed", "why": "publishing stopped",
+                               "steps": {"loader": {"finished": False, "run": 7}}}, multiple=True)
+        self.assertIn("publishing stopped", failure["--message"])
+        self.assertEqual(json.loads((self.state / "told.json").read_text())["troubles"], previous)
+
     def test_another_fault_is_told_at_once(self):
         self.assertIsNotNone(self.failed())
         self.assertIn("another fault", self.failed("another fault")["--message"])
@@ -142,10 +176,10 @@ class Telling(unittest.TestCase):
         self.assertIsNone(self.finished(**troubles))
         self.pass_time(HOUR)
         message = self.finished(**troubles)
-        self.assertEqual((message["--title"], message["--priority"]), ("Conversation store: some conversations cannot be loaded", "default"))
+        self.assertEqual((message["--title"], message["--priority"]), ("Conversation store: some search results may be missing", "default"))
         self.assertEqual(message["--message"].splitlines(), [
             "1 exchange(s) could not be read: another reason.", "2 exchange(s) could not be read: made-up reason.", "2 session(s) hidden from search: a secret name.",
-            "1 session(s) not brought up to date: not assembled.", "Each has failed on every run for an hour or more. All else is loaded.",
+            "1 session(s) not brought up to date: not assembled.", "These problems have lasted at least an hour.",
             "The wiki page conversation-loader in Dagu says what to do. Dagu run run-2."])
         self.assertNotIn("xolotl/", json.dumps(message))
         for _ in range(4 * 24 * 6):         # and then not on each run

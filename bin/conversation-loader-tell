@@ -27,6 +27,7 @@ STATE = Path(os.environ.get("CONVERSATION_STORE_STATE") or "/workspace/.kaizen-d
 HOUR, DAY, WEEK = 3600, 86_400, 604_800
 RUN = os.environ.get("DAG_RUN_ID", "")
 HELP = "The wiki page conversation-loader in Dagu says what to do."
+REFUSALS = "embedding refusals"
 
 
 def read(name):
@@ -58,10 +59,17 @@ def failed(run, told, now):
     told["faults"][what] = now
 
 
-def tell_troubles(publisher, told, now):
+def tell_troubles(publisher, embedder, told, now):
     before, lasting = told.get("troubles", {}), []
+    found = troubles(publisher)
     told["troubles"] = {}
-    for name, (count, what) in troubles(publisher).items():
+    if embedder.get("finished"):
+        if count := embedder.get("refused texts", 0):
+            found[REFUSALS] = count, "text(s) refused by the embedding service and searchable by keyword"
+    elif REFUSALS in before:
+        # Keep the age of the last observed refusal through an unfinished embedding run.
+        told["troubles"][REFUSALS] = before[REFUSALS]
+    for name, (count, what) in found.items():
         one = told["troubles"][name] = before.get(name) or {"since": now, "told": 0}
         if now - one["since"] >= HOUR:
             lasting.append((one, count, what))
@@ -71,8 +79,8 @@ def tell_troubles(publisher, told, now):
     counts = {}
     for _, count, what in lasting:
         counts[what] = counts.get(what, 0) + count
-    send("Conversation store: some conversations cannot be loaded",
-         "\n".join(f"{count} {what}." for what, count in sorted(counts.items())) + "\nEach has failed on every run for an hour or more. All else is loaded.", "default")
+    send("Conversation store: some search results may be missing",
+         "\n".join(f"{count} {what}." for what, count in sorted(counts.items())) + "\nThese problems have lasted at least an hour.", "default")
     told["message"] = now
     for one, count, _ in lasting:
         one["told"] = count
@@ -99,9 +107,11 @@ def main():
     now = time.time()
     if sys.argv[1] == "failed":
         failed(run, told, now)
-    publisher = run.get("steps", {}).get("loader", {})
+    steps = run.get("steps", {})
+    publisher = steps.get("loader", {})
     if publisher.get("finished"):
-        tell_troubles(publisher, told, now)
+        embedder = steps.get("embedder", {}) if run.get("outcome") == "finished" else {}
+        tell_troubles(publisher, embedder, told, now)
     write("told.json", told)
 
 
