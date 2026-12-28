@@ -26,7 +26,7 @@ class Telling(unittest.TestCase):
         (self.folder / "notify-send").chmod(0o755)
         self.number = 0
 
-    def after(self, outcome, handler=None, check=True, **environment):
+    def after(self, outcome, handler=None, check=True, *, multiple=False, **environment):
         """Run the script as the workflow does after a run with this outcome, and give the message sent, if any."""
         self.number += 1
         if outcome:
@@ -35,13 +35,15 @@ class Telling(unittest.TestCase):
         done = subprocess.run([TELL, handler or ("failed" if outcome.get("outcome") == "failed" else "finished")], capture_output=True, text=True, env={
             "PATH": f"{self.folder}:/usr/bin:/bin", "SENT": str(self.folder / "sent"), "CONVERSATION_STORE_STATE": str(self.state), "DAG_RUN_ID": f"run-{self.number}", **environment})
         self.assertEqual(done.returncode != 0, not check, done.stderr)
-        sent = sorted(self.folder.glob("sent.*"))
+        sent = []
+        for path in sorted(self.folder.glob("sent.*")):
+            arguments = path.read_text().split("\0")[:-1]
+            sent.append(dict(zip(arguments[::2], arguments[1::2])))
+            path.unlink()
+        if multiple:
+            return sent
         self.assertLessEqual(len(sent), 1)
-        if sent:
-            arguments = sent[0].read_text().split("\0")[:-1]
-            sent[0].unlink()
-            return dict(zip(arguments[::2], arguments[1::2]))
-        return None
+        return sent[0] if sent else None
 
     def failed(self, why="made-up fault", **more):
         return self.after({"outcome": "failed", "why": why}, **more)
@@ -76,10 +78,33 @@ class Telling(unittest.TestCase):
 
     def test_embedding_failure_reports_that_keyword_search_is_available(self):
         message = self.after({"outcome": "failed", "why": "the embedder did not finish: Xolotl embeddings returned HTTP 429",
-                              "steps": {"loader": {"finished": True}, "embedder": {"finished": False}}})
+                              "steps": {"loader": {"finished": True, "exchanges": {}, "hidden": [], "failed": []},
+                                        "embedder": {"finished": False}}})
         self.assertEqual(message["--priority"], "high")
         self.assertIn("Published conversations are searchable by keyword.", message["--message"])
         self.assertIn("Xolotl embeddings returned HTTP 429", message["--message"])
+
+    def test_publishing_troubles_are_told_while_embedding_keeps_failing(self):
+        publisher = {"finished": True, "exchanges": {"failed: unknown format": 1}, "hidden": [],
+                     "failed": [{"session": "made-up session", "reason": "not assembled", "since run": 1}]}
+        run = {"outcome": "failed", "why": "the embedder did not finish: Xolotl embeddings returned HTTP 429",
+               "steps": {"loader": publisher, "embedder": {"finished": False}}}
+
+        failure, = self.after(run, multiple=True)
+        self.assertEqual(failure["--title"], "conversation-loader failed")
+        self.pass_time(HOUR)
+        trouble, = self.after(run, multiple=True)
+        self.assertIn("1 exchange(s) could not be read: unknown format.", trouble["--message"])
+        self.assertIn("1 session(s) not brought up to date: not assembled.", trouble["--message"])
+        self.assertNotIn("made-up session", trouble["--message"])
+
+        self.pass_time(DAY)
+        publisher["failed"].append({"session": "second session", "reason": "not assembled", "since run": 1})
+        failure, = self.after(run, multiple=True)
+        self.assertEqual(failure["--title"], "conversation-loader failed")
+        self.pass_time(HOUR)
+        trouble, = self.after(run, multiple=True)
+        self.assertIn("2 session(s) not brought up to date: not assembled.", trouble["--message"])
 
     def test_another_fault_is_told_at_once(self):
         self.assertIsNotNone(self.failed())

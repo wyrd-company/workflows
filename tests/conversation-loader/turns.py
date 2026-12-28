@@ -866,6 +866,7 @@ import embed
 port = int(os.environ["FIXTURE_GATEWAY_PORT"])
 embed.HTTPSConnection = lambda host, timeout: HTTPConnection("127.0.0.1", port, timeout=timeout)
 embed.REQUEST_PIECES = 1
+embed.RETRY_DELAYS = (0, 0, 0)
 embed.main()
 """)
 
@@ -898,7 +899,7 @@ embed.main()
             ("Xolotl embeddings did not confirm zero data retention", {}),
         ):
             with self.subTest(expected=expected):
-                self.gateway.faults.update({1: 503, 2: 429, 3: "missing"})
+                self.gateway.faults.update({**dict.fromkeys(range(1, 5), 503), **dict.fromkeys(range(5, 9), 429), 9: "missing"})
                 process = self.start_embed(**options)
                 code, said = self.ended(process)
                 self.assertEqual((code, self.last()["outcome"], self.counts()), (1, "failed", "2\t0"))
@@ -907,7 +908,7 @@ embed.main()
                 self.assertIn("failed: the embedder did not finish: " + expected, said)
                 self.assertEqual(self.asked_for_the_password()[-1], "kv get -field=api_key kv/xolotl/keys/devcontainer/kaizen")
                 self.assertNotIn("made-up-gateway-key", process.printed + process.said)
-        self.assertEqual(len(self.gateway.requests), 3)
+        self.assertEqual(len(self.gateway.requests), 9)
         self.assertEqual(self.ended(self.start_embed())[0], 0)
         self.assertEqual((self.last()["steps"]["embedder"]["pieces stored"], self.counts()), (2, "2\t2"))
         for route, authorization, request in self.gateway.requests:

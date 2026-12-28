@@ -58,12 +58,10 @@ def failed(run, told, now):
     told["faults"][what] = now
 
 
-def finished(run, told, now):
-    if run.get("outcome") != "finished":
-        return              # it was not the loader's turn, or it was stopped, so nothing is known
+def tell_troubles(publisher, told, now):
     before, lasting = told.get("troubles", {}), []
     told["troubles"] = {}
-    for name, (count, what) in troubles(run["steps"]["loader"]).items():
+    for name, (count, what) in troubles(publisher).items():
         one = told["troubles"][name] = before.get(name) or {"since": now, "told": 0}
         if now - one["since"] >= HOUR:
             lasting.append((one, count, what))
@@ -93,11 +91,17 @@ def troubles(report):
 
 
 def main():
-    after = {"failed": failed, "finished": finished}
-    if len(sys.argv) != 2 or sys.argv[1] not in after:
+    if len(sys.argv) != 2 or sys.argv[1] not in ("failed", "finished"):
         sys.exit(__doc__)
     run, told = read("last-run.json"), read("told.json")
-    after[sys.argv[1]](run if run.get("dagu run") == RUN else {}, told, time.time())
+    if run.get("dagu run") != RUN:
+        run = {}
+    now = time.time()
+    if sys.argv[1] == "failed":
+        failed(run, told, now)
+    publisher = run.get("steps", {}).get("loader", {})
+    if publisher.get("finished"):
+        tell_troubles(publisher, told, now)
     write("told.json", told)
 
 
