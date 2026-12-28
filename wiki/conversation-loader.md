@@ -64,7 +64,7 @@ Each run goes on where the last one stopped, so nothing has to be repaired or lo
 | `a delete in the conversation store keeps failing …` | See [A delete that keeps failing](#a-delete-that-keeps-failing). |
 | `… RulesFault: …` | The scanner of this checkout has no number of its own for its rules, or the store is at a later one. See "The rules and their number" in the loader's README. |
 | `… SuppressedFault: …` | A withdrawn value in the store is one that the scanner cannot look for. The message names the row to delete. |
-| `the embedder did not finish: …` | Published messages remain searchable by keyword. See `steps.embedder.fault` in `last-run.json` for an OpenBao key error, a failed Xolotl request, or an answer the embedder refused. The next run sends only the pieces still missing. |
+| `the embedder did not finish: …` | Published messages remain searchable by keyword. See `steps.embedder.fault` in `last-run.json` for an OpenBao key error, a failed Xolotl request, or an answer the embedder refused. The next run embeds only texts whose vectors are still missing. |
 | `… did not finish: …` and anything else | A fault of the server or the loader. `steps.loader.fault.where` in `last-run.json` names the lines of code. |
 
 When `last-run.json` is old and no run has failed, no run was started. Look at the runs in Dagu, or with `dagu history --config /etc/dagu/config.yml conversation-loader`. A step whose error output says `nothing done` met a collection, a withdrawal or another run that had its turn.
@@ -81,7 +81,7 @@ Use `enqueue`: `dagu start` and the page's Start button do not wait for the queu
 
 A run can be stopped at any time. It ends within about a minute.
 
-The first run of the embedder has all published history to process. The search trial's sample took 85 seconds with up to 16 simultaneous requests. Scaled to the estimated full history, this is about 2 hours 10 minutes of embedding with the workflow's one request at a time. The launcher allows six hours for publishing and embedding together, and Dagu allows another half hour for the workflow to end. If the first run is cut off, the next one resumes from the pieces already stored.
+The first run of the embedder has all published history to process. The search trial's sample took 85 seconds with up to 16 simultaneous requests. Scaled to the estimated full history, this is about 2 hours 10 minutes of embedding with the workflow's one request at a time. The launcher allows six hours for publishing and embedding together, and Dagu allows another half hour for the workflow to end. If the first run is cut off, the next one resumes from the texts whose vectors were stored together.
 
 ## What a person is told
 
@@ -90,10 +90,10 @@ The first run of the embedder has all published history to process. The search t
 | What happened | When it is told |
 |---|---|
 | A run failed | At once. The same cause is told again once a day at most, while it lasts or when it comes back. |
-| Exchanges that could not be read, or sessions that could not be published | Once they have failed on every run for an hour, all in one message, and one message a day at most. After that when there are more of them, and else once a week. |
-| A run was stopped, or it was not its turn | Never. |
+| Exchanges that could not be read, sessions that could not be published, or texts the embedding service refused | After the problem lasts an hour, with one message a day at most. After that, when the count grows or once a week. The message gives counts and fixed reasons. |
+| A run was stopped, or it was not its turn | No run failure alert. Publishing notices still follow their usual schedule when the publisher finished. |
 
-The second kind does not make a run fail, as the loader tries those again on every run and everything else is loaded. The messages hold counts and reasons and no name of a session, as they pass through a public service. A run that failed also starts the triage of failed runs, as in every workflow.
+These notices do not make a run fail. Once the publisher finishes, its notices follow their usual schedule even if embedding fails or is stopped. A refused text stays searchable by keyword and the embedder tries it again on each run. With a 15-minute schedule, a persistently refused 1,000-token input could be submitted 96 times a day. At 0.20 US dollars per million tokens that is about 0.02 US dollars a day if all those input tokens are billed. A service check and successful requests made while isolating a refusal can add billable tokens. Use the count in `last-run.json` and the Xolotl service logs to investigate. If the repeat submissions need to stop during investigation, pause the loader's automatic runs and resume them once the service or input is corrected. The messages hold counts and reasons and no name of a session, as they pass through a public service. A run that failed also starts the triage of failed runs, as in every workflow.
 
 ## When something cannot be loaded
 

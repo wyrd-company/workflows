@@ -420,12 +420,48 @@ class LoaderThatCannotBeEnded(Turns):
 
 class TimeLimit(Turns):
     waits = {"RUN_ENDS": 4}
+    # Drive only the run deadline. Startup, signal delivery and session cleanup use their real clocks.
+    deadline = '            raise Failed(f"the run did not end within {RUN_ENDS // 3600} hours, so it was stopped")'
+    changes = {
+        '    intent, asked, until = lock("collection"), [], time.monotonic() + RUN_ENDS':
+        '    intent, asked, until = lock("collection"), [], RUN_ENDS',
+        '        if time.monotonic() >= until:\n' + deadline:
+        '        elapsed = int((STATE.parent / "elapsed").read_text())\n'
+        '        if elapsed >= until:\n' + deadline + '\n'
+        '        (STATE.parent / "checked").write_text(str(elapsed))',
+    }
 
     def test_a_run_ends_at_its_limit_and_leaves_nothing(self):
+        elapsed, checked = self.folder / "elapsed", self.folder / "checked"
+
+        def advance(seconds):
+            pending = elapsed.with_suffix(".new")
+            pending.write_text(str(seconds))
+            pending.replace(elapsed)
+
+        advance(0)
         loader = self.loader("while True: db.execute('SELECT sleep(0.3)')")
+        # The real publisher starts four low-priority scanner processes before it reaches the query.
+        self.until(lambda: self.at_work() or loader.poll() is not None, seconds=60)
+        if loader.poll() is not None:
+            self.fail(f"loader ended before the deadline test became active: {self.ended(loader)}")
+        session = self.session()
+
+        advance(self.waits["RUN_ENDS"] - 1)
+        self.until(lambda: checked.read_text() == str(self.waits["RUN_ENDS"] - 1))
+        self.assertIsNone(loader.poll())
+
+        advance(self.waits["RUN_ENDS"])
         code, said = self.ended(loader)
         self.assertEqual((code, said.splitlines()[-1]), (1, "failed: the run did not end within 0 hours, so it was stopped"))
-        self.assertEqual((self.last()["steps"], self.steps(), self.session()), ({"loader": {"finished": False, "run": 1}}, [], None))
+        last = self.last()
+        step = last["steps"]["loader"]
+        self.assertEqual((last["outcome"], step["finished"], step["run"]), ("failed", False, 1))
+        self.assertNotIn("fault", step)
+        self.assertEqual((self.steps(), self.session(), self.statement_runs()), ([], None, 0))
+        self.assertTrue(self.is_refused(session))
+        self.assertTrue(self.is_free("work"))
+        self.assertTrue(self.is_free("numbers"))
 
 
 class LeftOnTheServer(Turns):
@@ -866,6 +902,7 @@ import embed
 port = int(os.environ["FIXTURE_GATEWAY_PORT"])
 embed.HTTPSConnection = lambda host, timeout: HTTPConnection("127.0.0.1", port, timeout=timeout)
 embed.REQUEST_PIECES = 1
+embed.RETRY_DELAYS = (0, 0, 0)
 embed.main()
 """)
 
@@ -898,7 +935,7 @@ embed.main()
             ("Xolotl embeddings did not confirm zero data retention", {}),
         ):
             with self.subTest(expected=expected):
-                self.gateway.faults.update({1: 503, 2: 429, 3: "missing"})
+                self.gateway.faults.update({**dict.fromkeys(range(1, 5), 503), **dict.fromkeys(range(5, 9), 429), 9: "missing"})
                 process = self.start_embed(**options)
                 code, said = self.ended(process)
                 self.assertEqual((code, self.last()["outcome"], self.counts()), (1, "failed", "2\t0"))
@@ -907,7 +944,7 @@ embed.main()
                 self.assertIn("failed: the embedder did not finish: " + expected, said)
                 self.assertEqual(self.asked_for_the_password()[-1], "kv get -field=api_key kv/xolotl/keys/devcontainer/kaizen")
                 self.assertNotIn("made-up-gateway-key", process.printed + process.said)
-        self.assertEqual(len(self.gateway.requests), 3)
+        self.assertEqual(len(self.gateway.requests), 9)
         self.assertEqual(self.ended(self.start_embed())[0], 0)
         self.assertEqual((self.last()["steps"]["embedder"]["pieces stored"], self.counts()), (2, "2\t2"))
         for route, authorization, request in self.gateway.requests:
