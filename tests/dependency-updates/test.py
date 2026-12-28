@@ -210,10 +210,8 @@ check("a T3 read error after a timeout still fails",
       p.returncode == 1 and "show failed" in p.stderr and saved().get("open")
       and not tools(calls, "t3-thread-start"), p.stderr)
 late["wait"] = "ended"
-late["reviews"] = []
 p, calls = run(["handle", REPO], late)
 late["wait"] = "timeout"
-late["reviews"] = BASE["reviews"]
 p2, calls2 = run(["handle", REPO], late)
 start = tools(calls2, "t3-thread-start")
 check("a thread that failed is sent its head again with a fresh timeout alert",
@@ -432,6 +430,25 @@ check("a later handle does not start a duplicate review after settlement",
 
 shutil.rmtree(os.path.join(tmp, "state"))
 race["settle_after_wait"] = False
+race["archive_after_wait"] = True
+p, calls = run(["handle", REPO], race)
+check("archiving during a cancelled wait frees the slot and keeps the head",
+      p.returncode == 0 and not saved().get("open") and saved().get("head") == A
+      and "thread" not in saved(), p.stdout + p.stderr)
+
+shutil.rmtree(os.path.join(tmp, "state"))
+race["archive_after_wait"] = False
+race["reviews_after_wait"] = BASE["reviews"]
+p, calls = run(["handle", REPO], race)
+check("a verdict during a cancelled wait frees the slot while the pull request remains open",
+      p.returncode == 0 and not saved().get("open") and saved().get("head") == A
+      and saved().get("thread") == "thread-1", p.stdout + p.stderr)
+p, calls = run(["handle", REPO], race)
+check("a later handle does not repeat a review with a verdict after cancellation",
+      p.returncode == 0 and not tools(calls, "t3-thread-start"), p.stdout + p.stderr)
+
+shutil.rmtree(os.path.join(tmp, "state"))
+race.pop("reviews_after_wait")
 race["pull"]["state"] = "closed"
 p, calls = run(["handle", REPO], race)
 check("a closed pull request makes a cancelled later run successful",

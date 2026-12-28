@@ -62,7 +62,8 @@ if name == "gh":
         if "/commits/" in path:
             out(fx["commit_date"])
         if path.endswith("/reviews"):
-            out([fx["reviews"]])
+            out([fx.get("reviews_after_wait", fx["reviews"]) if os.path.exists(os.environ["DU_LOG"] + ".wait")
+                 else fx["reviews"]])
         if "/compare/" in path:
             out({"status": fx.get("compare_map", {}).get(path.split("/compare/")[1], fx["compare"])})
         if "/git/ref/" in path:
@@ -106,7 +107,8 @@ if name == "t3":
         out({"thread": {"threadId": args[2], "providerInstanceId": provider, "status": "idle",
                         "settled": args[2] in fx.get("settled", []) or
                         (fx.get("settle_after_wait") and os.path.exists(os.environ["DU_LOG"] + ".wait")),
-                        "archived": False},
+                        "archived": fx.get("archive_after_wait", False) and
+                        os.path.exists(os.environ["DU_LOG"] + ".wait")},
              "messages": fx.get("messages", [])})
     if args[:2] == ["thread", "list"]:
         if args[args.index("--project") + 1] in fx.get("no_projects", []):
