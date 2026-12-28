@@ -4,7 +4,8 @@
 # `collect/` folder; this workflow schedules it. See wiki/kaizen-collect.md.
 description: Collect the finished days of agent exchanges into the Kaizen analysis store
 
-# 01:00 UTC: a day is collected after it ends, with an hour for late rows.
+# 01:00 in the workspace's timezone, America/Los_Angeles: 09:00 UTC in winter and 08:00 UTC in summer. A UTC day is
+# collected eight or nine hours after it ends, which leaves time for late rows.
 schedule: "0 1 * * *"
 
 params:

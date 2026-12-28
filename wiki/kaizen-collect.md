@@ -6,7 +6,7 @@ The collection code is in the kaizen repository's `collect/` folder, whose READM
 
 ## When it runs
 
-Nightly at 01:00 UTC. A day is collected after it ends, with an hour for rows that arrive late. A night that fails or is missed needs no rerun: the next run collects every day that is still missing.
+Nightly at 01:00 in the workspace's timezone, America/Los_Angeles. That is 09:00 UTC in winter and 08:00 UTC in summer. A UTC day is collected eight or nine hours after it ends, which leaves time for rows that arrive late. A night that fails or is missed needs no rerun: the next run collects every day that is still missing.
 
 ## Taking turns with the conversation loader
 
