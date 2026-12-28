@@ -7,7 +7,6 @@ The folder holds:
 - `pr-reviews.json`: previous review summaries, grouped by API page.
 - `pr-review-comments.json`: previous inline review comments and replies, grouped by API page. Link replies to their original comments using `in_reply_to_id`.
 - `diff.patch`: the pull request's diff.
-- `range-diff.txt`, when present: an approved update compared before and after a rebase. Report as an `other` finding each change the rebase made to what the update changes, and put differences in surrounding context only in `notes`.
 - `repo/`: the repository at the pull request's head, so you can see how it uses each dependency.
 - `notes/`, when present: release notes and changelogs fetched for the versions in the update.
 - `upstream/`, when present: a clone of a dependency's own repository, for the versions in the update.

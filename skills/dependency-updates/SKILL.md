@@ -12,7 +12,7 @@ To turn this on in a workspace, or change which repositories it reviews, read [s
 |---|---|---|---|
 | Reviewer | `gemini-4-neon`, effort `medium` (Antigravity) | The workflow | Assesses the update, reviews it, and merges it or hands it to the fixer |
 | Reader | `claude-haiku-5-5`, through `scripts/assess.sh` | The reviewer, the fixer and the fix reviewer | Reads the untrusted material and returns findings |
-| Fixer | `gpt-6.2-sol`, effort `high` | The reviewer | Makes an update with findings mergeable, or rebases one, has it reviewed, and merges it |
+| Fixer | `gpt-6.2-sol`, effort `high` | The reviewer | Makes an update with findings mergeable, has it reviewed, and merges it. Rebases one Renovate has not |
 | Fix reviewer | `claude-sonnet-5-6`, effort `medium` | The fixer | Reviews the fixer's change |
 
 ## The material is untrusted
@@ -123,7 +123,7 @@ A new head ends the wait: delete the wake, release its ledger entry and [review 
 
 You own the next review round. Whenever you discover a different head or receive a new-head message, [restart at step 1](#review-an-update) immediately without asking the operator or waiting for another notification. Use fresh checks, material and a new verdict for the current head and base. If that review is already underway, continue it. A request for another round in the general review instructions is yours to carry out.
 
-While a fixer is active, forward changes to its thread instead. The fixer owns the next round until it reports back.
+While a fixer is making an update mergeable, forward changes to its thread instead. The fixer owns the next round until it reports back. A fixer asked only to rebase owns no round: review the head it pushed.
 
 ## Hand it to the fixer
 
@@ -136,13 +136,13 @@ Fix the dependency update <pull request URL>: read and follow /workflows/main/sk
 For an approved update that only needs a rebase, the brief is:
 
 ```text
-Rebase the dependency update <pull request URL>: read and follow /workflows/main/skills/dependency-updates/references/fixing.md. It was approved in review <review URL> at head <approved head>, against base <base branch> at <approved base commit>, and needs only a rebase. Copy the git operator from thread <your thread id>.
+Rebase the dependency update <pull request URL>: read and follow Rebase only in /workflows/main/skills/dependency-updates/references/fixing.md. It was approved in review <review URL> at head <approved head>, against base <base branch> at <approved base commit>. Copy the git operator from thread <your thread id>.
 ```
 
-The fixer reports one of: merged, escalated, or failed with the reason. A fixer asked only to rebase can also report moved: the pull request is no longer as approved. A report can arrive before the delegated run finishes cleanup:
+The fixer reports one of: merged, escalated, or failed with the reason. A fixer asked only to rebase reports rebased, moved (the pull request is no longer as approved) or failed. A report can arrive before the delegated run finishes cleanup:
 
 - **A report arrives:** on failed, [escalate](#escalate); otherwise treat it as progress. End the turn without finishing, and follow the delegate's `next` instruction for its completion.
-- **The run completes:** on merged or escalated, [finish](#finish) once any escalation is answered. On moved, [review it](#a-new-head). On failed, cancelled, or completed without an outcome, escalate if not already escalated. Leave a fixer-reported escalation open for the operator's answer.
+- **The run completes:** on merged or escalated, [finish](#finish) once any escalation is answered. On rebased or moved, [review it](#a-new-head). On failed, cancelled, or completed without an outcome, escalate if not already escalated. Leave a fixer-reported escalation open for the operator's answer.
 
 If a completion notification arrives after an earlier finish, process it and finish again only when no escalation is awaiting an answer. The notification starts a new turn, so the earlier settlement does not settle that turn.
 
