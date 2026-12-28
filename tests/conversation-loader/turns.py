@@ -135,12 +135,32 @@ class Turns(unittest.TestCase):
             script = script.replace(old, new)
         cls.write(cls.shared / "bin" / "conversation-loader-turn", script)
         # What it runs, by name: the passwords are made up.
-        cls.write(cls.shared / "bin" / "bao", '#!/bin/sh\necho "$*" >> "$CONVERSATION_STORE_STATE/../bao.log"\n[ -z "$NO_PASSWORD" ] && echo made-up\n')
+        cls.write(cls.shared / "bin" / "bao", """#!/bin/sh
+echo "$*" >> "$CONVERSATION_STORE_STATE/../bao.log"
+if [ "$3" = "-field=api_key" ]; then
+    [ -z "$NO_EMBED_KEY" ] && printf '%s\n' made-up-gateway-key
+else
+    [ -z "$NO_PASSWORD" ] && printf '%s\n' made-up
+fi
+""")
         cls.made_up = cls.shared / "kaizen"
         cls.write(cls.made_up / "conversations" / "loader" / "load.py", MADE_UP.format(loader=str(KAIZEN / "conversations" / "loader")))
         (cls.made_up / "conversations" / "scanner").symlink_to(KAIZEN / "conversations" / "scanner")
         cls.write(cls.shared / "collection.py", COLLECTION.format())
         cls.write(cls.shared / "withdrawal.py", WITHDRAWAL)
+
+    @classmethod
+    def real_publishing(cls):
+        """Run the actual publisher in the test checkout before any embedding step is installed there."""
+        script = cls.made_up / "conversations/loader/load.py"
+        script.unlink()
+        cls.write(script, f"""import os, sys
+sys.path.insert(0, {str(KAIZEN / 'conversations/loader')!r})
+from load import main
+if __name__ == "__main__":
+    assert "EMBED_API_KEY" not in os.environ
+    main()
+""")
 
     @staticmethod
     def write(path, text):
@@ -187,7 +207,7 @@ class Turns(unittest.TestCase):
 
     def steps(self):
         """The processes of the loader that conversation-loader-turn started."""
-        found = subprocess.run(["pgrep", "-f", f"{self.shared}/kaizen/conversations/loader/load.py|{KAIZEN}/conversations/loader/load.py"], capture_output=True, text=True).stdout
+        found = subprocess.run(["pgrep", "-f", f"{self.shared}/kaizen/conversations/loader/(load|embed).py|{KAIZEN}/conversations/loader/load.py"], capture_output=True, text=True).stdout
         def of_this_test(process):
             try:
                 return f"CONVERSATION_STORE_STATE={self.state}".encode() in Path(f"/proc/{process}/environ").read_bytes().split(b"\0")
@@ -793,13 +813,14 @@ class Loading(Turns):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        cls.real_publishing()
         cls.server.query(XOLOTL_SQL)
 
     def record(self, *rows):
         self.sql("INSERT INTO xolotl.exchanges FORMAT JSONEachRow\n" + "\n".join(map(json.dumps, rows)))
 
     def run_loader(self):
-        code, said = self.ended(loader := self.start("loader", KAIZEN=str(KAIZEN)), 60)
+        code, said = self.ended(loader := self.start("loader"), 60)
         self.assertEqual(json.loads(loader.printed), self.last())
         self.assertIsNone(self.session())
         return code, self.last(), said
@@ -829,9 +850,120 @@ class Loading(Turns):
         self.assertIn(last["why"].strip(), said_)
 
 
+class Embedding(Turns):
+    """The actual publisher and embedder, with the embedding requests sent to a loopback stand-in."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.real_publishing()
+        cls.server.query(XOLOTL_SQL)
+        cls.write(cls.made_up / "conversations/loader/embed.py", f"""import os, sys
+from http.client import HTTPConnection
+sys.path.insert(0, {str(KAIZEN / 'conversations/loader')!r})
+import embed
+
+port = int(os.environ["FIXTURE_GATEWAY_PORT"])
+embed.HTTPSConnection = lambda host, timeout: HTTPConnection("127.0.0.1", port, timeout=timeout)
+embed.REQUEST_PIECES = 1
+embed.main()
+""")
+
+    def setUp(self):
+        super().setUp()
+        from test_embed import Gateway
+
+        for table in ("xolotl.exchanges", "conversations_work.records", "conversations_work.items", "conversations.messages",
+                      "conversations.published", "conversations.embeddings"):
+            self.sql(f"TRUNCATE TABLE {table}")
+        self.gateway = Gateway()
+        self.port = self.enterContext(self.gateway.serve())
+        hello = {"messages": [{"role": "user", "content": "First orchard"}]}
+        self.sql("INSERT INTO xolotl.exchanges FORMAT JSONEachRow\n" + json.dumps(exchange(1, request=hello, output=[said("Hi")])))
+
+    def start_embed(self, **environment):
+        return self.start("loader", FIXTURE_GATEWAY_PORT=str(self.port), EMBED_API_KEY="stale-key",
+                          EMBED_MODEL="wrong-model", EMBED_DIMENSIONS="4", EMBED_BASE_URL="http://127.0.0.1:1",
+                          EMBED_ZERO_DATA_RETENTION="false", **environment)
+
+    def counts(self):
+        return self.sql("SELECT (SELECT count() FROM conversations.current_search_messages), "
+                        "(SELECT count() FROM conversations.current_embeddings)")
+
+    def test_embedding_failures_leave_published_messages_and_retry_next_time(self):
+        for expected, options in (
+            ("the embedding key cannot be read", {"NO_EMBED_KEY": "1"}),
+            ("Xolotl embeddings returned HTTP 503", {}),
+            ("Xolotl embeddings returned HTTP 429", {}),
+            ("Xolotl embeddings did not confirm zero data retention", {}),
+        ):
+            with self.subTest(expected=expected):
+                self.gateway.faults.update({1: 503, 2: 429, 3: "missing"})
+                process = self.start_embed(**options)
+                code, said = self.ended(process)
+                self.assertEqual((code, self.last()["outcome"], self.counts()), (1, "failed", "2\t0"))
+                self.assertTrue(self.last()["steps"]["loader"]["finished"])
+                self.assertIn(expected, self.last()["steps"]["embedder"]["fault"]["what"])
+                self.assertIn("failed: the embedder did not finish: " + expected, said)
+                self.assertEqual(self.asked_for_the_password()[-1], "kv get -field=api_key kv/xolotl/keys/devcontainer/kaizen")
+                self.assertNotIn("made-up-gateway-key", process.printed + process.said)
+        self.assertEqual(len(self.gateway.requests), 3)
+        self.assertEqual(self.ended(self.start_embed())[0], 0)
+        self.assertEqual((self.last()["steps"]["embedder"]["pieces stored"], self.counts()), (2, "2\t2"))
+        for route, authorization, request in self.gateway.requests:
+            self.assertEqual((route, authorization), ("/v1/embeddings", "Bearer made-up-gateway-key"))
+            self.assertEqual((request["model"], request["dimensions"], request["providerOptions"]),
+                             ("vercel/google/gemini-embedding-2", 1024, {"gateway": {"zeroDataRetention": True}}))
+
+    def interrupted_in_request(self, kill):
+        self.gateway.faults[2] = "wait"
+        loader = self.start_embed()
+        self.until(lambda: self.gateway.waiting.is_set() or loader.poll() is not None, seconds=30)
+        if not self.gateway.waiting.is_set():
+            self.fail(f"the loader ended before the second embedding request: {self.ended(loader)}")
+        session = self.session()
+        self.assertEqual(self.counts(), "2\t1")
+        self.assertFalse(self.is_free("work"))
+        self.assertFalse(self.is_free("numbers"))
+        if kill:
+            embedder, = self.steps()
+            os.kill(embedder, signal.SIGSTOP)  # the launcher must escalate from SIGTERM to SIGKILL
+        began = time.monotonic()
+        self.collected(self.collection())
+        self.assertLess(time.monotonic() - began, 6)
+        self.assertEqual(self.ended(loader)[0], 0)
+        last = self.last()
+        self.assertEqual((last["outcome"], last["why"]), ("stopped", "a collection has its turn"))
+        self.assertFalse(last["steps"]["embedder"]["finished"])
+        if kill:
+            self.assertIn("status -9", last["steps"]["embedder"]["ended"])
+        else:
+            self.assertEqual(last["steps"]["embedder"]["pieces stored"], 1)
+        self.assertTrue(self.is_refused(session))
+        self.assertEqual(self.counts(), "2\t1")
+
+        self.gateway.resume.set()
+        self.assertEqual(self.ended(self.start_embed())[0], 0)
+        first, second, retried = self.gateway.inputs()
+        self.assertNotEqual(first, second)
+        self.assertEqual(second, retried)
+        self.assertEqual((self.last()["steps"]["embedder"]["pieces stored"], self.counts()), (1, "2\t2"))
+
+    def test_collection_stops_an_embedding_request_and_the_next_run_resumes(self):
+        self.interrupted_in_request(kill=False)
+
+    def test_collection_kills_an_unresponsive_embedder_and_the_next_run_resumes(self):
+        self.interrupted_in_request(kill=True)
+
+
 class WikiPage(Turns):
     """The commands with which the wiki page tells whether the store is up to date, as they stand there. The server, the vault and
     the two ways over SSH are stand-ins."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.real_publishing()
 
     def commands(self, holds):
         """What the one block of commands prints that holds this text."""
@@ -849,7 +981,7 @@ class WikiPage(Turns):
         self.server.query(XOLOTL_SQL)
         hello = {"messages": [{"role": "user", "content": "First orchard"}]}
         self.sql("INSERT INTO xolotl.exchanges FORMAT JSONEachRow\n" + json.dumps(exchange(1, request=hello, output=[said("Hi")])))
-        self.assertEqual(self.ended(self.start("loader", KAIZEN=str(KAIZEN)), 60)[0], 0)
+        self.assertEqual(self.ended(self.start("loader"), 60)[0], 0)
         self.assertEqual(self.commands("count(DISTINCT id)"), ["0"])
         self.assertEqual(self.commands("max(started_at)"), ["2026-06-01 10:00:01.250", "2026-06-01 10:00:01.250000000"])
         later = in_parts({**exchange(2, request=hello, output=[said("Hi")]), "started_at": "2026-06-01 11:00:00.250"}, 2)
@@ -859,7 +991,7 @@ class WikiPage(Turns):
         # And one that is as old as what was read, which the newest times do not show.
         self.sql("INSERT INTO xolotl.exchanges FORMAT JSONEachRow\n" + json.dumps({**exchange(3, request=hello), "started_at": "2026-06-01 09:00:00.250"}))
         self.assertEqual(self.commands("count(DISTINCT id)"), ["2"])
-        self.assertEqual(self.ended(self.start("loader", KAIZEN=str(KAIZEN)), 60)[0], 0)
+        self.assertEqual(self.ended(self.start("loader"), 60)[0], 0)
         self.assertEqual(self.commands("count(DISTINCT id)"), ["0"])
 
 
