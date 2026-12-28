@@ -88,6 +88,25 @@ exec /usr/bin/python3 -I "$@"
 """
 
 
+class Steps:
+    """Stands in for `os` and calls `other` just before the call number `at`, so that something else happens between two steps."""
+
+    def __init__(self, at, other):
+        self.at, self.other, self.calls = at, other, []
+
+    def __getattr__(self, name):
+        found = getattr(os, name)
+        if not callable(found):
+            return found
+
+        def step(*arguments, **named):
+            self.calls.append(name)
+            if len(self.calls) == self.at:
+                self.other()
+            return found(*arguments, **named)
+        return step
+
+
 class LauncherTest(unittest.TestCase):
     def setUp(self):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -212,34 +231,40 @@ class Launching(LauncherTest):
                     self.assertIn("Give the value again", done.stderr)
 
     def test_only_one_of_the_two_has_the_name(self):
-        """The run is stopped at the moment at which the file gets its name, again and again. Either the notification says that it
-        holds the value, and it is there, or neither."""
+        """The file gets its name before each step in which the run takes it, and after the last. The name is given in one step, so
+        there is no other order of the two. Either the run finds that nothing comes, and the name is refused to the file, or
+        the file has it, and the run finds the value."""
         code = {"__name__": "made up", "__file__": str(COMMAND)}
         exec(compile(COMMAND.read_text(), str(COMMAND), "exec"), code)
         self.inbox.mkdir(parents=True, mode=0o700)
-        folder, ends = os.open(self.inbox, os.O_RDONLY), {True: 0, False: 0}
-        for number in range(400):
-            request, together = str(uuid.uuid4()), threading.Barrier(2)
+        folder, ends, at, last = os.open(self.inbox, os.O_RDONLY), [], 0, False
+        self.addCleanup(os.close, folder)
+        while not last:
+            at, request, named = at + 1, str(uuid.uuid4()), []
             file = os.open(self.inbox, os.O_TMPFILE | os.O_WRONLY, 0o600)
             os.write(file, b"value")
-            named = []
 
             def name():
-                together.wait()
-                with suppress(FileExistsError):
+                try:
                     os.link(f"/proc/self/fd/{file}", request, dst_dir_fd=folder, follow_symlinks=True)
-                    named.append(request)
-            thread = threading.Thread(target=name)
-            thread.start()
-            together.wait()
+                    named.append(True)
+                except FileExistsError:
+                    named.append(False)
+            code["os"] = steps = Steps(at, name)
+            handles = os.listdir("/proc/self/fd")
             nothing = code["nothing_comes"](folder, request)
-            thread.join()
+            last = not named
+            if last:
+                name()
+            code["os"] = os
+            with self.subTest(before=steps.calls[at - 1:at] or "the end"):
+                self.assertEqual(named, [not nothing])
+                self.assertEqual((self.inbox / request).read_bytes(), b"" if nothing else b"value")
+                self.assertEqual(code["holds_value"](folder, request), not nothing)
+                self.assertEqual(os.listdir("/proc/self/fd"), handles)
             os.close(file)
-            self.assertEqual(nothing, not named)
-            self.assertEqual(code["opened"](folder, request) is None, nothing)
-            ends[nothing] += 1
-        os.close(folder)
-        self.assertGreater(min(ends.values()), 0, ends)
+            ends.append(nothing)
+        self.assertEqual(set(ends), {True, False})
 
     def test_a_value_that_is_refused_is_never_submitted(self):
         done = self.command(value="Orchard")
