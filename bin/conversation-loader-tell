@@ -51,7 +51,10 @@ def failed(run, told, now):
     told["faults"] = {fault: at for fault, at in told.get("faults", {}).items() if now - at < DAY}
     if what in told["faults"]:
         return
-    send("conversation-loader failed", f"New conversations are not searchable until it runs again: {what}.", "high")
+    impact = "New conversations are not searchable until it runs again"
+    if run.get("outcome") == "failed" and run.get("steps", {}).get("embedder", {}).get("finished") is False:
+        impact = "Published conversations are searchable by keyword. Some messages are still waiting for search by meaning"
+    send("conversation-loader failed", f"{impact}: {what}.", "high")
     told["faults"][what] = now
 
 

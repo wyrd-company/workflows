@@ -74,6 +74,13 @@ class Telling(unittest.TestCase):
         self.assertIsNotNone(self.failed())
         self.assertIsNone(self.failed())
 
+    def test_embedding_failure_reports_that_keyword_search_is_available(self):
+        message = self.after({"outcome": "failed", "why": "the embedder did not finish: Xolotl embeddings returned HTTP 429",
+                              "steps": {"loader": {"finished": True}, "embedder": {"finished": False}}})
+        self.assertEqual(message["--priority"], "high")
+        self.assertIn("Published conversations are searchable by keyword.", message["--message"])
+        self.assertIn("Xolotl embeddings returned HTTP 429", message["--message"])
+
     def test_another_fault_is_told_at_once(self):
         self.assertIsNotNone(self.failed())
         self.assertIn("another fault", self.failed("another fault")["--message"])
