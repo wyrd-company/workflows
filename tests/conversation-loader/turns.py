@@ -420,12 +420,45 @@ class LoaderThatCannotBeEnded(Turns):
 
 class TimeLimit(Turns):
     waits = {"RUN_ENDS": 4}
+    # Drive only the run deadline. Startup, signal delivery and session cleanup use their real clocks.
+    deadline = '            raise Failed(f"the run did not end within {RUN_ENDS // 3600} hours, so it was stopped")'
+    changes = {
+        '    intent, asked, until = lock("collection"), [], time.monotonic() + RUN_ENDS':
+        '    intent, asked, until = lock("collection"), [], RUN_ENDS',
+        '        if time.monotonic() >= until:\n' + deadline:
+        '        elapsed = int((STATE.parent / "elapsed").read_text())\n'
+        '        if elapsed >= until:\n' + deadline + '\n'
+        '        (STATE.parent / "checked").write_text(str(elapsed))',
+    }
 
     def test_a_run_ends_at_its_limit_and_leaves_nothing(self):
+        elapsed, checked = self.folder / "elapsed", self.folder / "checked"
+
+        def advance(seconds):
+            pending = elapsed.with_suffix(".new")
+            pending.write_text(str(seconds))
+            pending.replace(elapsed)
+
+        advance(0)
         loader = self.loader("while True: db.execute('SELECT sleep(0.3)')")
+        self.until(self.at_work)
+        session = self.session()
+
+        advance(self.waits["RUN_ENDS"] - 1)
+        self.until(lambda: checked.read_text() == str(self.waits["RUN_ENDS"] - 1))
+        self.assertIsNone(loader.poll())
+
+        advance(self.waits["RUN_ENDS"])
         code, said = self.ended(loader)
         self.assertEqual((code, said.splitlines()[-1]), (1, "failed: the run did not end within 0 hours, so it was stopped"))
-        self.assertEqual((self.last()["steps"], self.steps(), self.session()), ({"loader": {"finished": False, "run": 1}}, [], None))
+        last = self.last()
+        step = last["steps"]["loader"]
+        self.assertEqual((last["outcome"], step["finished"], step["run"]), ("failed", False, 1))
+        self.assertNotIn("fault", step)
+        self.assertEqual((self.steps(), self.session(), self.statement_runs()), ([], None, 0))
+        self.assertTrue(self.is_refused(session))
+        self.assertTrue(self.is_free("work"))
+        self.assertTrue(self.is_free("numbers"))
 
 
 class LeftOnTheServer(Turns):
