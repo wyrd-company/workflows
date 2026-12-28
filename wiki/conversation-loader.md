@@ -1,6 +1,6 @@
 # conversation-loader
 
-One run of the conversation loader. It brings the conversation store on the ClickHouse server up to date with what Xolotl recorded, so that every agent can search past conversations. No model runs in it.
+One run of the conversation loader. It brings the conversation store on the ClickHouse server up to date with what Xolotl recorded, so that every agent can search past conversations. It publishes the redacted messages first, then calls Xolotl to embed them for search by meaning. Every embedding request requires zero data retention.
 
 The loader is the kaizen repository's code, in `conversations/loader/`, and [its README](https://github.com/wyrd-company/kaizen/blob/main/conversations/loader/README.md) says what a run does and what its report means. The technical design is `conversation-store` in the same repository. This workflow runs the loader in turn with collection and with the withdrawal of a secret.
 
@@ -11,10 +11,10 @@ The loader is the kaizen repository's code, in `conversations/loader/`, and [its
 1. When did a run last finish, and how did the last one end?
 
    ```sh
-   jq '{outcome, why, ended, "last finished"}' /workspace/.kaizen-data/conversation-store/last-run.json
+   jq '{outcome, why, ended, "last finished", embedder: .steps.embedder}' /workspace/.kaizen-data/conversation-store/last-run.json
    ```
 
-   With the schedule on, `last finished` is less than half an hour ago, but for the hours from 09:00 UTC in winter and 08:00 UTC in summer (01:00 in Los Angeles), when collection has its turn. When there is no such file, no run has done anything in this workspace.
+   With the schedule on, check that `last finished` is recent. Collection takes its turn starting at 09:00 UTC in winter and 08:00 UTC in summer (01:00 in Los Angeles). Once the initial load is over, a run should normally finish within half an hour of the previous one. When there is no such file, no run has done anything in this workspace.
 
 2. Is any work outstanding? This counts the exchanges that are older than half an hour and that no run has read yet, those that are stored in parts included. It reads as the loader's account, because no other one sees what was read, and `readonly=1` keeps it from changing anything.
 
@@ -60,10 +60,11 @@ Each run goes on where the last one stopped, so nothing has to be repaired or lo
 | `… ClickHouse cannot be reached …` | The run has waited 15 minutes for the server. See whether it is up: `curl https://clickhouse.internal:8443/ping`. |
 | `after 900 seconds, it is not certain that no statement …` | A loader run or a withdrawal that was killed left a statement on the server that has not ended in 15 minutes. A run that meets this when it begins takes no run number. The next one waits for it again. When that repeats, an operator has to end the statement on the server. |
 | `after 900 seconds, it is not certain that no delete …` | The same for a delete, such as one of a withdrawal. |
-| `the loader was killed and has not ended …` | A process of the loader cannot be ended. No other loader or withdrawal starts beside it, so each says `nothing done` or fails until it is gone. `pgrep -af conversations/loader/load.py` finds it. When it does not go by itself, the workspace has to be restarted. |
+| `the loader was killed and has not ended …` | A process of the loader cannot be ended. No other loader or withdrawal starts beside it, so each says `nothing done` or fails until it is gone. `pgrep -af 'conversations/loader/(load|embed).py'` finds it. When it does not go by itself, the workspace has to be restarted. |
 | `a delete in the conversation store keeps failing …` | See [A delete that keeps failing](#a-delete-that-keeps-failing). |
 | `… RulesFault: …` | The scanner of this checkout has no number of its own for its rules, or the store is at a later one. See "The rules and their number" in the loader's README. |
 | `… SuppressedFault: …` | A withdrawn value in the store is one that the scanner cannot look for. The message names the row to delete. |
+| `the embedder did not finish: …` | Published messages remain searchable by keyword. See `steps.embedder.fault` in `last-run.json` for an OpenBao key error, a failed Xolotl request, or an answer the embedder refused. The next run sends only the pieces still missing. |
 | `… did not finish: …` and anything else | A fault of the server or the loader. `steps.loader.fault.where` in `last-run.json` names the lines of code. |
 
 When `last-run.json` is old and no run has failed, no run was started. Look at the runs in Dagu, or with `dagu history --config /etc/dagu/config.yml conversation-loader`. A step whose error output says `nothing done` met a collection, a withdrawal or another run that had its turn.
@@ -79,6 +80,8 @@ dagu stop --config /etc/dagu/config.yml /workflows/local/dags/conversation-loade
 Use `enqueue`: `dagu start` and the page's Start button do not wait for the queue. The checkout runs as it is. `main` is kept up to date by the workspace's own update workflow, and by nightly collection.
 
 A run can be stopped at any time. It ends within about a minute.
+
+The first run of the embedder has all published history to process. The search trial's sample took 85 seconds with up to 16 simultaneous requests. Scaled to the estimated full history, this is about 2 hours 10 minutes of embedding with the workflow's one request at a time. The launcher allows six hours for publishing and embedding together, and Dagu allows another half hour for the workflow to end. If the first run is cut off, the next one resumes from the pieces already stored.
 
 ## What a person is told
 
@@ -130,7 +133,7 @@ Its files are in `/workspace/.kaizen-data/conversation-store`. They outlive a re
 ## What it needs
 
 - The kaizen checkout, by default `/workspace/kaizen/kaizen/main`.
-- The Wyrwood vault socket, for the password of `conversations_writer` at `kv/homelab/clickhouse/conversations_writer`.
+- The Wyrwood vault socket, for the password of `conversations_writer` at `kv/homelab/clickhouse/conversations_writer` and the workspace's Xolotl embedding key at `kv/xolotl/keys/devcontainer/kaizen`. The launcher supplies the key only to the embedder.
 - `uv`, which fetches the secret scanner on first use, and `notify-send`.
 - Memory for four scanner processes. Each takes about 170 MiB with ordinary texts, and up to 768 MiB with the longest that it accepts, so 3 GiB at the very most. They run at a low priority, as they keep four cores busy during the first load.
 
@@ -140,4 +143,4 @@ Its files are in `/workspace/.kaizen-data/conversation-store`. They outlive a re
 KAIZEN=<a kaizen checkout with the loader> CLICKHOUSE_BINARY=<ClickHouse 26.8.37.168> tests/conversation-loader/run.sh
 ```
 
-It takes a few minutes, with six local ClickHouse servers at once. It runs this workflow and `kaizen-collect` in a Dagu of its own, starts the loader and collections in every order, kills runs at bad moments, holds back what they had sent, and runs the commands of this page that look at the server. It sends no message.
+The suite starts two local ClickHouse servers at a time by default. It runs this workflow and `kaizen-collect` in its own Dagu, starts the loader and collections in every order, interrupts a run during an embedding request, and runs the commands of this page that look at the server. The embedding service and notifications are stand-ins.
