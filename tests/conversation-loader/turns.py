@@ -441,7 +441,10 @@ class TimeLimit(Turns):
 
         advance(0)
         loader = self.loader("while True: db.execute('SELECT sleep(0.3)')")
-        self.until(self.at_work)
+        # The real publisher starts four low-priority scanner processes before it reaches the query.
+        self.until(lambda: self.at_work() or loader.poll() is not None, seconds=60)
+        if loader.poll() is not None:
+            self.fail(f"loader ended before the deadline test became active: {self.ended(loader)}")
         session = self.session()
 
         advance(self.waits["RUN_ENDS"] - 1)
