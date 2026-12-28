@@ -9,6 +9,10 @@ schedule: "43 6 * * *"
 catchup_window: ""
 timeout_sec: 300
 
+env:
+  # Where `kynes` checks the workflow's token
+  - KYNES_SERVICE_URL: ${KYNES_SERVICE_URL}
+
 steps:
   - name: standard
     run: workspace-manager standard
