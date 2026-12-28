@@ -139,16 +139,16 @@ For an approved update that only needs a rebase, the brief is:
 Rebase the dependency update <pull request URL>: read and follow Rebase only in /workflows/main/skills/dependency-updates/references/fixing.md. It was approved in review <review URL> at head <approved head>, against base <base branch> at <approved base commit>. Copy the git operator from thread <your thread id>.
 ```
 
-The fixer reports one of: merged, escalated, or failed with the reason. A fixer asked only to rebase reports rebased, moved (the pull request is no longer as approved) or failed. A report can arrive before the delegated run finishes cleanup:
+The fixer reports one of: merged, closed, escalated, or failed with the reason. A fixer asked only to rebase reports rebased, moved (the pull request is no longer as approved) or failed. A report can arrive before the delegated run finishes cleanup:
 
 - **A report arrives:** on failed, [escalate](#escalate); otherwise treat it as progress. End the turn without finishing, and follow the delegate's `next` instruction for its completion.
-- **The run completes:** on merged or escalated, [finish](#finish) once any escalation is answered. On rebased or moved, [review it](#a-new-head). On failed, cancelled, or completed without an outcome, escalate if not already escalated. Leave a fixer-reported escalation open for the operator's answer.
+- **The run completes:** on merged, closed or escalated, [finish](#finish) once any escalation is answered. On rebased or moved, [review it](#a-new-head). On failed, cancelled, or completed without an outcome, escalate if not already escalated. Leave a fixer-reported escalation open for the operator's answer.
 
 If a completion notification arrives after an earlier finish, process it and finish again only when no escalation is awaiting an answer. The notification starts a new turn, so the earlier settlement does not settle that turn.
 
 Set a one-time scheduled wake for 20 minutes after starting the fixer, bound to this thread. Record it in the ledger with `--instructions` naming its scheduled task ID and the `delete_scheduled_task` tool; the ledger runs shell cleanup commands, but this deletion needs a tool call. The wake names the pull request, delegated task ID and fixer thread ID and asks this thread to check them; after creation, update its prompt to include its own scheduled task ID. When the wake fires, delete the scheduled task and release its ledger entry before taking the applicable action:
 
-- When the pull request has merged, cancel a fixer that is still running with `task_cancel`. Once it has terminated, list its ledger with `ledger list --db <fixer thread id>` and clean or hand off its resources as the `ledger` skill says. [Finish](#finish) once any escalation is answered.
+- When the pull request has merged or closed, cancel a fixer that is still running with `task_cancel`. Once it has terminated, list its ledger with `ledger list --db <fixer thread id>` and clean or hand off its resources as the `ledger` skill says. [Finish](#finish) once any escalation is answered.
 - When the fixer is still running and the pull request is open, set and record another one-time wake for 20 minutes and end the turn. Leave any unanswered escalation open.
 - When the fixer has ended without reporting an outcome, [escalate](#escalate) if no escalation is already awaiting an answer. Otherwise process its outcome as above.
 
