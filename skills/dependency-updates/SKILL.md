@@ -108,6 +108,8 @@ GH_REPO="$REPO" gh api --paginate "repos/$REPO/pulls/$PR/commits" \
   --jq '.[] | select(.author.login != "renovate[bot]" or (.committer.login | IN("renovate[bot]", "web-flow") | not)) | .sha'
 ```
 
+An empty list counts only when the command succeeds. When it fails, retry it once, then [escalate](#escalate).
+
 - **A commit is listed** — Renovate leaves such a branch alone: [hand it to the fixer](#hand-it-to-the-fixer) to rebase now.
 - **None is listed** — give Renovate 20 minutes. Set a one-time scheduled wake for then, bound to this thread and recorded in the ledger as the fixer wake in [Hand it to the fixer](#hand-it-to-the-fixer) is. Its prompt names the pull request, the head that needs the rebase and its own scheduled task ID. End the turn without finishing.
 
@@ -134,13 +136,13 @@ Fix the dependency update <pull request URL>: read and follow /workflows/main/sk
 For an approved update that only needs a rebase, the brief is:
 
 ```text
-Rebase the dependency update <pull request URL>: read and follow /workflows/main/skills/dependency-updates/references/fixing.md. It was approved in review <review URL> and needs only a rebase onto <base branch>. Copy the git operator from thread <your thread id>.
+Rebase the dependency update <pull request URL>: read and follow /workflows/main/skills/dependency-updates/references/fixing.md. It was approved in review <review URL> at head <approved head>, against base <base branch> at <approved base commit>, and needs only a rebase. Copy the git operator from thread <your thread id>.
 ```
 
-The fixer reports one of: merged, escalated, or failed with the reason. A report can arrive before the delegated run finishes cleanup:
+The fixer reports one of: merged, escalated, or failed with the reason. A fixer asked only to rebase can also report moved: the pull request is no longer as approved. A report can arrive before the delegated run finishes cleanup:
 
 - **A report arrives:** on failed, [escalate](#escalate); otherwise treat it as progress. End the turn without finishing, and follow the delegate's `next` instruction for its completion.
-- **The run completes:** on merged or escalated, [finish](#finish) once any escalation is answered. On failed, cancelled, or completed without an outcome, escalate if not already escalated. Leave a fixer-reported escalation open for the operator's answer.
+- **The run completes:** on merged or escalated, [finish](#finish) once any escalation is answered. On moved, [review it](#a-new-head). On failed, cancelled, or completed without an outcome, escalate if not already escalated. Leave a fixer-reported escalation open for the operator's answer.
 
 If a completion notification arrives after an earlier finish, process it and finish again only when no escalation is awaiting an answer. The notification starts a new turn, so the earlier settlement does not settle that turn.
 

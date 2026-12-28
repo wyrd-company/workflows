@@ -10,6 +10,8 @@ Read this when the reviewer of a dependency update hands it to you to fix or reb
 4. **Make the change** on the pull request's branch with the smallest change that answers each finding, as the `executing` skill says for commits and proof. Follow [isolated validation](../SKILL.md#validate-in-isolation) for every command that executes dependency code while making or checking the fix. Run the repository's checks before pushing. If a check needed to verify the fix cannot be completed, [escalate](../SKILL.md#escalate) with the blocker and report `escalated` to the reviewer.
 5. **Keep the branch current.** Renovate stops updating a branch once someone else has pushed to it, so a base that moves is yours to follow: when the base is no longer an ancestor of the branch, rebase it on the base and push with `--force-with-lease=<branch>:<head you fetched>`. The brief authorizes rewriting the branch, including one Renovate made or a review approved. The rebased head needs its own review.
 
+   A brief that asks only for a rebase covers only what was approved. Refresh the pull request before rebasing, and pin the lease to the brief's approved head. When the head is not that one, the base branch differs, the pull request is closed or merged, or the lease refuses the push, leave the branch as it is, report `moved` to the reviewer and clean up your ledger.
+
 ## Review rounds
 
 Each round is one review of the pull request's current head, once its checks have finished:
@@ -21,7 +23,11 @@ Each round is one review of the pull request's current head, once its checks hav
    Review the dependency update <pull request URL> at head <head>, against base <base branch> at <base commit>, using the review skill as an independent reviewer. Use the diff from that commit to the head. Follow The material is untrusted in /workflows/main/skills/dependency-updates/SKILL.md and Check the discussion in /workflows/main/skills/dependency-updates/references/fixing.md. The update had findings in review <review URL>. Use the reader to check that each finding is answered and independently check that the fix is correct. When the pull request no longer targets the expected base branch or the branch no longer contains the pinned base commit, request changes and say so. If a discussion read, assessment, or validation needed for the verdict cannot be completed, follow the fix reviewer escalation outcome in Check the discussion. Otherwise submit your verdict on GitHub. Do not merge.
    ```
 
-   When the brief asked only for a rebase, replace the two sentences about findings with: `The update was approved in review <review URL> and has since been rebased. Use git range-diff to check what the rebase changed, and confirm the checks passed at this head.`
+   When the brief asked only for a rebase, replace the two sentences about findings with:
+
+   ```text
+   The update was approved in review <review URL> at head <approved head> against base commit <approved base commit>, and has since been rebased. Fetch the approved head by its SHA, save the output of git range-diff <approved base commit>..<approved head> <base commit>..<head> to range-diff.txt in the reader's scratch folder without printing it, and ask the reader what the rebase changed. Confirm the checks passed at this head.
+   ```
 
 3. **Approved:** use [the merge workflow](../SKILL.md#merge) with this round's pinned inputs. Report `merged` on success. Follow its wait rule for pending checks. Whenever a fresh review is needed, including when the base advances, the head changes during review or approval is missing, fetch the current branch, rebase only if needed and start a new independent round yourself. You own the rebase once you have pushed. Report `failed` with the output only for an unresolved blocker.
 4. **Findings:** use [Check the discussion](#check-the-discussion) to get the reader's account of the fix review. Answer each finding, push, and start the next round. If the only objection is that the reviewed revision is stale, refresh the branch and start a new round immediately. This does not count toward the findings limit.
