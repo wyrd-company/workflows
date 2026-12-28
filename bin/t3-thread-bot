@@ -19,6 +19,12 @@ die() { echo "t3-thread-bot: $*" >&2; exit 1; }
 owner=${!#}
 workflow=${DAG_NAME:?t3-thread-bot runs in a Dagu workflow, whose name says which token to use}
 secret=kv/workspace/kynes/$workflow
+# Dagu passes steps only a few variables, and a DAG's `env` takes this one from whoever queued the run, who may lack it
+if [ -z "${KYNES_SERVICE_URL:-}" ]; then
+  KYNES_SERVICE_URL=$(cat "${T3_THREAD_BOT_ENVIRONMENT:-/run/s6/container_environment}/KYNES_SERVICE_URL") ||
+    die "the container's environment names no KYNES_SERVICE_URL"
+  export KYNES_SERVICE_URL
+fi
 KYNES_TOKEN=$(bao kv get -field=token "$secret") || die "no token for the workflow $workflow in $secret"
 export KYNES_TOKEN
 

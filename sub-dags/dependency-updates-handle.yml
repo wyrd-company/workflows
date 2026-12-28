@@ -19,10 +19,6 @@ overlap_policy: all
 # The thread may hand the update to a fixer and wait for its review rounds
 timeout_sec: 15000
 
-env:
-  # Where `kynes` checks the workflow's token
-  - KYNES_SERVICE_URL: ${KYNES_SERVICE_URL}
-
 steps:
   - name: handle
     run: dependency-updates handle "$REPO"

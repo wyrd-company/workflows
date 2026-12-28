@@ -110,6 +110,11 @@ check("never reconciled: records the thread and target",
 # While its thread is open, no other starts
 out, calls = run(["standard"], {"threads": {"thread-1": {}}, "new_thread": "thread-2"})
 check("open thread: starts no other", out.returncode == 0 and not starts(calls), out.stdout + out.stderr)
+check("open thread: gives it its agent's bot again, in case that failed before",
+      [c["args"] for c in calls if c["tool"] == "t3-thread-bot"] == [["thread-1", "antigravity", "example-org"]], calls)
+out, calls = run(["standard"], {"threads": {"thread-1": {}}, "new_thread": "thread-2", "bot_fails": True})
+check("open thread that gets no bot: fails the run and keeps the thread",
+      out.returncode == 1 and "no token" in out.stderr and not starts(calls) and state().get("thread") == "thread-1", out.stderr)
 
 # Recording: only the commit the job was started for
 out, _ = run(["reconciled", "HEAD~0"])

@@ -169,6 +169,7 @@ def thread_open(state):
         drop_thread(state)
         save(state)
         return False
+    thread_bot(state["thread"], AGENT[0])  # again, in case the run that started it failed here
     print(f"thread {state['thread']} is still reconciling with {state['target'][:12]}")
     if time.time() - state.get("started", time.time()) > STALE and not state.get("alerted"):
         notify("Workspace manager waiting",

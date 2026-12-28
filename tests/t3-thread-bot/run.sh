@@ -6,6 +6,7 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 failures=0
 mkdir "$tmp/bin"
 printf 'harnesses:\n  antigravity: agent[bot]  # ANTIGRAVITY_AGENT\napps:\n  agent[bot]:\n    app_id: 1\n' >"$tmp/apps.yml"
+mkdir "$tmp/env"; printf %s https://kynes.example >"$tmp/env/KYNES_SERVICE_URL"
 cat >"$tmp/bin/bao" <<'STUB'
 #!/bin/sh
 [ "$*" = "kv get -field=token kv/workspace/kynes/a-workflow" ] && [ -n "${TOKEN-root}" ] && echo "${TOKEN-root}"
@@ -13,6 +14,7 @@ STUB
 cat >"$tmp/bin/kynes" <<'STUB'
 #!/bin/sh
 echo "kynes $KYNES_TOKEN $*" >>"$LOG"
+[ "$KYNES_SERVICE_URL" = https://kynes.example ] || exit 3
 case "$*" in
   "verify --no-offline --json --grant commit-as-bot=an-owner")
     [ "$KYNES_TOKEN" = root ] || exit 1
@@ -31,7 +33,7 @@ chmod +x "$tmp"/bin/*
 run() { # run <name> <expected status> <expected text in the log or the error> <args...>, with settings in the environment
   local name=$1 status=$2 expected=$3 out rc; shift 3
   : >"$tmp/log"
-  out=$(PATH="$tmp/bin:$PATH" LOG="$tmp/log" DAG_NAME="${DAG-a-workflow}" T3_THREAD_BOT_APPS="$tmp/apps.yml" T3_THREAD_BOT_GIT="$tmp/bin/git" \
+  out=$(PATH="$tmp/bin:$PATH" LOG="$tmp/log" DAG_NAME="${DAG-a-workflow}" KYNES_SERVICE_URL="${URL-}" T3_THREAD_BOT_ENVIRONMENT="${ENVIRONMENT-$tmp/env}" T3_THREAD_BOT_APPS="$tmp/apps.yml" T3_THREAD_BOT_GIT="$tmp/bin/git" \
     OPERATOR=automation GIT_OPERATOR=automation GIT_AUTHOR_NAME=x GIT_CONFIG_COUNT=1 GH_TOKEN=x GH_LOGIN='automation[bot]' \
     "$repo/bin/t3-thread-bot" "$@" 2>&1); rc=$?
   if [ "$rc" = "$status" ] && grep -qF -- "$expected" <<<"$out$(cat "$tmp/log")" && { [ "$status" = 0 ] || ! grep -q '^git' "$tmp/log"; }; then
@@ -44,6 +46,8 @@ run "a thread gets its own copy, as its agent's bot and without automation's ide
   'git operator set --token | thread:a:1 agent[bot] copy | ' "thread:a:1" antigravity an-owner
 [ "$(tail -c 3 "$tmp/log")" = "| " ] || { echo "FAIL - automation's identity reached git"; failures=$((failures + 1)); }
 run "check accepts a token that may be passed on" 0 "verify" check an-owner
+URL=https://kynes.example ENVIRONMENT=/nowhere run "an address that is set is used" 0 "verify" check an-owner
+ENVIRONMENT=/nowhere run "no address of the Kynes service" 1 "names no KYNES_SERVICE_URL" check an-owner
 DELEGABLE=false run "check refuses a token that may not" 1 "does not let the workflow pass" check an-owner
 run "check refuses another owner" 1 "does not grant commit-as-bot=other" check other
 TOKEN='' run "no token" 1 "no token for the workflow a-workflow" check an-owner
