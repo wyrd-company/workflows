@@ -94,13 +94,21 @@ def opened(folder, request):
     return file
 
 
+def holds_value(folder, request):
+    file = opened(folder, request)
+    if file is None:
+        return False
+    os.close(file)
+    return True
+
+
 def nothing_comes(folder, request):
     """Take the name of a request whose file is not there, so that the launcher cannot give it to one any more. Only one of the
     two can have the name. Whether there is no value: when this says no, the file has come."""
     try:
         os.close(os.open(request, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=folder))
     except FileExistsError:
-        return opened(folder, request) is None
+        return not holds_value(folder, request)
     return True
 
 
@@ -203,7 +211,7 @@ def submit():
 
 def retry(request):
     folder, request = inbox(), request_id(request)
-    if opened(folder, request) is None:
+    if not holds_value(folder, request):
         raise Failed(f"there is no request {request}. {AGAIN}")
     if state_of(request) not in UNDER_WAY:
         answer = dagu("retry", "--run-id", request, WITHDRAWAL.stem)
@@ -229,14 +237,14 @@ def follow(request, folder):
     say("waiting for the run to end. It goes on when you leave with Ctrl-C")
     while (state := state_of(request)) in UNDER_WAY:
         time.sleep(1)
-    file = opened(folder, request)
+    holds = holds_value(folder, request)
     others = [name for name in waiting(folder) if name != request]
     if others:
         say(f"earlier requests still hold a value. See `{COMMAND} waiting`: {', '.join(others)}")
-    if state == "succeeded" and file is None:
+    if state == "succeeded" and not holds:
         print(told(report_of(request)))
         return
-    if file is None:
+    if not holds:
         raise Failed(f"the run {request} has {state} and holds no value. {AGAIN}")
     raise Failed(f"the run {request} has {state}. {told(report_of(request))} The request still holds the value: "
                  f"`{COMMAND} retry {request}` runs it again, and `{COMMAND} discard {request}` deletes it")
