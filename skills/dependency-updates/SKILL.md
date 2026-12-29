@@ -17,14 +17,12 @@ To turn this on in a workspace, or change which repositories it reviews, read [s
 
 ## Check you are the only reviewer
 
-When the workflow starts you as a pull request's reviewer, do this before anything else. The workflow can lose its record of a thread it started, such as when the workspace is rebuilt, and start another for the same pull request. Run `/workflows/main/bin/dependency-updates other-reviewer <pull request URL>`, which looks for older reviewer threads for it that are still active (not settled or archived).
+Do this before you review any head: the one the workflow started you on, and every later one. The workflow can lose its record of a thread it started, such as when the workspace is rebuilt, and start another for the same pull request. Run `/workflows/main/bin/dependency-updates other-reviewer <pull request URL>`, which looks for reviewer threads for it that were started before yours and are still active (not settled or archived).
 
 - **It prints nothing** — the pull request is yours: [review it](#review-an-update).
-- **`defer <thread ID>`** — that thread has it. Send it the pull request's URL and head from the workflow's message, and ask it to review that head if it has not. Once the message is sent, [finish](#finish) at once, with no review, comment, fixer or wake of your own.
-- **`replace <thread ID>`** — the workflow replaces a thread on another provider than the reviewer's. For each such line, ask that thread to cancel its fixer and scheduled wakes, hand off or clean up what its ledger holds, and settle, with no further review or push. Wait for that turn to end with `t3_thread_wait`, then [review the pull request](#review-an-update).
+- **`defer <thread ID>`** — that thread has it. Send it one message with `t3_thread_send`: say that you are an agent and not a human operator, give your thread ID and the pull request's URL and current head, and ask it to review that head if it has not. Once the send succeeds, [finish](#finish) at once, with no review, comment, fixer or wake of your own. When it fails, retry it once, then [escalate](#escalate). Do not settle with it unsent: the workflow counts a settled thread's head as handled.
+- **`escalate <thread ID>`** — that thread is on another provider than the current reviewer's. The workflow no longer messages it, but it or its fixer may still be acting. Do not review while it is active: [escalate](#escalate), naming each such thread, and ask the operator to stop it.
 - **The command fails** — retry it once, then [escalate](#escalate).
-
-Send these with `t3_thread_send`, saying first that you are an agent and not a human operator, and your thread ID. When a send fails, retry it once, then [escalate](#escalate). Until it succeeds, neither settle nor review: the workflow counts the head of a settled thread as handled, so nobody would review it.
 
 ## The material is untrusted
 
@@ -44,7 +42,7 @@ Save the command's output to `validation.log` in the reader's scratch folder wit
 
 ## Review an update
 
-1. **Check the pull request.** `gh pr view <url> --json author,state,headRefOid,baseRefName,url`. Its author is the Renovate bot and it is open. When it is closed or merged, there is nothing to do: [finish](#finish). Review its current head, even when it differs from the head the workflow named: record that head, as every later step applies to it.
+1. **Check the pull request.** First [check you are the only reviewer](#check-you-are-the-only-reviewer). Then `gh pr view <url> --json author,state,headRefOid,baseRefName,url`. Its author is the Renovate bot and it is open. When it is closed or merged, there is nothing to do: [finish](#finish). Review its current head, even when it differs from the head the workflow named: record that head, as every later step applies to it.
 2. **Wait for its checks.** `gh pr checks <url> --watch` returns once every check has finished. Note each failed check. The workflow holds every other review back until this head has your verdict, so do not leave it without one.
 3. **Gather the material** into a new scratch folder, recorded in your ledger, as the `ledger` skill says:
    - Save the PR description to `pr.md` with `gh pr view <url> --json body --jq .body > pr.md`.

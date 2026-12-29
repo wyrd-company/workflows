@@ -334,8 +334,8 @@ for label, extra in (("a settled", {"settled": True}), ("an archived", {"archive
 codex = {"providerInstanceId": "codex"}
 p, out, calls = other_reviewer([mine, thread("second", 2, **codex), thread("first", 1, **codex),
                                 thread("gone", 3, settled=True, **codex), thread("newer", 6, **codex)])
-check("older active reviewers on another provider are all to be replaced",
-      p.returncode == 0 and out == "replace first\nreplace second", p.stdout + p.stderr)
+check("older active reviewers on another provider are all to be escalated",
+      p.returncode == 0 and out == "escalate first\nescalate second", p.stdout + p.stderr)
 p, out, calls = other_reviewer([mine, thread("codex", 1, **codex), thread("current", 2)])
 check("a reviewer on the current provider is deferred to before an older one on another",
       p.returncode == 0 and out == "defer current", p.stdout + p.stderr)
