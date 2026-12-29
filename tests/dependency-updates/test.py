@@ -322,16 +322,23 @@ def other_reviewer(threads, me="me", url=f"https://github.com/{REPO}/pull/5"):
 
 mine = thread("me", 5)
 p, out, calls = other_reviewer([mine, thread("later-old", 3), thread("first", 2)])
-check("a new reviewer is told of the oldest active one for its pull request",
-      p.returncode == 0 and out == "first", p.stdout + p.stderr)
+check("a new reviewer defers to the oldest active one for its pull request",
+      p.returncode == 0 and out == "defer first", p.stdout + p.stderr)
 check("the other reviewer is looked for in the repository's project",
       [c["args"] for c in tools(calls, "t3")] == [["thread", "list", "--project", "/workspace/example", "--json"]], calls)
 p, out, calls = other_reviewer([mine, thread("newer", 6)])
 check("the older of two reviewers does not give way", p.returncode == 0 and out == "", p.stdout + p.stderr)
-for label, extra in (("a settled", {"settled": True}), ("an archived", {"archived": True}),
-                     ("another provider's", {"providerInstanceId": "codex"})):
+for label, extra in (("a settled", {"settled": True}), ("an archived", {"archived": True})):
     p, out, calls = other_reviewer([mine, thread("old", 1, **extra)])
     check(f"{label} thread does not count as a reviewer", p.returncode == 0 and out == "", p.stdout + p.stderr)
+codex = {"providerInstanceId": "codex"}
+p, out, calls = other_reviewer([mine, thread("second", 2, **codex), thread("first", 1, **codex),
+                                thread("gone", 3, settled=True, **codex), thread("newer", 6, **codex)])
+check("older active reviewers on another provider are all to be replaced",
+      p.returncode == 0 and out == "replace first\nreplace second", p.stdout + p.stderr)
+p, out, calls = other_reviewer([mine, thread("codex", 1, **codex), thread("current", 2)])
+check("a reviewer on the current provider is deferred to before an older one on another",
+      p.returncode == 0 and out == "defer current", p.stdout + p.stderr)
 p, out, calls = other_reviewer([mine, thread("old", 1, number=52)])
 check("a reviewer of another pull request does not count", p.returncode == 0 and out == "", p.stdout + p.stderr)
 for label, me in (("is not listed", "someone-else"), ("has no ID", None)):
