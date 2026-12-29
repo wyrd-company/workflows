@@ -2,6 +2,7 @@
 # /workflows/main/skills/dependency-updates/SKILL.md. Start narrow, and widen once reviews look right.
 operator: boblangley
 repos:  # each repository, and the T3 project its review threads open in
+  wyrd-company/broam: /workspace/apps/broam
   wyrd-company/elegua: /workspace/apps/elegua
   wyrd-company/gelato: /workspace/apps/gelato
   wyrd-company/manifold: /workspace/apps/manifold
