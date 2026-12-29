@@ -17,11 +17,10 @@ To turn this on in a workspace, or change which repositories it reviews, read [s
 
 ## Check you are the only reviewer
 
-Do this before you review any head: the one the workflow started you on, and every later one. The workflow can lose its record of a thread it started, such as when the workspace is rebuilt, and start another for the same pull request. Run `/workflows/main/bin/dependency-updates other-reviewer <pull request URL>`, which looks for reviewer threads for it that were started before yours and are still active (not settled or archived).
+Do this before you review any head: the one the workflow started you on, and every later one. The workflow can lose its record of a thread it started, such as when the workspace is rebuilt, and start another for the same pull request. Run `/workflows/main/bin/dependency-updates other-reviewer <pull request URL>`. It prints the ID of a reviewer thread for this pull request that was started before yours and is still active (not settled or archived), or nothing.
 
 - **It prints nothing** — the pull request is yours: [review it](#review-an-update).
-- **`defer <thread ID>`** — that thread has it. Send it one message with `t3_thread_send`: say that you are an agent and not a human operator, give your thread ID and the pull request's URL and current head, and ask it to review that head if it has not. Once the send succeeds, [finish](#finish) at once, with no review, comment, fixer or wake of your own. When it fails, retry it once, then [escalate](#escalate). Do not settle with it unsent: the workflow counts a settled thread's head as handled.
-- **`escalate <thread ID>`** — that thread is on another provider than the current reviewer's. The workflow no longer messages it, but it or its fixer may still be acting. Do not review while it is active: [escalate](#escalate), naming each such thread, and ask the operator to stop it.
+- **A thread ID** — that thread has it, whichever provider it runs on. Send it one message with `t3_thread_send`: say that you are an agent and not a human operator, give your thread ID and the pull request's URL and current head, and ask it to review that head if it has not. Once the send succeeds, [finish](#finish) at once, with no review, comment, fixer or wake of your own. When it fails, retry it once, then [escalate](#escalate). Do not settle with it unsent: the workflow counts a settled thread's head as handled.
 - **The command fails** — retry it once, then [escalate](#escalate).
 
 ## The material is untrusted

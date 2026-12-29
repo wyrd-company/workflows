@@ -9,8 +9,8 @@ Usage:
   dependency-updates catch-up           queue a handle run for each listed repository
                                         with an open Renovate pull request
   dependency-updates other-reviewer <url>
-                                        an agent: say which older, still active reviewer
-                                        thread to defer to, or to escalate about
+                                        an agent: print the older reviewer thread that is
+                                        still active on this pull request, or nothing
   dependency-updates trowel [--dry-run] write the Trowel snippet, or remove it with no config
   dependency-updates merge <url> <head> <base> <base-commit>
                                         an agent: merge an approved update, and wait
@@ -626,12 +626,11 @@ def cmd_catch_up(cfg):
 
 
 def cmd_other_reviewer(cfg, url):
-    """For a review thread about to review, about the threads started before it for this
-    pull request that are neither settled nor archived. The state here can be lost, such as
-    to a workspace rebuild, while its threads live on. Prints `defer <id>` for the oldest
-    the workflow would still message, or else `escalate <id>` for each on another provider:
-    the workflow no longer messages it, but it may still be acting, and a person has to
-    stop it. Only older ones, so that two threads never both give way."""
+    """For a review thread about to review: print the oldest thread started before it for
+    this pull request that is neither settled nor archived. The state here can be lost,
+    such as to a workspace rebuild, while its threads live on. On any provider: after a
+    change of reviewer, a still active older thread keeps the pull request. Only older
+    ones, so that two threads never both give way."""
     m = URL_RE.match(url)
     if not m:
         raise Fail("give the pull request's URL")
@@ -644,13 +643,11 @@ def cmd_other_reviewer(cfg, url):
     if mine is None:
         raise Fail(f"this thread (T3CODE_THREAD_ID={me or ''}) is not among the threads of {project}")
     title = f"Renovate: {repo}#{number} at "
-    older = sorted((t for t in threads
-                    if t["title"].startswith(title) and t["createdAt"] < mine["createdAt"]
-                    and not t.get("settled") and not t.get("archived")),
-                   key=lambda t: t["createdAt"])
-    current = [t for t in older if thread_provider(t) == REVIEWER[0]]
-    for t in current[:1] or older:
-        print(f"{'defer' if current else 'escalate'} {t['threadId']}")
+    older = [t for t in threads
+             if t["title"].startswith(title) and t["createdAt"] < mine["createdAt"]
+             and not t.get("settled") and not t.get("archived")]
+    if older:
+        print(min(older, key=lambda t: t["createdAt"])["threadId"])
     return 0
 
 
