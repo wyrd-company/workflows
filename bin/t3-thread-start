@@ -33,6 +33,7 @@ Exits 75 when the start still waits for its budget after `--wait-limit`.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import glob
 import hashlib
@@ -555,6 +556,9 @@ ATTEMPTS = 3
 T3C_NOTHING_CREATED = {2, 9, 10}
 T3C_NOT_FOUND = 10
 T3C_REFUSED = 11  # T3 Code will never take these IDs
+# Broam's refusals of a request itself. After any other, such as of a token that was replaced, it
+# can still hold what it admitted before
+HOLDS_NOTHING = {400, 409, 422}
 
 
 class NothingBegins(Exception):
@@ -563,6 +567,10 @@ class NothingBegins(Exception):
 
 class ThreadChanged(Exception):
     """The thread that the start was for is not as it was before the wait."""
+
+
+class StillClaimed(Exception):
+    """Broam has yet to take back a start of this ready work, so nothing else is asked for it."""
 
 
 class ModelNotListed(Exception):
@@ -800,6 +808,8 @@ class ThroughBroam:
             if self.is_ready:
                 if exc.never_arrived:
                     self.claimed.drop()
+                else:  # it can have admitted the start, and its answer was lost
+                    self.give_back()
                 raise NothingBegins(f"Broam cannot be reached ({exc}), and ready work begins only when it is admitted") from exc
             self.say(f"Broam cannot be reached ({exc}), so this starts without it")
             name = hashlib.sha256(request["request-id"].encode()).hexdigest()[:32]
@@ -811,7 +821,8 @@ class ThroughBroam:
                 raise NothingBegins(f"it still waits: {exc}") from exc
             raise
         except broam_client.Refused as exc:
-            self.claimed.drop()
+            if exc.status in HOLDS_NOTHING:
+                self.claimed.drop()
             if self.is_ready and exc.code in {"launch-taken", "launch-over"}:
                 raise NothingBegins(str(exc)) from exc
             raise RuntimeError(f"Broam refuses the start: {exc}") from exc
@@ -820,11 +831,15 @@ class ThroughBroam:
                 "budget": (start.get("budget") or {}).get("name"), "request": dict(request)}
 
     def withdraw(self, begin: dict[str, Any]) -> bool:
-        """Gives the start back, for good. False when its run has begun after all."""
+        """Gives the start back, for good. False when its run has begun after all. Raises
+        StillClaimed for ready work that Broam does not take back in time."""
         if self.is_ready:
             self.claimed.write(begin["request"])
             self.begun.drop()
-            return self.give_back()
+            is_free = self.give_back()
+            if is_free is None:
+                raise StillClaimed("Broam has yet to take back the start that was admitted, so nothing else is asked for")
+            return is_free
         self.begun.drop()
         if begin["start"] is None:
             return True
@@ -834,9 +849,9 @@ class ThroughBroam:
             self.say(f"the start {begin['start']} was not withdrawn: {exc}")  # it ends by itself
             return True
 
-    def give_back(self) -> bool:
+    def give_back(self) -> bool | None:
         """Withdraws what is claimed, for as long as a start is patient with Broam. After that
-        the next start here does it. False when its run has begun after all."""
+        it gives None, and the next start here does it. False when its run has begun after all."""
         until = time.monotonic() + float(broam_client.env("T3_THREAD_START_GIVE_BACK", "120"))
         pause = 1.0
         while True:
@@ -845,7 +860,7 @@ class ThroughBroam:
             except broam_client.Silent as exc:
                 if time.monotonic() + pause > until:
                     self.say(f"this ready work is still claimed, and the next start here gives it back: {exc}")
-                    return True
+                    return None
             time.sleep(pause)
             pause = min(pause * 2, 15.0)
 
@@ -856,8 +871,10 @@ class ThroughBroam:
             # The same request is the same start, also when the first answer never came
             start = broam_client.checked(self.broam.call("POST", "/v1/starts", claimed.read()))
             is_free = self.broam.withdraw(start["start"])
-        except broam_client.Refused:  # the launch is over, or another workspace has it
-            is_free = True
+        except broam_client.Refused as exc:
+            if exc.status not in HOLDS_NOTHING:  # such as a token that was replaced meanwhile
+                raise broam_client.Silent(str(exc)) from exc
+            is_free = True  # the launch is over, or another workspace has it
         if is_free:  # a command that is on record beside it was never sent
             Begun(claimed.request_id).drop()
         claimed.drop()
@@ -958,12 +975,6 @@ class ThroughBroam:
         # Also when T3 Code does not show the thread, and Broam is back or the caller lists other
         # models by now: the command can be on its way, and with other IDs it would begin twice
         self.in_doubt = True
-        # A turn that failed is only tried again after a call that said so, and not in place of
-        # the answer that was lost
-        if self.args.retry_failed_turn and "told" in begin:
-            shown = show_thread(begin["thread-id"], env=self.env, timeout=self.args.timeout)
-            if shown and failed(shown):
-                return None
         if self.deliver(begin, self.prompt if begin["whole-prompt"] else self.args.send_if_exists) == "refused":
             if self.withdraw(begin):
                 return None
@@ -996,7 +1007,7 @@ class ThroughBroam:
             try:
                 self.settle(self.claimed)
             except broam_client.Silent as exc:
-                raise NothingBegins(f"Broam cannot be reached ({exc}), and it has yet to take back an earlier start of this work") from exc
+                raise NothingBegins(f"Broam has yet to take back an earlier start of this work: {exc}") from exc
         code = self.repeated()
         while code is None:
             thread, found_by = self.existing()
@@ -1041,10 +1052,11 @@ class ThroughBroam:
                     self.say(f"the start was admitted for {begin['model']} on {begin['provider']}, which this call does not "
                              "list, so it is asked for anew")
                     break
-                except Exception:
+                except Exception as exc:
                     if not self.in_doubt:
-                        self.withdraw(begin)
-                    raise
+                        with contextlib.suppress(StillClaimed):  # which was said, and is not why it failed
+                            self.withdraw(begin)
+                    raise exc
                 if outcome == "begun" or not self.withdraw(begin):  # refused, and yet Broam saw its run begin
                     return self.done(begin)
             else:
@@ -1196,7 +1208,7 @@ def main(argv: list[str]) -> int:
         except broam_client.StillWaiting as exc:
             through.say(f"still waits for its budget: {exc}")
             return WAITS
-        except (OSError, subprocess.TimeoutExpired, RuntimeError, ValueError, broam_client.Misconfigured) as exc:
+        except (OSError, subprocess.TimeoutExpired, RuntimeError, ValueError, StillClaimed, broam_client.Misconfigured) as exc:
             through.say(str(exc))
             return 1
         if code is not None:

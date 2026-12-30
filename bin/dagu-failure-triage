@@ -676,6 +676,10 @@ WAITS_FOR_BUDGET = 75  # t3-thread-start's exit code
 WAITS_RETRY_SEC = 240.0
 
 
+def new_request_id() -> str:
+    return f"dagu-failure-triage/{uuid.uuid4()}"
+
+
 class WaitsForBudget(Exception):
     """T3 Code works, and Broam has the launch wait."""
 
@@ -742,6 +746,7 @@ def launch_triage_thread(
     if not isinstance(result, dict) or not result.get("threadId"):
         return (False, "t3-thread-start returned no threadId")
     if str(result.get("status") or "").lower() in {"failed", "error"}:
+        incident["request_id"] = new_request_id()  # to try the turn again is another request
         return (False, f"t3 thread initial turn failed (status={result.get('status')})")
     return (True, result)
 
@@ -935,7 +940,7 @@ def attempt_launch_for_incident(
         seq = int(incident.get("seq") or 0) + 1
         incident["seq"] = seq
         # One launch, however often it is tried. The number starts again when the state is lost
-        incident["request_id"] = f"dagu-failure-triage/{uuid.uuid4()}"
+        incident["request_id"] = new_request_id()
         incident["title"] = (
             f"Dagu triage [{clean_inline(incident['workspace'], 40)}]: "
             f"{clean_inline(incident['dag'], 80)} #{seq}"

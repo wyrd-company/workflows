@@ -449,7 +449,9 @@ class Starts(Case):
         self.write("t3code.json", json.dumps(state))
         self.assertEqual(self.start("--retry-failed-turn")["THREAD_ID"], "broam-work-1")
         self.assertEqual(self.threads()["broam-work-1"]["messages"], 1)
-        self.start("--retry-failed-turn")  # and now that a call has said so
+        self.start("--retry-failed-turn")
+        self.assertEqual(self.threads()["broam-work-1"]["messages"], 1)
+        self.start("--retry-failed-turn", request="work-1-again")  # the caller has seen that it failed
         self.assertEqual(self.threads()["broam-work-1"]["messages"], 2)
 
     def test_a_failed_turn_is_sent_again_once(self):
@@ -537,6 +539,42 @@ class Starts(Case):
         self.no_delete(1)
         self.ready(code=1)
         self.assertEqual((self.broam.starts, len(self.broam.asked("DELETE")), list((self.dir / self.CLAIMED).iterdir())), ({}, 2, []))
+
+    def test_ready_work_that_is_still_claimed_is_not_asked_for_with_other_ids(self):
+        """T3 Code refuses the IDs, and Broam stops before it takes the start back."""
+        self.write("t3c-codes", "11\n")
+        of = self.broam.of
+
+        def stops(method, path, body):
+            if method == "DELETE":
+                threading.Thread(target=self.broam.stop).start()
+                time.sleep(0.2)
+                return 503, None
+            return of(method, path, body)
+        self.broam.of = stops
+        self.ready(code=1, env={"T3_THREAD_START_GIVE_BACK": "0"})
+        [claim] = (self.dir / self.CLAIMED).iterdir()
+        self.assertEqual(json.loads(claim.read_text())["request-id"], "launch-41b7")
+
+    def test_ready_work_whose_admission_was_lost_is_given_back(self):
+        of, lost = self.broam.of, [None] * 2
+
+        def loses(method, path, body):
+            answer = of(method, path, body)
+            return (503, lost.pop()) if lost else answer
+        self.broam.of = loses
+        self.assertEqual(self.ready(), self.NOTHING)
+        self.assertEqual((self.broam.starts, len(self.broam.asked("DELETE")), list((self.dir / self.CLAIMED).iterdir())), ({}, 1, []))
+
+    def test_a_token_that_was_replaced_does_not_end_a_claim(self):
+        self.write("t3c-codes", "10\n")
+        of, refused = self.broam.of, [error(401, "unknown-token")] * 2
+        self.broam.of = lambda method, path, body: refused.pop() if refused and (method == "DELETE" or len(refused) == 1) else of(method, path, body)
+        self.ready(code=1, env={"T3_THREAD_START_GIVE_BACK": "0"})
+        self.assertEqual(self.ready(), self.NOTHING)
+        self.assertEqual(list(self.broam.starts), ["start-launch-41b7"])
+        self.start("--no-reuse-by-title")
+        self.assertEqual(list(self.broam.starts), ["start-work-1"])
 
     def test_the_next_start_gives_back_what_an_earlier_one_could_not(self):
         self.write("t3c-codes", "10\n")
@@ -724,6 +762,15 @@ class Callers(Case):
         self.assertIn("T3 unavailable", " ".join(self.calls("ntfy")[-1]["args"]))
         self.triage("recover", 1_700_006_000)
         self.assertEqual(len(self.threads()), 5)
+
+    def test_triage_tries_a_failed_turn_again_as_another_request(self):
+        self.triage("handle", 1_700_000_000, EVENT_TYPE="dag.run.failed", DAG_NAME="nightly", DAG_RUN_ID="r1", ATTEMPT_ID="a1",
+                    STUB_TURN="failed")
+        [thread] = self.threads()
+        self.assertEqual(self.threads()[thread]["messages"], 1)
+        self.triage("recover", 1_700_004_000)
+        self.assertEqual({one: value["messages"] for one, value in self.threads().items()}, {thread: 2})
+        self.assertEqual(len({one["request-id"] for one in self.broam.asked()}), 2)
 
     def test_a_deadline_stands_still_while_a_start_may_wait(self):
         """As in dependency-updates and workspace-manager."""

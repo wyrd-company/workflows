@@ -61,7 +61,7 @@ def message(thread):
     one = threads[thread]
     one["messages"] += 1
     one["latestRunId"] = f"run-{thread}-{one['messages']}"
-    one["status"] = "running"
+    one["status"] = os.environ.get("STUB_TURN", "running")
 
 
 shown = {} if os.path.exists(f"{stub}/hidden") else threads
