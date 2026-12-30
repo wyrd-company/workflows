@@ -78,6 +78,7 @@ def run(args, fixture, stdin="", env_extra=None, *, app_config=APP_CONFIG):
         "DEPENDENCY_UPDATES_POLL": "0.05",
         "DEPENDENCY_UPDATES_T3": os.path.join(stubs, "t3"), "DEPENDENCY_UPDATES_SLOT_POLL": "0.05",
         "DEPENDENCY_UPDATES_THREAD_WAIT": "1",
+        "BROAM_HOOK_CONFIG": "/dev/null",  # tests/broam has the cases with Broam
     }
     env.update(env_extra or {})
     p = subprocess.run([BIN, *args], input=stdin, capture_output=True, text=True, env=env)

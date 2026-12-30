@@ -19,9 +19,15 @@ Supports:
   A thread registered by hand is reused as before,
 - an output schema (`--output-schema`), passed to `t3 thread start`, with the agent
   asked for the same object as its last line (`RESULT: <json>`), which
-  `t3-thread-wait --result` reads: `t3 thread show` does not return the schema output.
+  `t3-thread-wait --result` reads: `t3 thread show` does not return the schema output,
+- asking Broam before a run begins, in a workspace that has it (bin/broam_client.py says
+  when). `through_broam` below says what is different then. In any other workspace the
+  options for it do nothing.
 
-Prints `THREAD_ID`, `LINK`, and `CREATED` lines (or JSON with `--json`).
+Prints `THREAD_ID`, `LINK`, and `CREATED` lines (or JSON with `--json`). With
+`--launch-id`, an empty `THREAD_ID` and exit 0 say that nothing began.
+
+Exits 75 when the start still waits for its budget after `--wait-limit`.
 """
 
 from __future__ import annotations
@@ -35,7 +41,11 @@ import os
 import re
 import subprocess
 import sys
+import uuid
 from typing import Any
+
+sys.dont_write_bytecode = True  # this folder is a checkout that is only ever pulled
+import broam_client  # noqa: E402
 
 
 DEFAULT_BANNER = (
@@ -143,6 +153,9 @@ def normalize_thread(obj: dict[str, Any]) -> dict[str, Any]:
         "status": str(obj.get("status") or ""),
         "settled": bool(obj.get("settled", False)),
         "archived": bool(obj.get("archived", False) or obj.get("archivedAt")),
+        "provider": str(obj.get("providerInstanceId") or ""),
+        "model": str(obj.get("model") or ""),
+        "latestRunId": str(obj.get("latestRunId") or ""),
     }
 
 
@@ -237,6 +250,10 @@ def emit_result(
         print(f"THREAD_ID={payload['threadId']}")
         print(f"LINK={payload['link']}")
         print(f"CREATED={'true' if created else 'false'}")
+
+
+def emit_nothing(as_json: bool) -> None:
+    emit_result({"threadId": "", "link": ""}, created=False, reused_by=None, as_json=as_json)
 
 
 def operator_error(handle: str) -> str | None:
@@ -412,7 +429,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="Model option as id=value (repeatable; requires --provider and --model).",
     )
-    p.add_argument("--worktree", default="", help="Base ref for a new worktree.")
+    # The short forms that main accepted, before --workflow, --work-type and --wait-limit
+    p.add_argument("--worktree", "--work", "--wor", "--wo", "--w", default="", help="Base ref for a new worktree.")
     p.add_argument("--branch", default="", help="Branch name for a new worktree.")
     p.add_argument("--thread-id", default="", help="Existing thread ID to reuse if open.")
     p.add_argument(
@@ -478,6 +496,38 @@ def build_parser() -> argparse.ArgumentParser:
         "`RESULT: <json>`, which t3-thread-wait --result reads.",
     )
     p.add_argument("--timeout", type=float, default=20.0, help="Subprocess timeout in seconds.")
+    p.add_argument(
+        "--deadline",
+        type=int,
+        default=0,
+        metavar="SECONDS",
+        help="Fail when not done in so many seconds. A call that asks Broam has no deadline.",
+    )
+    b = p.add_argument_group("Broam", "Used only in a workspace that has it.")
+    b.add_argument(
+        "--also",
+        action="append",
+        default=[],
+        metavar="PROVIDER/MODEL[,OPTION=VALUE...]",
+        help="Another model that may do the work, after --provider and --model (repeatable). "
+        "Name another provider's only when the thread may also be moved there later.",
+    )
+    b.add_argument("--owner", default="", help="The product or epic the work is for, or `unassigned` "
+                   "[what a person set for the thread or its project on Broam's budget page].")
+    b.add_argument("--work-type", default="", help="The kind of work, such as review "
+                   "[what an existing thread has, then --workflow].")
+    b.add_argument("--workflow", default="", help="The workflow's name, the same in every run. "
+                   "Without it nobody can mark the workflow as ready.")
+    b.add_argument(
+        "--request-id",
+        default="",
+        help="The same each time this one piece of work is asked for, so that a repeat begins "
+        "nothing twice [one for this message in this Dagu run, or a new one outside Dagu].",
+    )
+    b.add_argument("--launch-id", default="", help="The launch-id of a broam.ready.released event. "
+                   "The work then begins only when it is admitted. Takes the place of --request-id.")
+    b.add_argument("--wait-limit", type=float, default=None, metavar="SECONDS",
+                   help="Wait no longer than this for a budget [no limit, and 600 with --launch-id].")
     p.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output.")
     return p
 
@@ -491,6 +541,405 @@ def title_lock(title: str):
     return f
 
 
+WAITS = 75  # EX_TEMPFAIL
+T3C_NEEDED = (0, 3, 5)  # the first with --thread-id, --command-id and --message-id
+ATTEMPTS = 3
+# Exit codes of `t3c` that say what became of a command. After any other, such as a lost
+# connection, it may have reached T3 Code, and only the same IDs may be sent again.
+T3C_NOTHING_CREATED = {2, 9, 10}
+T3C_NOT_FOUND = 10
+T3C_REFUSED = 11  # T3 Code will never take these IDs
+
+
+class NothingBegins(Exception):
+    """Ready work that was not admitted. That is an answer and not a failure."""
+
+
+class ThreadChanged(Exception):
+    """The thread that the start was for is not as it was before the wait."""
+
+
+class NotAsked(Exception):
+    """Broam cannot be asked for this start, because something that it needs is not known."""
+
+
+def slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:100].strip("-")
+
+
+def request_name(*parts: str) -> str:
+    """A request ID, which can be 256 characters, with room for an attempt's number."""
+    name = "/".join(parts)
+    return name if len(name) <= 240 else hashlib.sha256(name.encode()).hexdigest()
+
+
+def default_request_id(args: argparse.Namespace, prompt: str) -> str:
+    run = os.environ.get("DAG_RUN_ID")
+    if not run:
+        return f"t3-thread-start/{uuid.uuid4()}"
+    # A retried Dagu run keeps its ID, and one run can start several threads
+    what = json.dumps([args.project, args.title, args.thread_id, args.send_if_exists, prompt])
+    return request_name(os.environ.get("DAG_NAME", ""), run, hashlib.sha256(what.encode()).hexdigest()[:16])
+
+
+def parse_also(text: str) -> dict[str, Any]:
+    name, *options = text.split(",")
+    provider, _, model = name.partition("/")
+    if not provider or not model or not all("=" in option for option in options):
+        raise ValueError(f"--also {text!r} is not PROVIDER/MODEL[,OPTION=VALUE...]")
+    return {"provider": provider, "model": model, "options": options}
+
+
+def t3c(args: list[str], *, env: dict[str, str], timeout: float, stdin_text: str = "") -> tuple[int | None, Any, str]:
+    """The exit code (None when it took too long), the `data` of its answer, and what it said."""
+    try:
+        proc = subprocess.run(["t3c", "--connect-timeout", f"{timeout:g}s", "--json", *args], input=stdin_text,
+                              text=True, capture_output=True, env=env, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        return None, None, f"no answer within {timeout:g} seconds"
+    except OSError as exc:
+        raise RuntimeError(f"t3c does not start: {exc}") from exc
+    try:
+        data = (json.loads(proc.stdout) or {}).get("data")
+    except (ValueError, AttributeError):
+        data = None
+    said = (proc.stderr.strip() or proc.stdout.strip()).splitlines()
+    return proc.returncode, data, said[-1] if said else f"exit code {proc.returncode}"
+
+
+def needs_t3c(env: dict[str, str], timeout: float) -> None:
+    try:
+        out = subprocess.run(["t3c", "--version"], text=True, capture_output=True, env=env, timeout=timeout, check=False)
+        version = tuple(int(part) for part in re.findall(r"\d+", out.stdout)[:3])
+    except (OSError, subprocess.TimeoutExpired):
+        version = ()
+    if version < T3C_NEEDED:
+        raise RuntimeError(f"starts through Broam need t3c {'.'.join(map(str, T3C_NEEDED))} or newer, "
+                           f"and here is {'.'.join(map(str, version)) or 'none'}")
+
+
+class Begun:
+    """What was sent, or was about to be, for each request ID. Written before the command is
+    sent, so that a repeat after a lost answer sends the same one, whether or not Broam can be
+    reached by then. T3 Code runs a command ID once."""
+
+    def __init__(self, request_id: str) -> None:
+        self.path = os.path.join(state_dir(), "begun", hashlib.sha256(request_id.encode()).hexdigest() + ".json")
+
+    def read(self) -> dict[str, Any] | None:
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return None
+
+    def write(self, begin: dict[str, Any]) -> None:
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        tmp = f"{self.path}.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(begin, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.path)
+
+    def drop(self) -> None:
+        try:
+            os.remove(self.path)
+        except FileNotFoundError:
+            pass
+
+
+class ThroughBroam:
+    """A run that Broam is asked for before it begins.
+
+    - Broam is asked with the models that the caller listed, and the run begins with the one
+      it names. The caller's order of finding a thread to reuse stays the same.
+    - The start waits as long as Broam says so.
+    - `t3c` sends the command, with the thread, command and message IDs of the start.
+    - When Broam cannot be reached, ordinary work begins with the first model and IDs made
+      from the request ID. Ready work (`--launch-id`) begins nothing.
+    """
+
+    def __init__(self, broam: Any, args: argparse.Namespace, prompt: str, env: dict[str, str],
+                 *, register: Any, refused_to: Any) -> None:
+        self.broam, self.args, self.prompt, self.env = broam, args, prompt, env
+        self.register, self.refused_to = register, refused_to
+        self.is_ready = bool(args.launch_id)
+        self.request_id = args.launch_id or args.request_id or default_request_id(args, prompt)
+        self.begun = Begun(self.request_id)
+        self.projects: list[dict[str, Any]] | None = None
+
+    def say(self, text: str) -> None:
+        print(f"t3-thread-start: {text}", file=sys.stderr, flush=True)
+
+    # -- What is asked for ---------------------------------------------------------------
+
+    def project(self) -> dict[str, Any]:
+        """The project in T3 Code, by its ID or a path in it, as `t3 thread start` takes it."""
+        if self.projects is None:
+            code, data, said = t3c(["project", "list"], env=self.env, timeout=self.args.timeout)
+            if code != 0 or not isinstance(data, list):
+                raise RuntimeError(f"t3c project list failed: {said}")
+            self.projects = [one for one in data if not one.get("archivedAt")]
+        named = self.args.project
+        path = os.path.abspath(named)
+        holding = [one for one in self.projects
+                   if one["id"] == named
+                   or os.path.isdir(path) and os.path.commonpath([path, one["workspaceRoot"]]) == one["workspaceRoot"]]
+        if not holding:
+            raise RuntimeError(f"T3 Code has no project for {named}")
+        return max(holding, key=lambda one: (one["id"] == named, len(one["workspaceRoot"])))
+
+    def models(self, thread: dict[str, Any] | None) -> list[dict[str, Any]]:
+        """The models that the caller accepts, and no other. A caller that names none takes
+        what T3 Code would: the thread's own, or the project's default."""
+        first: dict[str, Any] | None = None
+        if self.args.provider and self.args.model:
+            first = {"provider": self.args.provider, "model": self.args.model, "options": self.args.option}
+        elif self.args.model:
+            raise NotAsked("--model names no provider")
+        elif thread:
+            if thread["provider"] and thread["model"]:
+                first = {"provider": thread["provider"], "model": thread["model"], "options": []}
+        else:
+            default = self.project().get("defaultModelSelection") or {}
+            if default.get("instanceId") and default.get("model"):
+                options = default.get("options") or []
+                first = {"provider": default["instanceId"], "model": default["model"],
+                         "options": [f"{one['id']}={json.dumps(one['value']) if isinstance(one['value'], bool) else one['value']}"
+                                     for one in options]}
+        if first is None:
+            raise NotAsked("the call names no model, and its project has no default one")
+        return [first, *map(parse_also, self.args.also)]
+
+    def request(self, thread: dict[str, Any] | None, models: list[dict[str, Any]]) -> dict[str, Any]:
+        args = self.args
+        request: dict[str, Any] = {
+            "work-type": args.work_type or (self.broam.work_type(thread["threadId"]) if thread else "")
+            or slug(args.workflow) or "automation",
+            "models": [{"provider-instance": one["provider"], "model": one["model"]} for one in models],
+        }
+        # Broam knows what the thread or the project counts in, by what a person set there. Of
+        # an owner's ready work, which names no workflow, the launch says it
+        if thread:
+            request["thread"] = thread["threadId"]
+        elif args.workflow or not args.launch_id:
+            request["project"] = self.project()["id"]
+        if args.owner:
+            request["owner"] = args.owner
+        if args.workflow:
+            request["workflow"] = args.workflow
+        if args.launch_id:
+            request["launch-id"] = args.launch_id
+        return request
+
+    # -- The admission -------------------------------------------------------------------
+
+    def admitted(self, request: dict[str, Any], models: list[dict[str, Any]]) -> dict[str, Any]:
+        """The IDs and the model to begin with: those of the admitted start, or our own."""
+        limit = self.args.wait_limit
+        if limit is None and self.is_ready:
+            limit = 600.0  # what was released for it is over by then, and is offered again
+        try:
+            start = self.broam.start(request, wait_limit=limit, say=self.say)
+        except broam_client.Silent as exc:
+            if self.is_ready:
+                raise NothingBegins(f"Broam cannot be reached ({exc}), and ready work begins only when it is admitted") from exc
+            self.say(f"Broam cannot be reached ({exc}), so this starts without it")
+            name = hashlib.sha256(request["request-id"].encode()).hexdigest()[:32]
+            return {"start": None, "thread-id": request.get("thread") or f"start-{name}",
+                    "command-id": f"start-{name}-command", "message-id": f"start-{name}-message", **models[0]}
+        except broam_client.StillWaiting as exc:
+            if self.is_ready:
+                raise NothingBegins(f"it still waits: {exc}") from exc
+            raise
+        except broam_client.Refused as exc:
+            if self.is_ready and exc.code in {"launch-taken", "launch-over"}:
+                raise NothingBegins(str(exc)) from exc
+            raise RuntimeError(f"Broam refuses the start: {exc}") from exc
+        named = start["model"]
+        self.say(f"begins with {named['model']} on {named['provider-instance']}"
+                 + (f", and counts in {start['budget'].get('name')}" if start.get("budget") else ""))
+        chosen = next((one for one in models if (one["provider"], one["model"]) == (named.get("provider-instance"), named.get("model"))), None)
+        if chosen is None:  # an answer to an earlier request with this ID, which listed others
+            chosen = {"provider": named["provider-instance"], "model": named["model"], "options": []}
+        return {name: start[name] for name in ("start", "thread-id", "command-id", "message-id")} | chosen
+
+    def withdraw(self, begin: dict[str, Any]) -> bool:
+        """Gives the start back. False when its run has begun after all."""
+        self.begun.drop()
+        if begin["start"] is None:
+            return True
+        try:
+            return self.broam.withdraw(begin["start"])
+        except (broam_client.Silent, broam_client.Refused) as exc:
+            self.say(f"the start {begin['start']} was not withdrawn: {exc}")
+            return True
+
+    # -- The command ---------------------------------------------------------------------
+
+    def send(self, begin: dict[str, Any], text: str) -> str:
+        """`begun`, or `refused` when T3 Code will never take the IDs. Raises when nothing was
+        created, or when nobody knows: then a repeat of the call sends the same command."""
+        if begin["is-new"]:
+            where = ["--thread-id", begin["thread-id"], "--project", self.project()["id"], "--title", self.args.title]
+            if self.args.worktree:
+                # T3 Code's own default for new worktrees, which `t3` takes and `t3c` does not
+                where += ["--worktree", "--base-ref", self.args.worktree, "--start-from-origin"]
+                where += ["--branch", self.args.branch] if self.args.branch else []
+        else:
+            where = ["--thread", begin["thread-id"]]
+        command = ["thread", "start", *where, "--provider", begin["provider"], "--model", begin["model"],
+                   "--command-id", begin["command-id"], "--message-id", begin["message-id"], "--prompt-file", "-"]
+        for option in begin["options"]:
+            command += ["--model-option", option]
+        said = ""
+        for attempt in range(ATTEMPTS):
+            if attempt:
+                time.sleep(2)
+            code, _, said = t3c(command, env=self.env, timeout=self.args.timeout, stdin_text=text)
+            if code == 0:
+                return "begun"
+            if code == T3C_REFUSED:
+                self.say(f"T3 Code refuses the IDs of this start: {said}")
+                return "refused"
+            if code in T3C_NOTHING_CREATED:
+                self.withdraw(begin)
+                raise RuntimeError(f"t3c thread start failed: {said}")
+        raise RuntimeError(f"t3c thread start gave no clear answer: {said}. The same call with "
+                           f"--request-id {self.request_id!r} joins the run if it began")
+
+    def deliver(self, begin: dict[str, Any], text: str) -> str:
+        """Sends the command, with the thread's operator as in any other start."""
+        with thread_lock(begin["thread-id"]):
+            if begin["is-new"]:
+                outcome = self.send(begin, text)
+                if outcome == "begun":
+                    try:
+                        self.register(begin["thread-id"])
+                    except (subprocess.TimeoutExpired, RuntimeError) as exc:
+                        raise RuntimeError(f"started {begin['thread-id']}, but {exc}") from exc
+                return outcome
+            if self.refused_to(begin["thread-id"]):
+                self.withdraw(begin)
+                raise RuntimeError("the start was given back")
+            self.register(begin["thread-id"])
+            return self.send(begin, text)
+
+    def done(self, begin: dict[str, Any]) -> int:
+        self.begun.write({**begin, "told": os.environ.get("DAG_RUN_ID", "")})
+        try:  # for the link, so a call that began its run does not fail without it
+            shown = show_thread(begin["thread-id"], env=self.env, timeout=self.args.timeout)
+        except subprocess.TimeoutExpired:
+            shown = None
+        emit_result(shown or {"threadId": begin["thread-id"], "link": ""}, created=begin["is-new"],
+                    reused_by=begin["reused-by"], as_json=self.args.as_json)
+        return 0
+
+    # -- One call ------------------------------------------------------------------------
+
+    def exists(self, thread_id: str) -> bool:
+        code, _, said = t3c(["thread", "status", thread_id], env=self.env, timeout=self.args.timeout)
+        if code not in (0, T3C_NOT_FOUND):
+            raise RuntimeError(f"T3 Code does not say whether the thread {thread_id} exists: {said}")
+        return code == 0
+
+    def repeated(self) -> int | None:
+        """The outcome of an earlier call for the same work, whose answer was lost or not."""
+        begin = self.begun.read()
+        if begin is None:
+            return None
+        if self.is_ready and begin.get("told") not in (None, os.environ.get("DAG_RUN_ID", "")):
+            # One launch can be released for each provider with something left over, and each
+            # release queues a run. What follows the start is for the first of them
+            raise NothingBegins(f"another run began this launch in the thread {begin['thread-id']}")
+        if begin["is-new"] and begin["start"] is None and not self.exists(begin["thread-id"]):
+            # It never reached T3 Code. Broam was silent then, and may not be now
+            self.begun.drop()
+            return None
+        if self.args.retry_failed_turn:
+            shown = show_thread(begin["thread-id"], env=self.env, timeout=self.args.timeout)
+            if shown and failed(shown):
+                return None
+        if self.deliver(begin, self.prompt if begin["whole-prompt"] else self.args.send_if_exists) == "refused":
+            if self.withdraw(begin):
+                return None
+        return self.done(begin)
+
+    def existing(self) -> tuple[dict[str, Any] | None, str]:
+        """The open thread to go on in, found as in any other start."""
+        args = self.args
+        if args.thread_id:
+            shown = show_thread(args.thread_id, env=self.env, timeout=args.timeout)
+            if shown and is_thread_open(shown):
+                return shown, "id"
+            if args.no_thread_id_fallback:
+                raise RuntimeError(f"thread {args.thread_id} is missing or closed")
+        if args.reuse_by_title:
+            threads = list_project_threads(args.project, env=self.env, timeout=args.timeout)
+            matched = find_open_by_title(threads, args.title)
+            if matched:
+                return matched, "title"
+        return None, ""
+
+    def run(self) -> int | None:
+        """The exit code, or None when this call begins no run or cannot be asked for, and
+        goes on as in a workspace without Broam."""
+        needs_t3c(self.env, self.args.timeout)
+        # Two runs for one launch have titles of their own, and so not one lock
+        held = title_lock(f"request {self.request_id}")  # noqa: F841, released when the process exits
+        code = self.repeated()
+        while code is None:
+            thread, found_by = self.existing()
+            retries = bool(thread and self.args.retry_failed_turn and failed(thread))
+            if thread and not (retries or self.args.send_if_exists or self.args.send_message_if_exists):
+                return None
+            try:
+                code = self.begin(thread, found_by, retries)
+            except ThreadChanged:
+                self.say(f"the thread {thread['threadId'] if thread else ''} changed while the start waited")
+            except NotAsked as exc:
+                if self.is_ready:
+                    raise RuntimeError(f"Broam cannot be asked for ready work: {exc}") from exc
+                self.say(f"starts without asking Broam: {exc}")
+                return None
+        return code
+
+    def begin(self, thread: dict[str, Any] | None, found_by: str, retries: bool) -> int:
+        if thread and self.refused_to(thread["threadId"]):
+            return 1
+        models = self.models(thread)
+        request = self.request(thread, models)
+        name = self.request_id
+        if thread and not self.is_ready:  # what is sent into this thread, and for a retry after this run
+            name = request_name(name, thread["threadId"], *([thread["latestRunId"]] if retries else []))
+        whole = not thread or retries or not self.args.send_if_exists
+        for attempt in range(1, ATTEMPTS + 1):
+            request["request-id"] = name if attempt == 1 else f"{name}-{attempt}"
+            begin = self.admitted(request, models)
+            # The answer to a repeated request is the first one's, whatever thread this call found
+            begin |= {"is-new": thread is None or begin["thread-id"] != thread["threadId"], "whole-prompt": whole,
+                      "reused-by": (f"{found_by}:retried" if retries else found_by) or None}
+            if thread:
+                now = show_thread(thread["threadId"], env=self.env, timeout=self.args.timeout)
+                if now is None:
+                    self.withdraw(begin)
+                    raise RuntimeError(f"T3 Code does not show the thread {thread['threadId']}")
+                if not is_thread_open(now) or (retries and not failed(now)):
+                    self.withdraw(begin)
+                    raise ThreadChanged
+            self.begun.write(begin)
+            if self.deliver(begin, self.prompt if whole else self.args.send_if_exists) == "begun":
+                return self.done(begin)
+            if not self.withdraw(begin):  # refused, and yet Broam saw its run begin
+                return self.done(begin)
+        raise RuntimeError(f"T3 Code refused the IDs of {ATTEMPTS} starts")
+
+
+def failed(thread: dict[str, Any]) -> bool:
+    return thread.get("status", "").lower() in {"failed", "error"}
+
+
 def main(argv: list[str]) -> int:
     started = time.monotonic()
     args = build_parser().parse_args(argv)
@@ -500,6 +949,16 @@ def main(argv: list[str]) -> int:
         return 2
     if args.provider and not args.model:
         print("t3-thread-start: --provider requires --model", file=sys.stderr)
+        return 2
+
+    if args.launch_id and args.request_id:
+        print("t3-thread-start: --launch-id is the request ID too, so give no --request-id", file=sys.stderr)
+        return 2
+    try:
+        for also in args.also:
+            parse_also(also)
+    except ValueError as exc:
+        print(f"t3-thread-start: {exc}", file=sys.stderr)
         return 2
 
     body = sys.stdin.read() if args.message == "-" else args.message
@@ -535,29 +994,41 @@ def main(argv: list[str]) -> int:
                 register_operator(thread_id, args.operator, timeout=args.timeout)
             except OSError as exc:  # the record could not be written
                 raise RuntimeError(f"could not record the operator for thread {thread_id}: {exc}") from exc
+    try:
+        broam = broam_client.load()
+    except broam_client.Misconfigured as exc:
+        print(f"t3-thread-start: Broam: {exc}", file=sys.stderr)
+        return 1
+    if args.deadline and broam is None:
+        broam_client.fail_after(args.deadline, "t3-thread-start")
     # Two callers with the same title (concurrent Dagu runs, say) would both find no
     # thread and both start one: hold a lock per title from the lookup to the start.
     # Per title alone, since one caller may name the project by path and another by id.
     held = title_lock(args.title)  # released when the process exits
+
+    def refused_to(thread_id: str) -> bool:
+        # A workflow's operator is its own authorization: a thread this helper registered
+        # for one is not handed, with that operator, to a call that names another or none
+        try:
+            recorded = workflow_owner(thread_id, timeout=args.timeout)
+        except OSError as exc:
+            raise RuntimeError(f"could not read the operator record of thread {thread_id}: {exc}") from exc
+        if recorded and recorded != args.operator:
+            print(
+                f"t3-thread-start: thread {thread_id} was registered for "
+                f"{recorded} by a workflow, and this call names "
+                f"{args.operator or 'no operator'}; nothing was sent to it",
+                file=sys.stderr,
+            )
+            return True
+        return False
 
     def handle_reused(existing_thread: dict[str, Any], reused_by: str) -> int:
         with thread_lock(existing_thread["threadId"]):
             return reuse(existing_thread, reused_by)
 
     def reuse(existing_thread: dict[str, Any], reused_by: str) -> int:
-        # A workflow's operator is its own authorization: a thread this helper registered
-        # for one is not handed, with that operator, to a call that names another or none
-        try:
-            recorded = workflow_owner(existing_thread["threadId"], timeout=args.timeout)
-        except OSError as exc:
-            raise RuntimeError(f"could not read the operator record of thread {existing_thread['threadId']}: {exc}") from exc
-        if recorded and recorded != args.operator:
-            print(
-                f"t3-thread-start: thread {existing_thread['threadId']} was registered for "
-                f"{recorded} by a workflow, and this call names "
-                f"{args.operator or 'no operator'}; nothing was sent to it",
-                file=sys.stderr,
-            )
+        if refused_to(existing_thread["threadId"]):
             return 1
         # Registered before any message goes to it, so there is no race to wait out
         register(existing_thread["threadId"])
@@ -573,6 +1044,30 @@ def main(argv: list[str]) -> int:
             send_message(existing_thread["threadId"], args.send_if_exists or prompt, env=env, timeout=args.timeout)
         emit_result(existing_thread, created=False, reused_by=reused_by, as_json=args.as_json)
         return 0
+
+    if args.launch_id and broam is None:
+        print("t3-thread-start: nothing begins: this workspace has no Broam, and ready work begins "
+              "only when it is admitted", file=sys.stderr)
+        emit_nothing(args.as_json)
+        return 0
+    if broam is not None:
+        through = ThroughBroam(broam, args, prompt, env, register=register, refused_to=refused_to)
+        try:
+            code = through.run()
+        except NothingBegins as exc:
+            through.say(f"nothing begins: {exc}")
+            emit_nothing(args.as_json)
+            return 0
+        except broam_client.StillWaiting as exc:
+            through.say(f"still waits for its budget: {exc}")
+            return WAITS
+        except (OSError, subprocess.TimeoutExpired, RuntimeError, ValueError, broam_client.Misconfigured) as exc:
+            through.say(str(exc))
+            return 1
+        if code is not None:
+            return code
+        if args.deadline:
+            broam_client.fail_after(args.deadline, "t3-thread-start")
 
     # 1. Explicit stored thread ID reuse.
     if args.thread_id:

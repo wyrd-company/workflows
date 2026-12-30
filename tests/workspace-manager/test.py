@@ -46,6 +46,7 @@ def run(args, fixture=None, env_extra=None):
         json.dump(fixture or {"new_thread": "thread-1", "threads": {}}, f)
     open(log_path, "w").close()
     env = {"PATH": f"{stubs}:/usr/bin:/bin", "HOME": tmp, "WM_FIXTURE": fx_path, "WM_LOG": log_path,
+           "BROAM_HOOK_CONFIG": "/dev/null",  # tests/broam has the cases with Broam
            "WORKSPACE_MANAGER_SKILLS": skills, "WORKSPACE_MANAGER_STATE": state_dir,
            **(env_extra or {})}
     out = subprocess.run([BIN, *args], capture_output=True, text=True, env=env)

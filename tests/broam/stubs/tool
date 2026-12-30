@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""One stand-in for t3, t3c, dagu, ntfy and notify-send, by the name it is called as. T3 Code is
+$STUB/t3code.json: its threads, and each command ID with what it did, which it runs once as T3
+Code does. Every call is a line of $STUB/calls.jsonl. Files in $STUB steer it:
+  t3c-codes    exit codes for the next `t3c thread start` calls, one on each line. The command
+               is carried out first for `8 lost`, and not for a bare code
+  notify-fails notify-send fails
+"""
+import fcntl
+import json
+import os
+import sys
+
+stub, name, args = os.environ["STUB"], os.path.basename(sys.argv[0]), sys.argv[1:]
+stdin = sys.stdin.read() if "-" in args or "--params-stdin" in args else ""
+lock = open(f"{stub}/lock", "w")
+fcntl.flock(lock, fcntl.LOCK_EX)
+with open(f"{stub}/calls.jsonl", "a") as f:
+    print(json.dumps({"tool": name, "args": args, "stdin": stdin}), file=f)
+
+
+def value(flag, default=""):
+    return args[args.index(flag) + 1] if flag in args else default
+
+
+def load(file, default):
+    try:
+        with open(f"{stub}/{file}") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+
+
+def save(file, content):
+    with open(f"{stub}/{file}", "w") as f:
+        json.dump(content, f)
+
+
+def finish(code=0, said="", **out):
+    if out:
+        print(json.dumps(out))
+    if said:
+        print(said, file=sys.stderr)
+    sys.exit(code)
+
+
+state = load("t3code.json", {"threads": {}, "commands": {}})
+threads = state["threads"]
+
+
+def add(thread, title):
+    threads[thread] = {"threadId": thread, "title": title, "link": f"https://t3/{thread}", "status": "running", "messages": 0,
+                       "providerInstanceId": value("--provider") or "claudeAgent", "model": value("--model") or "claude-opus-5-6",
+                       "latestRunId": f"run-{thread}-0"}
+
+
+def message(thread):
+    one = threads[thread]
+    one["messages"] += 1
+    one["latestRunId"] = f"run-{thread}-{one['messages']}"
+    one["status"] = "running"
+
+
+if name == "ntfy":
+    finish()
+if name == "notify-send":
+    finish(1 if os.path.exists(f"{stub}/notify-fails") else 0)
+if name == "dagu":
+    runs, run = load("runs.json", []), value("--run-id")
+    if run and run in runs:
+        finish(1, f"Error: dag-run {run} already exists")
+    save("runs.json", [*runs, run])
+    finish()
+if name == "t3":
+    what = " ".join(args[:2])
+    if what == "thread list":
+        print(json.dumps(list(threads.values())))
+        finish()
+    if what == "thread show":
+        finish(thread=threads[args[2]]) if args[2] in threads else finish(1, "is no longer available")
+    if what == "thread start":
+        thread = f"stock-{len(threads)}"
+        add(thread, value("--title"))
+        message(thread)
+    else:
+        thread = args[2]
+        message(thread)
+    save("t3code.json", state)
+    finish(threadId=thread)
+if args == ["--version"]:
+    print(os.environ.get("STUB_T3C", "0.3.5"))
+    finish()
+args = args[3:] if args[0] == "--connect-timeout" else args  # and --json after its value
+what = " ".join(args[:2])
+if what == "project list":
+    finish(data=[{"id": "project-1", "workspaceRoot": stub, "archivedAt": None,
+                  "defaultModelSelection": load("default-model.json", None)}])
+if what == "thread status":
+    finish(0 if args[2] in threads else 10, data={})
+if what == "server info":
+    finish(data={"environment": {"environmentId": "workspace-1"}})
+codes = open(f"{stub}/t3c-codes").read().splitlines() if os.path.exists(f"{stub}/t3c-codes") else []
+with open(f"{stub}/t3c-codes", "w") as f:
+    f.write("".join(f"{one}\n" for one in codes[1:]))
+code, _, lost = (codes[0] if codes else "0").partition(" ")
+if code == "0" or lost:
+    command = value("--command-id")
+    if command not in state["commands"]:
+        thread = value("--thread") or value("--thread-id")
+        if "--thread-id" in args:
+            add(thread, value("--title"))
+        message(thread)
+        state["commands"][command] = thread
+        save("t3code.json", state)
+    if code == "0":
+        finish(data={"threadId": state["commands"][command], "runId": "run"}, exitCode=0)
+finish(int(code), "connection lost" if lost else f"stub exit {code}")

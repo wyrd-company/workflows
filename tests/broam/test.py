@@ -1,0 +1,536 @@
+#!/usr/bin/env python3
+"""Runs bin/t3-thread-start against a stand-in for Broam's HTTP interface
+and stubs for t3, t3c, dagu and notify-send (tests/broam/stubs/tool), each case in a folder of
+its own.
+
+Usage: tests/broam/test.py [-v] [TestCase.test_name ...]
+Without arguments it runs all cases, in four processes.
+"""
+import base64
+import http.server
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT / "bin"))
+import broam_client  # noqa: E402
+
+CODEX = {"provider-instance": "codex", "model": "gpt-6.2-sol"}
+CLAUDE = {"provider-instance": "claudeAgent", "model": "claude-opus-5-6"}
+REASON = {"kind": "budget", "text": "Checkout has used its 40% of Claude's week", "pool": "claude/7d"}
+
+
+class StandIn:
+    """Broam's starts, gates and labels. A start is admitted at once, unless `waits` says for how
+    many answers it waits first. `answers` has (status, body) to give next instead, or None for silence."""
+
+    def __init__(self):
+        self.calls, self.starts, self.answers, self.waits, self.pick = [], {}, [], 0, 0
+        self.gates, self.labels = [], {}
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def answer(self):
+                size = int(self.headers.get("content-length") or 0)
+                body = json.loads(self.rfile.read(size)) if size else None
+                outer.calls.append((self.command, self.path, body, self.headers.get("authorization")))
+                status, value = outer.answers.pop(0) if outer.answers else outer.of(self.command, self.path, body)
+                if status is None:
+                    time.sleep(value)
+                    return
+                raw = b"" if value is None else json.dumps(value).encode()
+                self.send_response(status)
+                self.send_header("content-length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            do_GET = do_POST = do_DELETE = answer
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def of(self, method, path, body):
+        if path == "/v1/gates":
+            return 200, {"at": "2027-03-05T16:00:00Z", "gates": self.gates}
+        if path.startswith("/v1/budgets?thread="):
+            label = self.labels.get(path.partition("=")[2])
+            return (200, {"thread": {"label": label}}) if label else error(404, "unknown-thread")
+        if path == "/v1/starts":
+            start = self.starts.setdefault(f"start-{body['request-id']}", dict(body, asked=0))
+            return self.start(f"start-{body['request-id']}", start)
+        name = path.removeprefix("/v1/starts/").partition("?")[0].replace("%2F", "/")
+        if name not in self.starts:
+            return error(404, "unknown-start")
+        if method == "DELETE":
+            del self.starts[name]
+            return 204, None
+        return self.start(name, self.starts[name])
+
+    def start(self, name, start):
+        start["asked"] += 1
+        about = {"start": name, "request-id": start["request-id"]}
+        if start["asked"] <= self.waits:
+            return 200, {**about, "status": "waiting", "reasons": [REASON], "reopens": {"at": "2027-03-08T12:30:00Z", "about": True}}
+        short = start["request-id"].replace("/", "_")
+        return 200, {**about, "status": "admitted", "dispatch": "caller", "owner": "storefront",
+                     "budget": {"id": "storefront", "name": "Storefront"}, "model": start["models"][self.pick],
+                     "thread-id": start.get("thread") or f"broam-{short}", "command-id": f"broam-{short}-command",
+                     "message-id": f"broam-{short}-message"}
+
+    def asked(self, method="POST"):
+        return [body if method == "POST" else path for how, path, body, _ in self.calls if how == method]
+
+
+def error(status, code):
+    return status, {"error": {"code": code, "message": f"This is {code}."}}
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="broam-test-"))
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.broam = StandIn()
+        self.addCleanup(self.broam.stop)
+        (self.dir / "bin").mkdir()
+        for name in ("t3", "t3c", "dagu", "notify-send"):
+            (self.dir / "bin" / name).symlink_to(ROOT / "tests/broam/stubs/tool")
+        self.write("hook.yml", f"broam-url: {self.broam.url}\ntoken: {{value: brm_test}}\n")
+        self.write("broam.yml", "")
+        self.env = {
+            "PATH": f"{self.dir}/bin:{ROOT}/bin:{os.environ['PATH']}", "HOME": str(self.dir), "STUB": str(self.dir),
+            "BROAM_HOOK_CONFIG": str(self.dir / "hook.yml"), "BROAM_WORKFLOWS_CONFIG": str(self.dir / "broam.yml"),
+            "BROAM_EVENTS_DAGS": str(self.dir), "BROAM_EVENTS_WORKSPACE_CONFIG": str(self.dir / "workspace.yml"),
+            "BROAM_EVENTS_TROWEL_CONFIG": str(self.dir / "trowel/config.yml"),
+        }
+
+    def write(self, name, text):
+        (self.dir / name).write_text(text)
+
+    def calls(self, *start):
+        """The arguments of each stub call that begins so."""
+        file = self.dir / "calls.jsonl"
+        lines = [json.loads(line) for line in file.read_text().splitlines()] if file.exists() else []
+        found = []
+        for line in lines:
+            args = line["args"][3:] if line["tool"] == "t3c" and "--connect-timeout" in line["args"] else line["args"]
+            if [line["tool"], *args][:len(start)] == list(start):
+                found.append(dict(line, args=args))
+        return found
+
+    def threads(self):
+        file = self.dir / "t3code.json"
+        return json.loads(file.read_text())["threads"] if file.exists() else {}
+
+    def has_thread(self, thread, title="Work", **more):
+        state = {"threads": {thread: {"threadId": thread, "title": title, "link": f"https://t3/{thread}", "status": "completed",
+                                      "providerInstanceId": "codex", "model": "gpt-6.2-sol", "latestRunId": "run-0", "messages": 0,
+                                      **more}}, "commands": {}}
+        self.write("t3code.json", json.dumps(state))
+
+    def run_tool(self, *args, stdin="", env=None):
+        return subprocess.run(args, input=stdin, capture_output=True, text=True, timeout=60, cwd=self.dir,
+                              env={**self.env, **(env or {})})
+
+
+def flag(call, name):
+    args = call["args"]
+    return args[args.index(name) + 1] if name in args else None
+
+
+class Starts(Case):
+    MODEL = ("--provider", "codex", "--model", "gpt-6.2-sol", "--option", "reasoningEffort=high")
+
+    def start(self, *args, code=0, model=MODEL, request="work-1", env=None):
+        request_id = ("--request-id", request) if request else ()
+        out = self.run_tool("t3-thread-start", "--project", str(self.dir), "--title", "Work", *model, *request_id, *args,
+                            "--message", "-", stdin="Do it.", env=env)
+        self.assertEqual(out.returncode, code, out.stderr)
+        self.said = out.stderr
+        return dict(line.split("=", 1) for line in out.stdout.splitlines())
+
+    # -- Without Broam -------------------------------------------------------------------
+
+    def test_without_a_hook_file_nothing_changes(self):
+        """The same calls of t3 and the same output with every option for Broam as with none."""
+        off = {"BROAM_HOOK_CONFIG": str(self.dir / "none.yml")}
+        plain = self.start("--worktree", "main", "--branch", "b", request=None, env=off)
+        first = self.calls("t3")
+        (self.dir / "t3code.json").unlink()
+        (self.dir / "calls.jsonl").unlink()
+        more = self.start("--worktree", "main", "--branch", "b", "--also", "claudeAgent/claude-opus-5-6", "--owner", "storefront",
+                          "--work-type", "review", "--workflow", "w", "--wait-limit", "5", "--deadline", "120", env=off)
+        self.assertEqual(more, plain)
+        self.assertEqual(self.calls("t3"), first)
+        self.assertEqual(plain, {"THREAD_ID": "stock-0", "LINK": "https://t3/stock-0", "CREATED": "true"})
+        self.assertEqual((self.calls("t3c"), self.broam.calls, self.said), ([], [], ""))
+
+    def test_a_hook_file_without_an_address_is_no_broam(self):
+        self.write("hook.yml", "token: {value: brm_test}\n")
+        self.assertEqual(self.start()["THREAD_ID"], "stock-0")
+
+    def test_without_broam_a_deadline_ends_the_call(self):
+        self.has_thread("other")
+        lock = subprocess.Popen(["flock", str(self.dir / "lock"), "sleep", "30"])  # t3 hangs on it
+        self.addCleanup(lock.wait)
+        self.addCleanup(lock.kill)
+        time.sleep(0.2)
+        self.start("--deadline", "1", code=1, env={"BROAM_HOOK_CONFIG": str(self.dir / "none.yml")})
+        self.assertIn("not done after 1 seconds", self.said)
+
+    # -- A start that Broam admits ---------------------------------------------------------
+
+    def test_an_admitted_start_has_its_model_and_three_ids(self):
+        out = self.start("--worktree", "main", "--branch", "b", "--workflow", "accessibility-pass")
+        [asked] = self.broam.asked()
+        self.assertEqual(asked, {"request-id": "work-1", "project": "project-1", "work-type": "accessibility-pass",
+                                 "workflow": "accessibility-pass", "models": [CODEX]})
+        self.assertEqual({call[3] for call in self.broam.calls}, {"Bearer brm_test"})
+        [sent] = self.calls("t3c", "thread", "start")
+        self.assertEqual(sent["args"][2:], [
+            "--thread-id", "broam-work-1", "--project", "project-1", "--title", "Work", "--worktree", "--base-ref", "main",
+            "--start-from-origin", "--branch", "b", "--provider", "codex", "--model", "gpt-6.2-sol", "--command-id", "broam-work-1-command",
+            "--message-id", "broam-work-1-message", "--prompt-file", "-", "--model-option", "reasoningEffort=high"])
+        self.assertTrue(sent["stdin"].startswith("[automation, not from a human operator]") and sent["stdin"].endswith("Do it."))
+        self.assertEqual(self.calls("t3", "thread", "start"), [])
+        self.assertEqual(out, {"THREAD_ID": "broam-work-1", "LINK": "https://t3/broam-work-1", "CREATED": "true"})
+
+    def test_only_the_models_that_the_caller_lists_and_the_one_that_broam_picks(self):
+        self.broam.pick = 1
+        self.start("--also", "claudeAgent/claude-opus-5-6,effort=high,thinking=true")
+        self.assertEqual(self.broam.asked()[0]["models"], [CODEX, CLAUDE])
+        [sent] = self.calls("t3c", "thread", "start")
+        self.assertEqual((flag(sent, "--provider"), flag(sent, "--model")), ("claudeAgent", "claude-opus-5-6"))
+        self.assertEqual(sent["args"][-4:], ["--model-option", "effort=high", "--model-option", "thinking=true"])
+
+    def test_a_caller_that_names_no_model_takes_the_projects(self):
+        self.write("default-model.json", json.dumps({"instanceId": "codex", "model": "gpt-6.2-sol",
+                                                     "options": [{"id": "reasoningEffort", "value": "low"}]}))
+        self.start(model=())
+        self.assertEqual(self.broam.asked()[0]["models"], [CODEX])
+        self.assertEqual(self.calls("t3c", "thread", "start")[0]["args"][-1], "reasoningEffort=low")
+
+    def test_what_cannot_be_asked_for_starts_as_before_and_says_so(self):
+        self.start(model=())
+        self.assertIn("starts without asking Broam: the call names no model", self.said)
+        self.assertEqual((self.broam.asked(), len(self.calls("t3", "thread", "start"))), ([], 1))
+
+    def test_an_owner_is_named_only_when_the_caller_gives_one(self):
+        self.start("--owner", "docs-site")
+        [asked] = self.broam.asked()
+        self.assertEqual((asked["owner"], asked["project"]), ("docs-site", "project-1"))
+        self.assertIn("begins with gpt-6.2-sol on codex, and counts in Storefront", self.said)
+
+    # -- Waiting, a refusal and silence ----------------------------------------------------
+
+    def test_it_waits_and_then_starts(self):
+        self.broam.waits = 3
+        self.assertEqual(self.start()["THREAD_ID"], "broam-work-1")
+        self.assertEqual((len(self.broam.asked()), len(self.broam.asked("GET"))), (1, 3))
+        self.assertRegex(self.broam.asked("GET")[0], r"^/v1/starts/start-work-1\?wait=50$")
+        self.assertIn("waits for its budget: Checkout has used its 40% of Claude's week. Free about 2027-03-08 12:30 UTC", self.said)
+        self.assertEqual(self.said.count("waits for its budget"), 1)
+
+    def test_a_start_that_broam_lost_while_it_waited_is_asked_for_again(self):
+        self.broam.waits = 1
+        self.broam.answers = [self.broam.start("start-work-1", dict(models=[CODEX], asked=0) | {"request-id": "work-1"}),
+                              error(404, "unknown-start")]
+        self.start()
+        self.assertEqual(len(self.broam.asked()), 2)
+
+    def test_a_caller_that_waits_no_longer(self):
+        self.broam.waits = 99
+        self.start("--wait-limit", "0", code=75)
+        self.assertEqual((self.threads(), len(self.broam.calls)), ({}, 1))
+        self.assertIn("still waits for its budget: Checkout", self.said)
+
+    def test_a_refusal_starts_nothing(self):
+        for status, code in ((422, "unknown-provider-instance"), (422, "unknown-model"), (401, "unknown-token"), (400, "invalid-request")):
+            with self.subTest(code):
+                self.broam.answers = [error(status, code)]
+                self.start(code=1)
+                self.assertIn(f"Broam refuses the start: This is {code}.", self.said)
+        self.assertEqual(self.threads(), {})
+
+    def test_when_broam_is_stopped_ordinary_work_starts_with_the_first_model(self):
+        self.broam.stop()
+        out = self.start("--also", "claudeAgent/claude-opus-5-6")
+        [sent] = self.calls("t3c", "thread", "start")
+        self.assertEqual((flag(sent, "--provider"), out["CREATED"]), ("codex", "true"))
+        self.assertTrue(out["THREAD_ID"].startswith("start-"))
+        self.assertIn("starts without it", self.said)
+
+    def test_an_answer_that_is_not_broams_is_none(self):
+        self.broam.answers = [(502, {"error": "bad gateway"}), (403, {"message": "a proxy"})]
+        self.assertTrue(self.start()["THREAD_ID"].startswith("start-"))
+        self.assertEqual(len(self.broam.asked()), 2)
+
+    # -- A repeat after a lost answer ------------------------------------------------------
+
+    def test_a_lost_answer_is_repeated_with_the_same_ids(self):
+        self.write("t3c-codes", "8 lost\n")
+        out = self.start()
+        first, second = self.calls("t3c", "thread", "start")
+        self.assertEqual(first, second)
+        self.assertEqual({thread: one["messages"] for thread, one in self.threads().items()}, {out["THREAD_ID"]: 1})
+
+    def test_a_repeated_call_starts_no_second_thread_or_turn(self):
+        self.write("t3c-codes", "8 lost\n8 lost\n8 lost\n")
+        self.start("--no-reuse-by-title", code=1)
+        self.assertIn("--request-id 'work-1' joins the run", self.said)
+        out = self.start("--no-reuse-by-title")
+        self.assertEqual({thread: one["messages"] for thread, one in self.threads().items()}, {"broam-work-1": 1})
+        self.assertEqual((out["THREAD_ID"], out["CREATED"]), ("broam-work-1", "true"))
+
+    def test_a_repeated_call_joins_its_run_when_broam_stopped_in_between(self):
+        self.write("t3c-codes", "8 lost\n8 lost\n8 lost\n")
+        self.start("--no-reuse-by-title", code=1)
+        self.broam.stop()
+        self.assertEqual(self.start("--no-reuse-by-title")["THREAD_ID"], "broam-work-1")
+        self.assertEqual(len(self.threads()), 1)
+
+    def test_a_repeated_call_joins_its_run_when_broam_came_back_in_between(self):
+        self.broam.answers = [(503, None)] * 2
+        self.write("t3c-codes", "8 lost\n8 lost\n8 lost\n")
+        self.start("--no-reuse-by-title", code=1)
+        out = self.start("--no-reuse-by-title")
+        self.assertTrue(out["THREAD_ID"].startswith("start-"))
+        self.assertEqual((len(self.threads()), len(self.broam.asked())), (1, 2))
+
+    def test_what_never_began_without_broam_is_asked_for_once_it_is_back(self):
+        self.broam.answers = [(503, None)] * 2
+        self.write("t3c-codes", "8\n8\n8\n")
+        self.start(code=1)
+        self.assertEqual(self.start()["THREAD_ID"], "broam-work-1")
+
+    def test_a_retried_dagu_run_is_the_same_request(self):
+        for _ in range(2):
+            self.start("--no-reuse-by-title", request=None, env={"DAG_RUN_ID": "run-1", "DAG_NAME": "w"})
+        self.start("--no-reuse-by-title", request=None, env={"DAG_RUN_ID": "run-2", "DAG_NAME": "w"})
+        self.assertEqual(len(self.threads()), 2)
+        self.assertTrue(self.broam.asked()[0]["request-id"].startswith("w/run-1/"))
+
+    def test_ids_that_t3_code_refuses_are_withdrawn_and_asked_for_anew(self):
+        self.write("t3c-codes", "11\n")
+        self.assertEqual(self.start()["THREAD_ID"], "broam-work-1-2")
+        self.assertEqual([call[:2] for call in self.broam.calls],
+                         [("POST", "/v1/starts"), ("DELETE", "/v1/starts/start-work-1"), ("POST", "/v1/starts")])
+
+    def test_refused_ids_of_a_run_that_began_are_that_run(self):
+        self.write("t3c-codes", "11\n")
+        self.broam.answers = [self.broam.of("POST", "/v1/starts", {"request-id": "work-1", "models": [CODEX]}), error(409, "start-begun")]
+        self.assertEqual(self.start()["THREAD_ID"], "broam-work-1")
+        self.assertEqual(len(self.broam.asked()), 1)
+
+    def test_a_command_that_created_nothing_gives_its_start_back(self):
+        self.write("t3c-codes", "10\n")
+        self.start(code=1)
+        self.assertEqual((self.broam.starts, len(self.calls("t3c", "thread", "start"))), ({}, 1))
+
+    def test_an_old_t3c_is_refused_before_anything_is_asked(self):
+        self.start(code=1, env={"STUB_T3C": "0.3.4"})
+        self.assertIn("need t3c 0.3.5 or newer, and here is 0.3.4", self.said)
+        self.assertEqual(self.broam.calls, [])
+
+    # -- A thread that exists --------------------------------------------------------------
+
+    def test_a_message_for_a_thread_goes_through_its_start(self):
+        self.has_thread("thread-8b71")
+        self.broam.labels["thread-8b71"] = {"owner": {"value": "storefront/checkout-epic"}, "work-type": {"value": "building"},
+                                            "operator": {"value": None}}
+        out = self.start("--thread-id", "thread-8b71", "--send-if-exists", "More.", model=())
+        self.assertEqual(self.broam.asked(), [{"request-id": "work-1/thread-8b71", "work-type": "building", "thread": "thread-8b71", "models": [CODEX]}])
+        [sent] = self.calls("t3c", "thread", "start")
+        self.assertEqual((flag(sent, "--thread"), flag(sent, "--thread-id"), flag(sent, "--title"), sent["stdin"]),
+                         ("thread-8b71", None, None, "More."))
+        self.assertEqual((out["CREATED"], self.calls("t3", "thread", "send")), ("false", []))
+        self.start("--thread-id", "thread-8b71", "--send-if-exists", "More.", model=())
+        self.assertEqual(self.threads()["thread-8b71"]["messages"], 1)
+
+    def test_a_thread_that_is_reused_without_a_message_asks_nothing(self):
+        self.has_thread("thread-1")
+        self.assertEqual(self.start()["THREAD_ID"], "thread-1")
+        self.assertEqual((self.broam.calls, self.threads()["thread-1"]["messages"]), ([], 0))
+
+    def test_a_thread_that_closed_while_the_start_waited_gets_no_message(self):
+        self.has_thread("thread-1")
+        self.broam.waits = 1
+        settle = self.broam.start
+
+        def settled(name, start):
+            if start["asked"] == 1 and start.get("thread"):
+                self.has_thread("thread-1", settled=True)
+            return settle(name, start)
+        self.broam.start = settled
+        out = self.start("--send-message-if-exists")
+        self.assertEqual((out["THREAD_ID"], out["CREATED"]), ("broam-work-1", "true"))
+        self.assertEqual((list(self.broam.starts), self.threads()["thread-1"]["messages"]), (["start-work-1"], 0))
+
+    def test_a_start_for_a_thread_that_is_gone_is_given_back(self):
+        self.has_thread("thread-1")
+        admit = self.broam.start
+
+        def gone(name, start):
+            (self.dir / "t3code.json").unlink()
+            return admit(name, start)
+        self.broam.start = gone
+        self.start("--send-message-if-exists", code=1)
+        self.assertEqual((self.broam.starts, len(self.broam.asked("DELETE"))), ({}, 1))
+
+    def test_a_failed_turn_is_sent_again_once(self):
+        self.has_thread("thread-1", status="failed")
+        self.start("--retry-failed-turn")
+        self.start("--retry-failed-turn")
+        self.assertEqual((self.broam.asked()[0]["request-id"], self.threads()["thread-1"]["messages"]), ("work-1/thread-1/run-0", 1))
+
+    # -- Ready work ------------------------------------------------------------------------
+
+    def ready(self, *args, **more):
+        return self.start("--launch-id", "launch-41b7", "--workflow", "w", *args, request=None, **more)
+
+    NOTHING = {"THREAD_ID": "", "LINK": "", "CREATED": "false"}
+
+    def test_ready_work_begins_with_its_launch_id(self):
+        self.ready()
+        [asked] = self.broam.asked()
+        self.assertEqual(asked, {"request-id": "launch-41b7", "launch-id": "launch-41b7", "workflow": "w", "project": "project-1",
+                                 "work-type": "w", "models": [CODEX]})
+        self.assertEqual(self.ready("--no-reuse-by-title")["CREATED"], "true")
+        self.assertEqual({thread: one["messages"] for thread, one in self.threads().items()}, {"broam-launch-41b7": 1})
+
+    def test_what_follows_ready_work_is_for_one_run(self):
+        """Broam can release one launch twice before it has begun, once for each provider."""
+        first, second = {"DAG_RUN_ID": "run-1"}, {"DAG_RUN_ID": "run-2"}
+        self.write("t3c-codes", "8 lost\n8 lost\n8 lost\n")
+        self.ready("--no-reuse-by-title", code=1, env=first)  # nobody follows the thread yet
+        self.assertEqual(self.ready("--no-reuse-by-title", env=second)["CREATED"], "true")
+        self.assertEqual(self.ready("--no-reuse-by-title", env=second)["CREATED"], "true")  # retried
+        self.assertEqual(self.ready("--no-reuse-by-title", env=first), self.NOTHING)
+        self.assertIn("another run began this launch in the thread broam-launch-41b7", self.said)
+        self.assertEqual({thread: one["messages"] for thread, one in self.threads().items()}, {"broam-launch-41b7": 1})
+
+    def test_ready_work_of_an_owner_names_neither_project_nor_workflow(self):
+        self.start("--launch-id", "launch-3e9a", request=None)
+        [asked] = self.broam.asked()
+        self.assertEqual(set(asked), {"request-id", "launch-id", "work-type", "models"})
+
+    def test_ready_work_begins_nothing_without_an_admission(self):
+        waiting = self.broam.start("s", dict(models=[CODEX], asked=-9) | {"request-id": "r"})
+        self.broam.waits = 1
+        waiting = self.broam.start("s", dict(models=[CODEX], asked=0) | {"request-id": "r"})
+        for answers in ([error(409, "launch-taken")], [error(409, "launch-over")], [waiting, error(409, "launch-over")], [(503, None)] * 2):
+            with self.subTest(answers[-1]):
+                self.broam.answers = list(answers)
+                self.assertEqual(self.ready(), self.NOTHING)
+                self.assertIn("nothing begins", self.said)
+        self.broam.waits = 99
+        self.assertEqual(self.ready("--wait-limit", "0"), self.NOTHING)
+        self.broam.stop()
+        self.assertEqual(self.ready(), self.NOTHING)
+        self.assertEqual(self.ready(env={"BROAM_HOOK_CONFIG": str(self.dir / "none.yml")}), self.NOTHING)
+        self.assertEqual(self.threads(), {})
+
+    def test_ready_work_that_does_not_fit_its_item_fails(self):
+        self.broam.answers = [error(422, "launch-mismatch")]
+        self.ready(code=1)
+
+    def test_ready_work_whose_ids_are_refused_keeps_its_launch_id(self):
+        self.write("t3c-codes", "11\n")
+        self.assertEqual(self.ready()["THREAD_ID"], "broam-launch-41b7-2")
+        self.assertEqual([(one["request-id"], one["launch-id"]) for one in self.broam.asked()],
+                         [("launch-41b7", "launch-41b7"), ("launch-41b7-2", "launch-41b7")])
+        self.assertEqual(self.broam.asked("DELETE"), ["/v1/starts/start-launch-41b7"])
+
+
+class Silence(Case):
+    """How long Broam may be silent, with its times made shorter in this process."""
+
+    REQUEST = {"request-id": "r", "owner": "o", "work-type": "t", "models": [CODEX]}
+
+    def setUp(self):
+        super().setUp()
+        for name, value in (("FIRST_ANSWER", 0.3), ("SILENCE", 2.0)):
+            self.addCleanup(setattr, broam_client, name, getattr(broam_client, name))
+            setattr(broam_client, name, value)
+        broam_client.Broam.call.__kwdefaults__["timeout"] = 0.3
+        self.addCleanup(broam_client.Broam.call.__kwdefaults__.__setitem__, "timeout", 5.0)
+
+    def ask(self):
+        return broam_client.Broam(self.broam.url, "t").start(self.REQUEST, wait_limit=None, say=lambda _: None)
+
+    def test_the_first_request_is_sent_twice(self):
+        self.broam.answers = [(None, 1), (None, 1)]
+        began = time.monotonic()
+        with self.assertRaises(broam_client.Silent):
+            self.ask()
+        self.assertAlmostEqual(time.monotonic() - began, 0.6, delta=0.25)
+        self.assertEqual(len(self.broam.asked()), 2)
+
+    def test_the_second_request_is_enough(self):
+        self.broam.answers = [(None, 1)]
+        self.assertEqual(self.ask()["status"], "admitted")
+
+    def test_a_start_that_waits_outlasts_a_short_silence_and_not_a_long_one(self):
+        self.broam.waits = 1
+        self.broam.answers = [self.broam.of("POST", "/v1/starts", self.REQUEST), (503, None)]
+        self.assertEqual(self.ask()["status"], "admitted")
+        self.broam.answers = [self.broam.start("s", dict(self.REQUEST, asked=0)), *[(503, None)] * 9]
+        began = time.monotonic()
+        with self.assertRaises(broam_client.Silent):
+            self.ask()
+        self.assertGreater(time.monotonic() - began, 1.9)
+
+    def test_the_times_are_those_of_the_specification(self):
+        self.doCleanups()
+        self.assertEqual((broam_client.FIRST_ANSWER, broam_client.SILENCE, broam_client.POLL), (5.0, 120.0, 50))
+
+
+class Tokens(Case):
+    def token(self, text):
+        self.write("hook.yml", f"broam-url: http://b\n{text}")
+        self.addCleanup(os.environ.pop, "BROAM_HOOK_CONFIG", None)
+        os.environ["BROAM_HOOK_CONFIG"] = str(self.dir / "hook.yml")
+        return broam_client.load()._token
+
+    def test_each_source(self):
+        self.write("token", "from-file\n")
+        self.assertEqual(self.token("token: {file: token}\n"), "from-file")
+        self.assertEqual(self.token("token: {command: [echo, from-command]}\n"), "from-command")
+
+    def test_a_token_that_cannot_be_read_names_no_secret(self):
+        for text in ("token: {command: [sh, -c, 'echo secret; exit 3']}\n", "token: {file: missing}\n", "token: {}\n", "token: [secret\n"):
+            with self.subTest(text), self.assertRaises(broam_client.Misconfigured) as caught:
+                self.token(text)
+            self.assertNotIn("secret", str(caught.exception))
+
+
+def in_parts(count=4):
+    names = [test.id().removeprefix("__main__.") for suite in unittest.defaultTestLoader.loadTestsFromModule(sys.modules["__main__"])
+             for test in suite]
+    parts = [subprocess.Popen([sys.executable, __file__, *names[part::count]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+             for part in range(count)]
+    said = [part.communicate()[0] for part in parts]
+    failed = [text for text, part in zip(said, parts) if part.returncode != 0]
+    print("\n".join(failed) + f"{len(names)} tests, {'FAILED' if failed else 'all passed'}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(in_parts()) if len(sys.argv) == 1 else unittest.main()
