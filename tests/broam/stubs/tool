@@ -6,6 +6,7 @@ Code does. Every call is a line of $STUB/calls.jsonl. Files in $STUB steer it:
                is carried out first for `8 lost`, and not for a bare code
   hidden       T3 Code shows no thread, as when it is still at work on the command
   hide-next    the same from the next `t3 thread list` on
+  t3-down      t3 reaches no server
   models.json  the models of each provider instance, and projects.json the projects
   notify-fails notify-send fails
 """
@@ -76,6 +77,8 @@ if name == "dagu":
         finish(1, f"Error: dag-run {run} already exists")
     save("runs.json", [*runs, run])
     finish()
+if name == "t3" and os.path.exists(f"{stub}/t3-down"):
+    finish(1, "connection refused")
 if name == "t3":
     what = " ".join(args[:2])
     if what == "thread list":

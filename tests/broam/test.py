@@ -772,6 +772,30 @@ class Callers(Case):
         self.assertEqual({one: value["messages"] for one, value in self.threads().items()}, {thread: 2})
         self.assertEqual(len({one["request-id"] for one in self.broam.asked()}), 2)
 
+    def test_triage_finds_the_thread_whose_turn_failed_by_its_id(self):
+        event = dict(EVENT_TYPE="dag.run.failed", DAG_NAME="nightly", DAG_RUN_ID="r1", ATTEMPT_ID="a1", STUB_TURN="failed")
+        for change, threads in (({"title": "Renamed"}, [2]), ({"settled": True}, [1, 1])):
+            with self.subTest(change):
+                self.triage("handle", 1_700_000_000, **event)
+                state = json.loads((self.dir / "t3code.json").read_text())
+                [thread] = state["threads"].values()
+                thread.update(change)
+                self.write("t3code.json", json.dumps(state))
+                self.triage("recover", 1_700_004_000)
+                self.assertEqual([one["messages"] for one in self.threads().values()], threads)
+                shutil.rmtree(self.dir / "triage")
+                (self.dir / "t3code.json").unlink()
+
+    def test_triage_waits_while_it_cannot_tell_what_became_of_the_failed_thread(self):
+        self.triage("handle", 1_700_000_000, EVENT_TYPE="dag.run.failed", DAG_NAME="nightly", DAG_RUN_ID="r1", ATTEMPT_ID="a1",
+                    STUB_TURN="failed")
+        self.write("t3-down", "")
+        self.triage("recover", 1_700_004_000)
+        (self.dir / "t3-down").unlink()
+        self.assertEqual([one["messages"] for one in self.threads().values()], [1])
+        self.triage("recover", 1_700_020_000)
+        self.assertEqual([one["messages"] for one in self.threads().values()], [2])
+
     def test_a_deadline_stands_still_while_a_start_may_wait(self):
         """As in dependency-updates and workspace-manager."""
         code = ("import sys, time; sys.path.insert(0, sys.argv[1]); import broam_client as b; b.fail_after(1, 'job')\n"

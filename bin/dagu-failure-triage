@@ -689,6 +689,16 @@ def launch_triage_thread(
 ) -> tuple[bool, dict[str, Any] | str]:
     prompt = build_triage_prompt(cfg, incident)
     per_call_timeout = max(1.0, t3_timeout)
+    # Another try is another request, so the thread is named by its ID: under its title alone it
+    # is not found once somebody renames it
+    failed_thread = str(incident.get("failed_thread_id") or "") if broam_client.has_broam() else ""
+    if failed_thread:
+        t_state, _ = check_t3_thread_state(failed_thread, str(cfg["t3_project"]), per_call_timeout)
+        if t_state == "closed":  # somebody is done with it, so this is a new launch
+            incident["request_id"], incident["failed_thread_id"] = new_request_id(), ""
+            failed_thread = ""
+        elif t_state != "open":
+            return (False, "T3 unreachable while checking the triage thread whose turn failed")
     cmd = [
         helper_path("t3-thread-start"),
         "--project",
@@ -710,6 +720,8 @@ def launch_triage_thread(
         "--request-id", str(incident.get("request_id") or incident["title"]),
         "--wait-limit", "0",
     ]
+    if failed_thread:
+        cmd.extend(["--thread-id", failed_thread, "--no-thread-id-fallback"])
     provider = str(cfg.get("t3_provider") or "")
     model = str(cfg.get("t3_model") or "")
     if provider:
@@ -746,7 +758,7 @@ def launch_triage_thread(
     if not isinstance(result, dict) or not result.get("threadId"):
         return (False, "t3-thread-start returned no threadId")
     if str(result.get("status") or "").lower() in {"failed", "error"}:
-        incident["request_id"] = new_request_id()  # to try the turn again is another request
+        incident["request_id"], incident["failed_thread_id"] = new_request_id(), str(result["threadId"])
         return (False, f"t3 thread initial turn failed (status={result.get('status')})")
     return (True, result)
 
@@ -940,7 +952,7 @@ def attempt_launch_for_incident(
         seq = int(incident.get("seq") or 0) + 1
         incident["seq"] = seq
         # One launch, however often it is tried. The number starts again when the state is lost
-        incident["request_id"] = new_request_id()
+        incident["request_id"], incident["failed_thread_id"] = new_request_id(), ""
         incident["title"] = (
             f"Dagu triage [{clean_inline(incident['workspace'], 40)}]: "
             f"{clean_inline(incident['dag'], 80)} #{seq}"
@@ -980,6 +992,7 @@ def attempt_launch_for_incident(
     assert isinstance(res, dict)
     incident["state"] = "open"
     incident["thread_id"] = str(res["threadId"])
+    incident["failed_thread_id"] = ""
     incident["thread_link"] = str(res.get("link") or "")
     incident["last_created_at"] = now
     incident["last_digest_at"] = now
