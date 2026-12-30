@@ -144,8 +144,11 @@ def thread_open(state):
         if len(found) > 1:
             raise Fail(f"{len(found)} threads titled {state['launch']!r}; settle the extra ones")
         if not found:
-            drop_thread(state)  # the launch never started one: start again
-            save(state)
+            # The launch never started one: start again. Through Broam it is the same launch
+            # again, which T3 Code runs once, also when its thread comes up later
+            if not broam_client.has_broam():
+                drop_thread(state)
+                save(state)
             return False
         state["thread"] = found[0]
         save(state)
@@ -185,7 +188,8 @@ def standard():
         out = git("rev-parse", "--verify", "main^{commit}")
         if out.returncode != 0:
             raise Fail(f"no main branch in the skills copy {skills()}: {out.stderr.strip()}")
-        target = out.stdout.strip()
+        again = state.get("launch")
+        target = state["target"] if again else out.stdout.strip()
         base = state.get("reconciled")
         if base and git("merge-base", "--is-ancestor", base, target).returncode != 0:
             log(f"reconciled commit {base[:12]} is not in main's history; reading the whole standard")
@@ -193,14 +197,14 @@ def standard():
         if base == target:
             print(f"reconciled with {target[:12]}, the current standard")
             return 0
-        if base and git("diff", "--quiet", base, target, "--", STANDARD).returncode == 0:
+        if base and not again and git("diff", "--quiet", base, target, "--", STANDARD).returncode == 0:
             state["reconciled"] = target
             save(state)
             print(f"the standard is unchanged since {base[:12]}; recorded {target[:12]}")
             return 0
         # Before a thread starts that could not commit. Who signed the token answers for the job, so its threads ask them
         operator = thread_bot("check")["SIGNED_BY"]
-        title = f"Workspace standard: {target[:7]} ({uuid.uuid4().hex[:6]})"
+        title = again or f"Workspace standard: {target[:7]} ({uuid.uuid4().hex[:6]})"
         # Recorded before the launch, so a launch whose answer is lost is found by its title
         state.update(launch=title, target=target, started=time.time())
         save(state)
