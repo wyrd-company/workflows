@@ -1,6 +1,6 @@
 # dependency-updates
 
-The shared `standard-dependency-updates` DAG and Trowel's `workflow_run.completed` events start a review thread for each Renovate pull request in the repositories listed in `dependency-updates.yml`, once its checks finish. Each repository's threads open in its own T3 project, titled `Renovate: <owner/repo>#<number> at <head> (<attempt>)`, one at a time, and the workflow registers `boblangley` as each thread's git operator.
+The shared `standard-dependency-updates` DAG and Trowel's `workflow_run.completed` events start a review thread for each Renovate pull request in the repositories listed in `dependency-updates.yml`, once its checks finish. Each repository's threads open in its own T3 project, titled `Renovate: <owner/repo>#<number> at <head> (<attempt>)`, one at a time; reviewers and fixers commit as their agents' bots via the workflow's Kynes token, and contact `boblangley` when a decision is needed.
 
 - How it works: `/workflows/main/README.md`, section Dependency updates
 - What the agents follow: `/workflows/main/skills/dependency-updates/SKILL.md`
