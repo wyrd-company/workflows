@@ -86,7 +86,7 @@ The DAG's other steps run without an admission, so put nothing before `start` th
 
 | What you see | What it is |
 | --- | --- |
-| `waits for its budget: …` | A decision, with the reason and the time. It goes on by itself |
+| `waits for its budget: …` | A decision, with the reason, and the time when that is known. It goes on by itself |
 | `Broam cannot be reached …, so this starts without it` | Broam was silent for five seconds twice, or for two minutes while the start waited. Its first model is used |
 | `starts without asking Broam: …` | The model is not known: the caller names none, and the project has no default. Broam's hook still decides the thread's turn when it begins |
 | `Broam refuses the start: …` | The request is wrong, such as a provider or a model that T3 Code does not have here. Nothing began. Correct the caller |

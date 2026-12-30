@@ -727,7 +727,7 @@ def launch_triage_thread(
         "--request-id", str(incident.get("request_id") or incident["title"]),
         "--wait-limit", "0",
     ]
-    if incident.get("failed_thread_id") and broam_client.has_broam():
+    if incident.get("failed_thread_id"):
         # Another try is another request, and under its title alone a renamed thread is not found
         cmd.extend(["--thread-id", str(incident["failed_thread_id"]), "--no-thread-id-fallback"])
     provider = str(cfg.get("t3_provider") or "")
@@ -766,7 +766,8 @@ def launch_triage_thread(
     if not isinstance(result, dict) or not result.get("threadId"):
         return (False, "t3-thread-start returned no threadId")
     if str(result.get("status") or "").lower() in {"failed", "error"}:
-        incident["request_id"], incident["failed_thread_id"] = new_request_id(), str(result["threadId"])
+        incident["request_id"] = new_request_id()
+        incident["failed_thread_id"] = str(result["threadId"]) if broam_client.has_broam() else ""
         return (False, f"t3 thread initial turn failed (status={result.get('status')})")
     return (True, result)
 
@@ -973,7 +974,7 @@ def attempt_launch_for_incident(
     incident["state"] = "pending"
     incident["defer_reason"] = ""
     is_over: bool | None = False
-    if incident.get("failed_thread_id") and broam_client.has_broam():
+    if incident.get("failed_thread_id"):
         is_over = is_thread_over(str(incident["failed_thread_id"]), max(1.0, budget.t3_timeout() / 2.0))
         if is_over:  # somebody is done with the thread whose turn failed, so this is a new launch
             incident["request_id"], incident["failed_thread_id"] = new_request_id(), ""

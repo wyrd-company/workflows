@@ -127,8 +127,8 @@ def printed(command: list[str], file: str, **more: str) -> str:
     return out.stdout
 
 
-def load() -> Broam | None:
-    """Broam as this workspace reaches it, or None when nothing gives its address."""
+def hook_settings() -> tuple[dict[str, Any], dict[str, str]]:
+    """The settings, and the file that each came from."""
     settings: dict[str, Any] = {}
     came_from: dict[str, str] = {}
     for path in hook_files():
@@ -136,6 +136,12 @@ def load() -> Broam | None:
             values = read_yaml(path)
             settings.update(values)
             came_from.update({name: path for name in values})
+    return settings, came_from
+
+
+def load() -> Broam | None:
+    """Broam as this workspace reaches it, or None when nothing gives its address."""
+    settings, came_from = hook_settings()
     if not settings.get("broam-url"):
         return None
     ca = settings.get("ca-file")
@@ -309,9 +315,10 @@ def when(time_in_utc: str) -> str:
 
 
 def has_broam() -> bool:
-    """Whether starts go through Broam here, also when they fail because its settings are wrong."""
+    """Whether starts go through Broam here, also when they fail because its settings are wrong.
+    It reads no token, which can take a while."""
     try:
-        return load() is not None
+        return bool(hook_settings()[0].get("broam-url"))
     except Misconfigured:
         return True
 

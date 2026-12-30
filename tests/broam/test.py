@@ -36,6 +36,7 @@ class StandIn:
     def __init__(self):
         self.calls, self.starts, self.answers, self.waits, self.pick = [], {}, [], 0, 0
         self.gates, self.labels, self.name = [], {}, {}  # `name`: what T3 Code calls a model
+        self.reopens = {"at": "2027-03-08T12:30:00Z", "about": True}
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -88,7 +89,7 @@ class StandIn:
         start["asked"] += 1
         about = {"start": name, "request-id": start["request-id"]}
         if start["asked"] <= self.waits:
-            return 200, {**about, "status": "waiting", "reasons": [REASON], "reopens": {"at": "2027-03-08T12:30:00Z", "about": True}}
+            return 200, {**about, "status": "waiting", "reasons": [REASON], "reopens": self.reopens}
         short, model = start["request-id"].replace("/", "_"), start["models"][self.pick]
         return 200, {**about, "status": "admitted", "dispatch": "caller", "owner": "storefront",
                      "budget": {"id": "storefront", "name": "Storefront"}, "model": {**model, "model": self.name.get(model["model"], model["model"])},
@@ -276,6 +277,14 @@ class Starts(Case):
         self.assertRegex(self.broam.asked("GET")[0], r"^/v1/starts/start-work-1\?wait=50$")
         self.assertIn("waits for its budget: Checkout has used its 40% of Claude's week. Free about 2027-03-08 12:30 UTC", self.said)
         self.assertEqual(self.said.count("waits for its budget"), 1)
+
+    def test_a_start_that_waits_for_no_known_time_says_only_why(self):
+        self.broam.waits, self.broam.reopens = 2, None
+        self.start("--wait-limit", "0", code=75)
+        self.assertIn("still waits for its budget: Checkout has used its 40% of Claude's week\n", self.said)
+        self.start()
+        self.assertIn("waits for its budget: Checkout has used its 40% of Claude's week\n", self.said)
+        self.assertEqual(len(self.threads()), 1)
 
     def test_a_start_that_broam_lost_while_it_waited_is_asked_for_again(self):
         self.broam.waits = 1
@@ -818,15 +827,23 @@ class Callers(Case):
         self.assertEqual([one["messages"] for one in self.threads().values()], [1, 1])
 
     def test_triage_leaves_time_for_its_alert(self):
-        self.triage("handle", 1_700_000_000, EVENT_TYPE="dag.run.failed", DAG_NAME="nightly", DAG_RUN_ID="r1", ATTEMPT_ID="a1",
-                    STUB_TURN="failed")
-        (self.dir / "calls.jsonl").unlink()
-        (self.dir / "triage/state.json").write_text((self.dir / "triage/state.json").read_text().replace('"last_alert_at"', '"was"'))
-        began = time.monotonic()
-        self.triage("handle", 1_700_010_000, 20, EVENT_TYPE="dag.run.failed", DAG_NAME="nightly", DAG_RUN_ID="r2", ATTEMPT_ID="a1",
-                    STUB_SLOW="3.7 30", STUB_ALERT="8")
-        self.assertLess(time.monotonic() - began, 22)
-        self.assertEqual(len(self.calls("ntfy")), 1)
+        """T3 Code is slow or the token is, T3 Code says nothing after that, and the alert takes a while."""
+        for limit, slow, token in ((20, "3.7 30", "true"), (25, "0 30", "sleep 6.2")):
+            with self.subTest(token):
+                self.triage("handle", 1_700_000_000, EVENT_TYPE="dag.run.failed", DAG_NAME="nightly", DAG_RUN_ID="r1", ATTEMPT_ID="a1",
+                            STUB_TURN="failed")
+                (self.dir / "calls.jsonl").unlink()
+                state = self.dir / "triage/state.json"
+                state.write_text(state.read_text().replace('"last_alert_at"', '"was"'))
+                self.write("hook.yml", f"broam-url: {self.broam.url}\ntoken: {{command: [sh, -c, '{token}; echo brm_test']}}\n")
+                began = time.monotonic()
+                self.triage("handle", 1_700_010_000, limit, EVENT_TYPE="dag.run.failed", DAG_NAME="nightly", DAG_RUN_ID="r2",
+                            ATTEMPT_ID="a1", STUB_SLOW=slow, STUB_ALERT="8")
+                self.assertLess(time.monotonic() - began, limit + 1)
+                self.assertEqual(len(self.calls("ntfy")), 1)
+                shutil.rmtree(self.dir / "triage")
+                for name in ("t3code.json", "slow-seen"):
+                    (self.dir / name).unlink()
 
     def test_a_deadline_stands_still_while_a_start_may_wait(self):
         """As in dependency-updates and workspace-manager."""
