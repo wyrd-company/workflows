@@ -180,10 +180,10 @@ def on_gate(event, config, broam):
     for key, gate in now.items():
         if config["gates"] != "all" and gate["budget"] not in config["gates"]:
             continue
-        if gate["state"] == known.get(key):
+        # One that nobody was told of yet has an event of its own, which can still be on its way
+        if gate["state"] == known.get(key) or key not in known and key != about:
             continue
-        if key in known or key == about:  # one that is seen for the first time is no news
-            tell_gate(gate)
+        tell_gate(gate)
         known[key] = gate["state"]
         save_told("gates", known)
 

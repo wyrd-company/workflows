@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import glob
 import hashlib
 import time
 import json
@@ -532,12 +533,17 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def title_lock(title: str):
+def title_lock(title: str, *, wait: bool = True):
+    """Raises BlockingIOError when another process has it and this one does not wait."""
     lock_dir = state_dir()
     os.makedirs(lock_dir, exist_ok=True)
     digest = hashlib.sha256(title.encode()).hexdigest()[:16]
     f = open(os.path.join(lock_dir, f"{digest}.lock"), "w")
-    fcntl.flock(f, fcntl.LOCK_EX)
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        f.close()
+        raise
     return f
 
 
@@ -622,13 +628,14 @@ def needs_t3c(env: dict[str, str], timeout: float) -> None:
                            f"and here is {'.'.join(map(str, version)) or 'none'}")
 
 
-class Begun:
-    """What was sent, or was about to be, for each request ID. Written before the command is
-    sent, so that a repeat after a lost answer sends the same one, whether or not Broam can be
-    reached by then. T3 Code runs a command ID once."""
+class Record:
+    """A file for each request ID that outlives the process."""
+
+    folder = ""
 
     def __init__(self, request_id: str) -> None:
-        self.path = os.path.join(state_dir(), "begun", hashlib.sha256(request_id.encode()).hexdigest() + ".json")
+        self.request_id = request_id
+        self.path = os.path.join(state_dir(), self.folder, hashlib.sha256(request_id.encode()).hexdigest() + ".json")
 
     def read(self) -> dict[str, Any] | None:
         try:
@@ -637,11 +644,11 @@ class Begun:
         except FileNotFoundError:
             return None
 
-    def write(self, begin: dict[str, Any]) -> None:
+    def write(self, value: dict[str, Any]) -> None:
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         tmp = f"{self.path}.{os.getpid()}"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(begin, f)
+            json.dump(value, f)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, self.path)
@@ -651,6 +658,24 @@ class Begun:
             os.remove(self.path)
         except FileNotFoundError:
             pass
+
+
+class Begun(Record):
+    """What was sent, or was about to be. Written before the command is sent, so that a repeat
+    after a lost answer sends the same one, whether or not Broam can be reached by then. T3 Code
+    runs a command ID once."""
+
+    folder = "begun"
+
+
+class Claimed(Record):
+    """The request for ready work of which nothing was sent yet. Broam keeps a launch for the
+    start that it admits, for as long as nobody withdraws it, and offers it to nobody else. So
+    this is written before Broam is asked, and is there until the command is on record or the
+    start is withdrawn. What a process leaves behind, whatever ended it, the next start here
+    gives back."""
+
+    folder = "claimed"
 
 
 class ThroughBroam:
@@ -665,12 +690,12 @@ class ThroughBroam:
     """
 
     def __init__(self, broam: Any, args: argparse.Namespace, prompt: str, env: dict[str, str],
-                 *, register: Any, refused_to: Any) -> None:
+                 *, register: Any, refused_to: Any, reuse: Any) -> None:
         self.broam, self.args, self.prompt, self.env = broam, args, prompt, env
-        self.register, self.refused_to = register, refused_to
+        self.register, self.refused_to, self.reuse = register, refused_to, reuse
         self.is_ready = bool(args.launch_id)
         self.request_id = args.launch_id or args.request_id or default_request_id(args, prompt)
-        self.begun = Begun(self.request_id)
+        self.begun, self.claimed = Begun(self.request_id), Claimed(self.request_id)
         self.projects: list[dict[str, Any]] | None = None
         # Whether T3 Code may have the command. From then on only the same one is sent, and
         # its start is not given back
@@ -767,10 +792,14 @@ class ThroughBroam:
         limit = self.args.wait_limit
         if limit is None and self.is_ready:
             limit = 600.0  # what was released for it is over by then, and is offered again
+        if self.is_ready:
+            self.claimed.write(request)
         try:
             start = self.broam.start(request, wait_limit=limit, say=self.say)
         except broam_client.Silent as exc:
             if self.is_ready:
+                if exc.never_arrived:
+                    self.claimed.drop()
                 raise NothingBegins(f"Broam cannot be reached ({exc}), and ready work begins only when it is admitted") from exc
             self.say(f"Broam cannot be reached ({exc}), so this starts without it")
             name = hashlib.sha256(request["request-id"].encode()).hexdigest()[:32]
@@ -778,26 +807,78 @@ class ThroughBroam:
                     "command-id": f"start-{name}-command", "message-id": f"start-{name}-message", **models[0]}
         except broam_client.StillWaiting as exc:
             if self.is_ready:
+                self.give_back()  # or it is admitted later, for nobody
                 raise NothingBegins(f"it still waits: {exc}") from exc
             raise
         except broam_client.Refused as exc:
+            self.claimed.drop()
             if self.is_ready and exc.code in {"launch-taken", "launch-over"}:
                 raise NothingBegins(str(exc)) from exc
             raise RuntimeError(f"Broam refuses the start: {exc}") from exc
         chosen = {"provider": start["model"]["provider-instance"], "model": start["model"]["model"], "options": []}
         return {**{name: start[name] for name in ("start", "thread-id", "command-id", "message-id")}, **chosen,
-                "budget": (start.get("budget") or {}).get("name")}
+                "budget": (start.get("budget") or {}).get("name"), "request": dict(request)}
 
     def withdraw(self, begin: dict[str, Any]) -> bool:
         """Gives the start back, for good. False when its run has begun after all."""
+        if self.is_ready:
+            self.claimed.write(begin["request"])
+            self.begun.drop()
+            return self.give_back()
         self.begun.drop()
         if begin["start"] is None:
             return True
         try:
             return self.broam.withdraw(begin["start"])
         except (broam_client.Silent, broam_client.Refused) as exc:
-            self.say(f"the start {begin['start']} was not withdrawn: {exc}")
+            self.say(f"the start {begin['start']} was not withdrawn: {exc}")  # it ends by itself
             return True
+
+    def give_back(self) -> bool:
+        """Withdraws what is claimed, for as long as a start is patient with Broam. After that
+        the next start here does it. False when its run has begun after all."""
+        until = time.monotonic() + float(broam_client.env("T3_THREAD_START_GIVE_BACK", "120"))
+        pause = 1.0
+        while True:
+            try:
+                return self.settle(self.claimed)
+            except broam_client.Silent as exc:
+                if time.monotonic() + pause > until:
+                    self.say(f"this ready work is still claimed, and the next start here gives it back: {exc}")
+                    return True
+            time.sleep(pause)
+            pause = min(pause * 2, 15.0)
+
+    def settle(self, claimed: Claimed) -> bool:
+        """Withdraws one start that nobody will begin. False when its run has begun after all.
+        Raises Silent, and then it is still claimed."""
+        try:
+            # The same request is the same start, also when the first answer never came
+            start = broam_client.checked(self.broam.call("POST", "/v1/starts", claimed.read()))
+            is_free = self.broam.withdraw(start["start"])
+        except broam_client.Refused:  # the launch is over, or another workspace has it
+            is_free = True
+        if is_free:  # a command that is on record beside it was never sent
+            Begun(claimed.request_id).drop()
+        claimed.drop()
+        return is_free
+
+    def settle_others(self) -> None:
+        """Gives back what processes left behind that were ended, or that Broam did not answer."""
+        folder = os.path.dirname(self.claimed.path)
+        for path in glob.glob(os.path.join(glob.escape(folder), "*.json")):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    left = Claimed(json.load(f)["launch-id"])
+                if left.path == self.claimed.path:
+                    continue
+                with title_lock(f"request {left.request_id}", wait=False):
+                    if left.read() is not None:
+                        self.settle(left)
+            except (BlockingIOError, FileNotFoundError):  # its process is still at work, or just done
+                continue
+            except broam_client.Silent:
+                return
 
     # -- The command ---------------------------------------------------------------------
 
@@ -821,7 +902,11 @@ class ThroughBroam:
             if attempt:
                 time.sleep(2)
             before, self.in_doubt = self.in_doubt, True
-            code, _, said = t3c(command, env=self.env, timeout=self.args.timeout, stdin_text=text)
+            try:
+                code, _, said = t3c(command, env=self.env, timeout=self.args.timeout, stdin_text=text)
+            except RuntimeError:  # it did not even start
+                self.in_doubt = before
+                raise
             if code == 0:
                 return "begun"
             if code == T3C_REFUSED:
@@ -873,7 +958,9 @@ class ThroughBroam:
         # Also when T3 Code does not show the thread, and Broam is back or the caller lists other
         # models by now: the command can be on its way, and with other IDs it would begin twice
         self.in_doubt = True
-        if self.args.retry_failed_turn:
+        # A turn that failed is only tried again after a call that said so, and not in place of
+        # the answer that was lost
+        if self.args.retry_failed_turn and "told" in begin:
             shown = show_thread(begin["thread-id"], env=self.env, timeout=self.args.timeout)
             if shown and failed(shown):
                 return None
@@ -899,17 +986,23 @@ class ThroughBroam:
         return None, ""
 
     def run(self) -> int | None:
-        """The exit code, or None when this call begins no run or cannot be asked for, and
-        goes on as in a workspace without Broam."""
+        """The exit code, or None when this start cannot be asked for, and goes on as in a
+        workspace without Broam."""
         needs_t3c(self.env, self.args.timeout)
         # Two runs for one launch have titles of their own, and so not one lock
         held = title_lock(f"request {self.request_id}")  # noqa: F841, released when the process exits
+        self.settle_others()
+        if self.claimed.read() is not None:  # an earlier call gave up before it sent anything
+            try:
+                self.settle(self.claimed)
+            except broam_client.Silent as exc:
+                raise NothingBegins(f"Broam cannot be reached ({exc}), and it has yet to take back an earlier start of this work") from exc
         code = self.repeated()
         while code is None:
             thread, found_by = self.existing()
             retries = bool(thread and self.args.retry_failed_turn and failed(thread))
             if thread and not (retries or self.args.send_if_exists or self.args.send_message_if_exists):
-                return None
+                return self.reuse(thread, found_by)  # and no run begins
             try:
                 code = self.begin(thread, found_by, retries)
             except ThreadChanged:
@@ -974,6 +1067,7 @@ class ThroughBroam:
             if not is_thread_open(now) or (retries and not failed(now)):
                 raise ThreadChanged
         self.begun.write(begin)
+        self.claimed.drop()
         return self.deliver(begin, self.prompt if begin["whole-prompt"] else self.args.send_if_exists)
 
 
@@ -1092,7 +1186,7 @@ def main(argv: list[str]) -> int:
         emit_nothing(args.as_json)
         return 0
     if broam is not None:
-        through = ThroughBroam(broam, args, prompt, env, register=register, refused_to=refused_to)
+        through = ThroughBroam(broam, args, prompt, env, register=register, refused_to=refused_to, reuse=handle_reused)
         try:
             code = through.run()
         except NothingBegins as exc:

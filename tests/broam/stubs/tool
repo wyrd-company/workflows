@@ -5,6 +5,7 @@ Code does. Every call is a line of $STUB/calls.jsonl. Files in $STUB steer it:
   t3c-codes    exit codes for the next `t3c thread start` calls, one on each line. The command
                is carried out first for `8 lost`, and not for a bare code
   hidden       T3 Code shows no thread, as when it is still at work on the command
+  hide-next    the same from the next `t3 thread list` on
   models.json  the models of each provider instance, and projects.json the projects
   notify-fails notify-send fails
 """
@@ -79,6 +80,8 @@ if name == "t3":
     what = " ".join(args[:2])
     if what == "thread list":
         print(json.dumps(list(shown.values())))
+        if os.path.exists(f"{stub}/hide-next"):
+            os.rename(f"{stub}/hide-next", f"{stub}/hidden")
         finish()
     if what == "thread show":
         finish(thread=shown[args[2]]) if args[2] in shown else finish(1, "is no longer available")

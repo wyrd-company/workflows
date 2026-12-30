@@ -20,6 +20,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import ssl
 import subprocess
 import sys
@@ -39,6 +40,8 @@ class Misconfigured(Exception):
 
 class Silent(Exception):
     """Broam gave no answer: none at all, a status from 500 up, or one that is not its own."""
+
+    never_arrived = False  # whether it is sure that no request reached Broam
 
 
 class Refused(Exception):
@@ -190,7 +193,9 @@ class Broam:
         if not got:
             raise Silent(f"no answer within {timeout:g} seconds")
         if isinstance(got[0], Exception):
-            raise Silent(str(got[0]) or type(got[0]).__name__)
+            silent = Silent(str(got[0]) or type(got[0]).__name__)
+            silent.never_arrived = isinstance(got[0], (ConnectionRefusedError, socket.gaierror))
+            raise silent
         status, raw = got[0]
         if status == 204:
             return None
@@ -246,10 +251,12 @@ class Broam:
         return answer
 
     def _ask(self, request: dict[str, Any]) -> dict[str, Any]:
+        never_arrived = True
         for last in (False, True):
             try:
                 return checked(self.call("POST", "/v1/starts", request))
-            except Silent:
+            except Silent as exc:
+                exc.never_arrived = never_arrived = never_arrived and exc.never_arrived
                 if last:
                     raise
         raise AssertionError
@@ -299,6 +306,14 @@ def waiting_words(answer: dict[str, Any]) -> str:
 def when(time_in_utc: str) -> str:
     """`2027-03-10T09:00:00Z` as `2027-03-10 09:00 UTC`."""
     return f"{time_in_utc[:16].replace('T', ' ')} UTC"
+
+
+def has_broam() -> bool:
+    """Whether starts go through Broam here, also when they fail because its settings are wrong."""
+    try:
+        return load() is not None
+    except Misconfigured:
+        return True
 
 
 def workflows_config() -> tuple[str, dict[str, Any]]:

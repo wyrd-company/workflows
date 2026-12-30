@@ -39,7 +39,7 @@ The names are those of the command. The sub-DAG has the same as params: `WORKFLO
 - **`--also provider/model,option=value`** for each other model that may do the work, in your order. Name another provider's only when the thread may also move there later, because Broam moves a thread that is held to a provider that its start listed.
 - **`--work-type`** for what the work is, such as `review`. Without it, it is what Broam has an existing thread down for, and otherwise the workflow's name.
 - **`--owner`** only when the work is for another product or epic than its thread or project, or for `unassigned`. A new thread keeps it as its own then, and no longer follows its project.
-- **`--request-id`** when a repeat of the work would not be the same Dagu run. A repeat with the same ID joins the first run and begins nothing. When nobody knows whether the first command arrived, it sends that same command again, with its model, also when Broam is back or the call lists other models by now. The default is this Dagu run's ID, which `dagu retry` keeps.
+- **`--request-id`** when a repeat of the work would not be the same Dagu run. A repeat with the same ID joins the first run and begins nothing, so a script that starts threads keeps the ID until it knows the thread. When nobody knows whether the first command arrived, it sends that same command again, with its model, also when Broam is back or the call lists other models by now. The default is this Dagu run's ID, which `dagu retry` keeps.
 - **`--wait-limit`** for a caller that cannot wait. It exits 75, and the same request ID keeps the place in the line when it asks again within ten minutes.
 
 A start can wait for days. Give the calling DAG a `timeout_sec` that allows for that, and bound its other steps by themselves. A script that starts threads uses `fail_after` and `no_deadline` of `broam_client.py`.
@@ -92,9 +92,10 @@ The DAG's other steps run without an admission, so put nothing before `start` th
 | `Broam refuses the start: …` | The request is wrong, such as a provider or a model that T3 Code does not have here. Nothing began. Correct the caller |
 | `the start was admitted for …, which this call does not list …` | An earlier call with this request ID listed other models. That start is given back, and this call's models are asked for |
 | `nothing begins: …` | Ready work that was not admitted. Broam offers it again |
+| `this ready work is still claimed …` | It was given up, and Broam did not answer to take it back. The next start in this workspace gives it back, whatever it is for |
 | `… joins the run if it began` | T3 Code gave no clear answer. Retry the Dagu run, or repeat the call with the request ID that it names |
 | Exit 75 | The start still waits after `--wait-limit` |
 
-What a start sent, or was about to send, is in `~/.local/state/t3-thread-start/begun/`, a file for each request ID. What people were told is in `~/.local/state/broam-events/`. A held reset is told once for each event ID, for ever. Deleting `resets.json` tells people again.
+What a start sent, or was about to send, is in `~/.local/state/t3-thread-start/begun/`, a file for each request ID. Ready work that was asked for and not sent is in `claimed/` beside it, until it is sent or given back. What people were told is in `~/.local/state/broam-events/`. A held reset is told once for each event ID, for ever. Deleting `resets.json` tells people again.
 
 Test: `tests/broam/test.py`, with stand-ins for Broam, T3 Code and Dagu.

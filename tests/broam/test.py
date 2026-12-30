@@ -243,7 +243,7 @@ class Starts(Case):
                 [sent] = self.calls("t3c", "thread", "start")
                 self.assertEqual(flag(sent, "--provider"), "codex")
                 self.assertEqual(self.broam.asked("DELETE"), [f"/v1/starts/start-{name}"])
-                first, second = self.broam.asked()
+                first, *_, second = self.broam.asked()
                 self.assertRegex(second["request-id"], f"^{name}/[0-9a-f]{{16}}$")
                 self.assertEqual(second, {**first, "request-id": second["request-id"]})
                 self.broam.calls.clear()
@@ -441,6 +441,17 @@ class Starts(Case):
         self.start("--send-message-if-exists", code=1)
         self.assertEqual((self.broam.starts, len(self.broam.asked("DELETE"))), ({}, 1))
 
+    def test_a_failed_turn_is_not_sent_again_in_place_of_a_lost_answer(self):
+        self.write("t3c-codes", "8 lost\n8 lost\n8 lost\n")
+        self.start("--retry-failed-turn", code=1)
+        state = json.loads((self.dir / "t3code.json").read_text())
+        state["threads"]["broam-work-1"]["status"] = "failed"
+        self.write("t3code.json", json.dumps(state))
+        self.assertEqual(self.start("--retry-failed-turn")["THREAD_ID"], "broam-work-1")
+        self.assertEqual(self.threads()["broam-work-1"]["messages"], 1)
+        self.start("--retry-failed-turn")  # and now that a call has said so
+        self.assertEqual(self.threads()["broam-work-1"]["messages"], 2)
+
     def test_a_failed_turn_is_sent_again_once(self):
         self.has_thread("thread-1", status="failed")
         self.start("--retry-failed-turn")
@@ -489,11 +500,93 @@ class Starts(Case):
         admit = self.broam.start
 
         def unwritable(name, start):
-            (state / "begun").mkdir(mode=0o500)
+            (state / "begun").mkdir(mode=0o500, exist_ok=True)
             return admit(name, start)
         self.broam.start = unwritable
         self.ready("--no-reuse-by-title", code=1)
         self.assertEqual((self.broam.starts, len(self.broam.asked("DELETE")), self.calls("t3c", "thread", "start")), ({}, 1, []))
+
+    def test_ready_work_that_finds_a_thread_starts_no_other(self):
+        """The thread is gone from the list by the time that it could be looked for again."""
+        self.has_thread("thread-1")
+        self.write("hide-next", "")
+        out = self.ready()
+        self.assertEqual((out["THREAD_ID"], out["CREATED"]), ("thread-1", "false"))
+        self.assertEqual((self.broam.calls, self.calls("t3", "thread", "start")), ([], []))
+
+    CLAIMED = ".local/state/t3-thread-start/claimed"
+
+    def no_delete(self, times):
+        """Broam answers so many withdrawals with 503."""
+        of, left = self.broam.of, [None] * times
+        self.broam.of = lambda method, path, body: (503, left.pop()) if method == "DELETE" and left else of(method, path, body)
+
+    def test_ready_work_is_given_back_when_t3c_does_not_even_start(self):
+        admit = self.broam.start
+
+        def without_t3c(name, start):
+            (self.dir / "bin/t3c").unlink(missing_ok=True)
+            return admit(name, start)
+        self.broam.start = without_t3c
+        self.ready(code=1, env={"PATH": f"{self.dir}/bin:{ROOT}/bin:/usr/bin:/bin"})
+        self.assertIn("t3c does not start", self.said)
+        self.assertEqual(self.broam.starts, {})
+
+    def test_ready_work_is_given_back_once_broam_takes_it(self):
+        self.write("t3c-codes", "10\n")
+        self.no_delete(1)
+        self.ready(code=1)
+        self.assertEqual((self.broam.starts, len(self.broam.asked("DELETE")), list((self.dir / self.CLAIMED).iterdir())), ({}, 2, []))
+
+    def test_the_next_start_gives_back_what_an_earlier_one_could_not(self):
+        self.write("t3c-codes", "10\n")
+        self.no_delete(2)
+        self.ready(code=1, env={"T3_THREAD_START_GIVE_BACK": "0"})
+        self.assertIn("the next start here gives it back", self.said)
+        self.assertEqual(self.ready(), self.NOTHING)  # not before Broam has taken it back
+        self.start("--no-reuse-by-title")
+        self.assertEqual((list(self.broam.starts), list((self.dir / self.CLAIMED).iterdir())), (["start-work-1"], []))
+        self.assertEqual(self.ready("--no-reuse-by-title")["CREATED"], "true")
+
+    def test_ready_work_that_stops_waiting_is_given_back(self):
+        self.broam.waits = 99
+        self.assertEqual(self.ready("--wait-limit", "0"), self.NOTHING)
+        self.assertEqual(self.broam.starts, {})
+
+    def test_ready_work_whose_process_was_ended_is_given_back_by_the_next_start(self):
+        self.broam.waits = 1
+        asked, let_go = threading.Event(), threading.Event()
+        answer = self.broam.start
+
+        def slow(name, start):
+            if start["asked"] == 1 and start.get("launch-id"):
+                asked.set()
+                let_go.wait(20)
+            return answer(name, start)
+        self.broam.start = slow
+        waiting = subprocess.Popen(["t3-thread-start", "--project", str(self.dir), "--title", "Ready", *self.MODEL, "--launch-id", "launch-1",
+                                    "--message", "Do it."], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(waiting.wait)
+        self.addCleanup(waiting.kill)
+        self.assertTrue(asked.wait(10))
+        self.broam.waits = 0
+        self.start()  # its process is still at work, so this leaves it alone
+        self.assertIn("start-launch-1", self.broam.starts)
+        waiting.kill()
+        waiting.wait()
+        let_go.set()
+        self.start("--no-reuse-by-title", request="work-2")
+        self.assertEqual(list(self.broam.starts), ["start-work-1", "start-work-2"])
+
+    def test_a_command_on_record_that_was_not_sent_goes_with_its_claim(self):
+        """The process ended between the two."""
+        self.write("t3c-codes", "8\n8\n8\n")
+        self.ready("--no-reuse-by-title", code=1)
+        [begun] = (self.dir / ".local/state/t3-thread-start/begun").iterdir()
+        (self.dir / self.CLAIMED).mkdir(exist_ok=True)
+        (self.dir / self.CLAIMED / begun.name).write_text(json.dumps(json.loads(begun.read_text())["request"]))
+        self.start("--no-reuse-by-title")
+        self.assertEqual((list(self.broam.starts), begun.exists()), (["start-work-1"], False))
 
     def test_ready_work_begins_nothing_without_an_admission(self):
         waiting = self.broam.start("s", dict(models=[CODEX], asked=-9) | {"request-id": "r"})
@@ -518,7 +611,7 @@ class Starts(Case):
     def test_ready_work_whose_ids_are_refused_keeps_its_launch_id(self):
         self.write("t3c-codes", "11\n")
         self.assertEqual(self.ready()["THREAD_ID"], "broam-launch-41b7-2")
-        self.assertEqual([(one["request-id"], one["launch-id"]) for one in self.broam.asked()],
+        self.assertEqual(list(dict.fromkeys((one["request-id"], one["launch-id"]) for one in self.broam.asked())),
                          [("launch-41b7", "launch-41b7"), ("launch-41b7-2", "launch-41b7")])
         self.assertEqual(self.broam.asked("DELETE"), ["/v1/starts/start-launch-41b7"])
 
@@ -733,6 +826,18 @@ class Events(Case):
         self.handle(self.gate("opened", OPEN, "event-2"))
         self.assertEqual(self.told(), ["Budget storefront is closed on claude/7d", "Budget storefront is open on claude/7d"])
         self.assertIn("It opens 2027-03-10 09:00 UTC", flag(self.calls("notify-send")[0], "--message"))
+
+    def test_two_gates_that_change_together_are_both_told(self):
+        """Each event finds the other's gate changed as well."""
+        for config, told in (("gates: [storefront]\n", 1), ("gates: all\n", 3)):
+            self.write("broam.yml", config)
+            first = dict(GATE, budget="docs-site")
+            self.broam.gates = [first, GATE]
+            self.handle(self.gate("closed", first))
+            self.handle(self.gate("closed", GATE, "event-2"))
+            self.assertEqual(len(self.told()), told)
+            (self.dir / ".local/state/broam-events/gates.json").unlink()
+        self.assertEqual(set(self.told()), {"Budget storefront is closed on claude/7d", "Budget docs-site is closed on claude/7d"})
 
     def test_only_the_gates_that_were_asked_for(self):
         other = dict(GATE, budget="docs-site")
