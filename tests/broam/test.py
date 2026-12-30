@@ -110,7 +110,7 @@ class Case(unittest.TestCase):
         self.broam = StandIn()
         self.addCleanup(self.broam.stop)
         (self.dir / "bin").mkdir()
-        for name in ("t3", "t3c", "dagu", "notify-send"):
+        for name in ("t3", "t3c", "dagu", "notify-send", "ntfy"):  # bin/notify-send calls ntfy, which would publish
             (self.dir / "bin" / name).symlink_to(ROOT / "tests/broam/stubs/tool")
         self.write("hook.yml", f"broam-url: {self.broam.url}\ntoken: {{value: brm_test}}\n")
         self.write("broam.yml", "")
@@ -719,17 +719,16 @@ class Tokens(Case):
 class Callers(Case):
     """The scripts that start threads themselves."""
 
-    def triage(self, command, now, **event):
+    def triage(self, command, now, limit=25, **event):
         self.write("triage.json", json.dumps({
             "enabled": True, "workspace": "build-box", "t3_project": str(self.dir), "t3_provider": "codex", "t3_model": "gpt-6.2-sol",
-            "t3_options": [], "state_dir": str(self.dir / "triage"), "command_timeout_sec": 25, "dagu_log_roots": [str(self.dir)],
+            "t3_options": [], "state_dir": str(self.dir / "triage"), "command_timeout_sec": limit, "dagu_log_roots": [str(self.dir)],
             "dagu_data_dir": str(self.dir), "recovery_backoff_base_sec": 3600}))
         out = self.run_tool("dagu-failure-triage", command, "--config", str(self.dir / "triage.json"),
                             env={"DAGU_TRIAGE_NOW": str(now), "NTFY_TOPIC": "topic", **event})
         self.assertEqual(out.returncode, 0, out.stderr)
 
     def test_triage_queues_what_has_to_wait_and_asks_for_the_same_start_again(self):
-        (self.dir / "bin/ntfy").symlink_to(ROOT / "tests/broam/stubs/tool")
         self.broam.waits = 2
         self.triage("handle", 1_700_000_000, EVENT_TYPE="dag.run.failed", DAG_NAME="nightly", DAG_RUN_ID="r1", ATTEMPT_ID="a1")
         self.assertEqual(self.threads(), {})
@@ -746,7 +745,6 @@ class Callers(Case):
                          (1, "dagu-failure-triage", "failure-triage"))
 
     def test_triage_renews_every_launch_that_waits_and_still_tells_of_an_outage(self):
-        (self.dir / "bin/ntfy").symlink_to(ROOT / "tests/broam/stubs/tool")
         self.broam.waits = 99
         dags = [f"nightly-{n}" for n in range(7)]  # more than the threads that triage starts in an hour
         for n, dag in enumerate(dags):
@@ -789,12 +787,46 @@ class Callers(Case):
     def test_triage_waits_while_it_cannot_tell_what_became_of_the_failed_thread(self):
         self.triage("handle", 1_700_000_000, EVENT_TYPE="dag.run.failed", DAG_NAME="nightly", DAG_RUN_ID="r1", ATTEMPT_ID="a1",
                     STUB_TURN="failed")
-        self.write("t3-down", "")
-        self.triage("recover", 1_700_004_000)
-        (self.dir / "t3-down").unlink()
-        self.assertEqual([one["messages"] for one in self.threads().values()], [1])
-        self.triage("recover", 1_700_020_000)
+        for n, down in enumerate(("t3-down", "show-fails"), 1):  # the second with a list that does not have it either
+            self.write(down, "")
+            self.triage("recover", 1_700_000_000 + 10_000 * n)
+            (self.dir / down).unlink()
+            self.assertEqual([one["messages"] for one in self.threads().values()], [1])
+        self.triage("recover", 1_700_040_000)
         self.assertEqual([one["messages"] for one in self.threads().values()], [2])
+
+    def test_triage_that_is_ended_while_it_replaces_a_thread_replaces_it_once(self):
+        self.triage("handle", 1_700_000_000, EVENT_TYPE="dag.run.failed", DAG_NAME="nightly", DAG_RUN_ID="r1", ATTEMPT_ID="a1",
+                    STUB_TURN="failed")
+        code = json.loads((self.dir / "t3code.json").read_text())
+        [failed] = code["threads"].values()
+        failed["settled"] = True
+        self.write("t3code.json", json.dumps(code))
+        # Ended once T3 Code has the replacement, so the state is what was saved before that
+        saved = self.dir / "triage/state.json"
+        self.write("kill-parents", "")
+        self.run_tool("dagu-failure-triage", "recover", "--config", str(self.dir / "triage.json"),
+                      env={"DAGU_TRIAGE_NOW": "1700010000", "NTFY_TOPIC": "topic"})
+        self.assertFalse((self.dir / "kill-parents").exists())
+        [incident] = json.loads(saved.read_text())["incidents"].values()
+        self.assertEqual((incident["failed_thread_id"], incident["state"]), ("", "pending"))
+        code = json.loads((self.dir / "t3code.json").read_text())
+        self.assertEqual(len(code["threads"]), 2)
+        list(code["threads"].values())[1]["title"] = "Renamed"
+        self.write("t3code.json", json.dumps(code))
+        self.triage("recover", 1_700_020_000)
+        self.assertEqual([one["messages"] for one in self.threads().values()], [1, 1])
+
+    def test_triage_leaves_time_for_its_alert(self):
+        self.triage("handle", 1_700_000_000, EVENT_TYPE="dag.run.failed", DAG_NAME="nightly", DAG_RUN_ID="r1", ATTEMPT_ID="a1",
+                    STUB_TURN="failed")
+        (self.dir / "calls.jsonl").unlink()
+        (self.dir / "triage/state.json").write_text((self.dir / "triage/state.json").read_text().replace('"last_alert_at"', '"was"'))
+        began = time.monotonic()
+        self.triage("handle", 1_700_010_000, 20, EVENT_TYPE="dag.run.failed", DAG_NAME="nightly", DAG_RUN_ID="r2", ATTEMPT_ID="a1",
+                    STUB_SLOW="3.7 30", STUB_ALERT="8")
+        self.assertLess(time.monotonic() - began, 22)
+        self.assertEqual(len(self.calls("ntfy")), 1)
 
     def test_a_deadline_stands_still_while_a_start_may_wait(self):
         """As in dependency-updates and workspace-manager."""

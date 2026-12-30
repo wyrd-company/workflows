@@ -671,6 +671,7 @@ def build_triage_prompt(cfg: dict[str, Any], incident: dict[str, Any]) -> str:
     )
 
 
+GONE = "is no longer available"  # what `t3 thread show` says of a thread T3 does not have
 WAITS_FOR_BUDGET = 75  # t3-thread-start's exit code
 # Shorter than the ten minutes for which Broam keeps a start's place in the line
 WAITS_RETRY_SEC = 240.0
@@ -684,21 +685,27 @@ class WaitsForBudget(Exception):
     """T3 Code works, and Broam has the launch wait."""
 
 
+def is_thread_over(thread_id: str, timeout: float) -> bool | None:
+    """Whether T3 Code itself says that the thread is settled, archived or gone. None when it does
+    not say, and then the thread can still be open."""
+    try:
+        out = subprocess.run(["t3", "thread", "show", thread_id, "--messages", "0", "--json"], text=True,
+                             capture_output=True, env=sanitized_t3_env(), timeout=timeout, check=False)
+        if out.returncode != 0:
+            return True if GONE in out.stdout + out.stderr else None
+        data = json.loads(out.stdout)
+        thread = data.get("thread", data)
+        return bool(thread.get("settled") or thread.get("archived") or thread.get("archivedAt")
+                    or str(thread.get("status") or "").lower() in {"archived", "deleted"})
+    except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
+        return None
+
+
 def launch_triage_thread(
     cfg: dict[str, Any], incident: dict[str, Any], t3_timeout: float, patience: float
 ) -> tuple[bool, dict[str, Any] | str]:
     prompt = build_triage_prompt(cfg, incident)
     per_call_timeout = max(1.0, t3_timeout)
-    # Another try is another request, so the thread is named by its ID: under its title alone it
-    # is not found once somebody renames it
-    failed_thread = str(incident.get("failed_thread_id") or "") if broam_client.has_broam() else ""
-    if failed_thread:
-        t_state, _ = check_t3_thread_state(failed_thread, str(cfg["t3_project"]), per_call_timeout)
-        if t_state == "closed":  # somebody is done with it, so this is a new launch
-            incident["request_id"], incident["failed_thread_id"] = new_request_id(), ""
-            failed_thread = ""
-        elif t_state != "open":
-            return (False, "T3 unreachable while checking the triage thread whose turn failed")
     cmd = [
         helper_path("t3-thread-start"),
         "--project",
@@ -720,8 +727,9 @@ def launch_triage_thread(
         "--request-id", str(incident.get("request_id") or incident["title"]),
         "--wait-limit", "0",
     ]
-    if failed_thread:
-        cmd.extend(["--thread-id", failed_thread, "--no-thread-id-fallback"])
+    if incident.get("failed_thread_id") and broam_client.has_broam():
+        # Another try is another request, and under its title alone a renamed thread is not found
+        cmd.extend(["--thread-id", str(incident["failed_thread_id"]), "--no-thread-id-fallback"])
     provider = str(cfg.get("t3_provider") or "")
     model = str(cfg.get("t3_model") or "")
     if provider:
@@ -964,10 +972,16 @@ def attempt_launch_for_incident(
         incident["budget_recorded"] = True
     incident["state"] = "pending"
     incident["defer_reason"] = ""
+    is_over: bool | None = False
+    if incident.get("failed_thread_id") and broam_client.has_broam():
+        is_over = is_thread_over(str(incident["failed_thread_id"]), max(1.0, budget.t3_timeout() / 2.0))
+        if is_over:  # somebody is done with the thread whose turn failed, so this is a new launch
+            incident["request_id"], incident["failed_thread_id"] = new_request_id(), ""
     save_state_atomic(state_file, state)
 
     try:
-        ok, res = launch_triage_thread(cfg, incident, budget.t3_timeout(), budget.patience)
+        ok, res = ((False, "T3 Code does not say whether the triage thread whose turn failed is still open") if is_over is None
+                   else launch_triage_thread(cfg, incident, budget.t3_timeout(), budget.patience))
     except WaitsForBudget as exc:
         if not has_active_reservation:  # nothing was created, so others may use the slot
             state["thread_creations"].remove(now)
@@ -1460,7 +1474,7 @@ def cmd_recover(cfg: dict[str, Any]) -> int:
             # asked for again, or it loses its place
             budget = DeadlineBudget(100.0)
             budget.patience = 45.0
-            one_launch = 10.0 + budget.patience + budget.fallback_reserve_sec
+            one_launch = 15.0 + budget.patience + budget.fallback_reserve_sec
     except broam_client.Misconfigured:
         pass  # the start says so
     now = now_ts()

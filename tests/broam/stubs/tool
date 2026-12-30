@@ -7,13 +7,19 @@ Code does. Every call is a line of $STUB/calls.jsonl. Files in $STUB steer it:
   hidden       T3 Code shows no thread, as when it is still at work on the command
   hide-next    the same from the next `t3 thread list` on
   t3-down      t3 reaches no server
+  show-fails   `t3 thread show` fails, and `t3 thread list` has no thread
+  kill-parents once a thread was begun, the callers are killed as far as the test itself
+In the environment, STUB_SLOW has the seconds that the first `t3 thread show` and any later call of
+t3 take, and STUB_ALERT those of ntfy.
   models.json  the models of each provider instance, and projects.json the projects
   notify-fails notify-send fails
 """
 import fcntl
 import json
 import os
+import signal
 import sys
+import time
 
 stub, name, args = os.environ["STUB"], os.path.basename(sys.argv[0]), sys.argv[1:]
 stdin = sys.stdin.read() if "-" in args or "--params-stdin" in args else ""
@@ -68,6 +74,7 @@ def message(thread):
 shown = {} if os.path.exists(f"{stub}/hidden") else threads
 
 if name == "ntfy":
+    time.sleep(float(os.environ.get("STUB_ALERT", "0")))
     finish()
 if name == "notify-send":
     finish(1 if os.path.exists(f"{stub}/notify-fails") else 0)
@@ -77,6 +84,16 @@ if name == "dagu":
         finish(1, f"Error: dag-run {run} already exists")
     save("runs.json", [*runs, run])
     finish()
+if name == "t3" and os.path.exists(f"{stub}/show-fails"):
+    if args[:2] == ["thread", "show"]:
+        finish(1, "connection reset")
+    shown = {}
+if name == "t3" and os.environ.get("STUB_SLOW"):
+    first, later = map(float, os.environ["STUB_SLOW"].split())
+    fcntl.flock(lock, fcntl.LOCK_UN)
+    seen = os.path.exists(f"{stub}/slow-seen")
+    open(f"{stub}/slow-seen", "w").close()
+    time.sleep(later if seen else first)
 if name == "t3" and os.path.exists(f"{stub}/t3-down"):
     finish(1, "connection refused")
 if name == "t3":
@@ -124,6 +141,14 @@ if code == "0" or lost:
         message(thread)
         state["commands"][command] = thread
         save("t3code.json", state)
+    if os.path.exists(f"{stub}/kill-parents"):
+        os.remove(f"{stub}/kill-parents")
+        starter = os.getppid()
+        with open(f"/proc/{starter}/stat") as f:
+            triage = int(f.read().rpartition(")")[2].split()[1])
+        for one in (triage, starter):
+            os.kill(one, signal.SIGKILL)
+        finish(1)
     if code == "0":
         finish(data={"threadId": state["commands"][command], "runId": "run"}, exitCode=0)
 finish(int(code), "connection lost" if lost else f"stub exit {code}")
