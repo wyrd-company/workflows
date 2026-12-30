@@ -7,6 +7,7 @@ Code does. Every call is a line of $STUB/calls.jsonl. Files in $STUB steer it:
   hidden       T3 Code shows no thread, as when it is still at work on the command
   hide-next    the same from the next `t3 thread list` on
   t3-down      t3 reaches no server
+  look-fails   `t3 thread show` fails
   show-fails   `t3 thread show` fails, and `t3 thread list` has no thread
   kill-parents once a thread was begun, the callers are killed as far as the test itself
 In the environment, STUB_SLOW has the seconds that the first `t3 thread show` and any later call of
@@ -84,6 +85,8 @@ if name == "dagu":
         finish(1, f"Error: dag-run {run} already exists")
     save("runs.json", [*runs, run])
     finish()
+if name == "t3" and args[:2] == ["thread", "show"] and os.path.exists(f"{stub}/look-fails"):
+    finish(1, "connection reset")
 if name == "t3" and os.path.exists(f"{stub}/show-fails"):
     if args[:2] == ["thread", "show"]:
         finish(1, "connection reset")
@@ -113,7 +116,7 @@ if name == "t3":
         thread = args[2]
         message(thread)
     save("t3code.json", state)
-    finish(threadId=thread)
+    finish(threadId=thread, status=threads[thread]["status"])
 if args == ["--version"]:
     print(os.environ.get("STUB_T3C", "0.3.5"))
     finish()

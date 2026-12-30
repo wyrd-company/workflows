@@ -804,6 +804,28 @@ class Callers(Case):
         self.triage("recover", 1_700_040_000)
         self.assertEqual([one["messages"] for one in self.threads().values()], [2])
 
+    def test_triage_goes_by_whether_there_is_a_broam_now(self):
+        """The address came or went since the turn failed."""
+        there, gone = {}, {"BROAM_HOOK_CONFIG": "/dev/null"}
+        for before, after in ((there, gone), (gone, there)):
+            with self.subTest(after=after):
+                self.triage("handle", 1_700_000_000, EVENT_TYPE="dag.run.failed", DAG_NAME="nightly", DAG_RUN_ID="r1", ATTEMPT_ID="a1",
+                            STUB_TURN="failed", **before)
+                code = json.loads((self.dir / "t3code.json").read_text())
+                if after is gone:  # as before there was a Broam: by its title, without a look at the thread
+                    self.write("look-fails", "")
+                else:
+                    [thread] = code["threads"].values()
+                    thread["title"] = "Renamed"
+                    self.write("t3code.json", json.dumps(code))
+                self.triage("recover", 1_700_010_000, **after)
+                self.assertEqual([one["messages"] for one in self.threads().values()], [2])
+                [incident] = json.loads((self.dir / "triage/state.json").read_text())["incidents"].values()
+                self.assertEqual(incident["state"], "open")
+                (self.dir / "look-fails").unlink(missing_ok=True)
+                shutil.rmtree(self.dir / "triage")
+                (self.dir / "t3code.json").unlink()
+
     def test_triage_that_is_ended_while_it_replaces_a_thread_replaces_it_once(self):
         self.triage("handle", 1_700_000_000, EVENT_TYPE="dag.run.failed", DAG_NAME="nightly", DAG_RUN_ID="r1", ATTEMPT_ID="a1",
                     STUB_TURN="failed")
