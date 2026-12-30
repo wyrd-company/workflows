@@ -521,6 +521,56 @@ class Tokens(Case):
             self.assertNotIn("secret", str(caught.exception))
 
 
+class Callers(Case):
+    """The scripts that start threads themselves."""
+
+    def triage(self, command, now, **event):
+        self.write("triage.json", json.dumps({
+            "enabled": True, "workspace": "build-box", "t3_project": str(self.dir), "t3_provider": "codex", "t3_model": "gpt-6.2-sol",
+            "t3_options": [], "state_dir": str(self.dir / "triage"), "command_timeout_sec": 25, "dagu_log_roots": [str(self.dir)],
+            "dagu_data_dir": str(self.dir), "recovery_backoff_base_sec": 3600}))
+        out = self.run_tool("dagu-failure-triage", command, "--config", str(self.dir / "triage.json"),
+                            env={"DAGU_TRIAGE_NOW": str(now), "NTFY_TOPIC": "topic", **event})
+        self.assertEqual(out.returncode, 0, out.stderr)
+
+    def test_triage_queues_what_has_to_wait_and_asks_for_the_same_start_again(self):
+        (self.dir / "bin/ntfy").symlink_to(ROOT / "tests/broam/stubs/tool")
+        self.broam.waits = 2
+        self.triage("handle", 1_700_000_000, EVENT_TYPE="dag.run.failed", DAG_NAME="nightly", DAG_RUN_ID="r1", ATTEMPT_ID="a1")
+        self.assertEqual(self.threads(), {})
+        [alert] = self.calls("ntfy")
+        self.assertIn("waits for its budget: Checkout has used its 40% of Claude's week", " ".join(alert["args"]))
+        self.assertNotIn("T3 unavailable", " ".join(alert["args"]))
+        self.triage("recover", 1_700_000_300)
+        self.assertEqual(self.threads(), {})
+        self.triage("recover", 1_700_000_600)
+        [thread] = self.threads().values()
+        self.assertEqual((thread["title"], thread["messages"]), ("Dagu triage [build-box]: nightly #1", 1))
+        asked = self.broam.asked()
+        self.assertEqual((len({one["request-id"] for one in asked}), asked[0]["workflow"], asked[0]["work-type"]),
+                         (1, "dagu-failure-triage", "failure-triage"))
+
+    def test_a_deadline_stands_still_while_a_start_may_wait(self):
+        """As in dependency-updates and workspace-manager."""
+        code = ("import sys, time; sys.path.insert(0, sys.argv[1]); import broam_client as b; b.fail_after(1, 'job')\n"
+                "with b.no_deadline(1, 'job'): time.sleep(1.5)\nprint('waited', flush=True); time.sleep(3); print('late')")
+        for config, said in (("hook.yml", "waited\n"), ("none.yml", "")):
+            with self.subTest(config):
+                out = self.run_tool("python3", "-c", code, str(ROOT / "bin"), env={"BROAM_HOOK_CONFIG": str(self.dir / config)})
+                self.assertEqual((out.returncode, out.stdout, out.stderr), (1, said, "job: not done after 1 seconds\n"))
+
+    def test_every_start_names_its_workflow(self):
+        """Without it nobody can mark the workflow as ready."""
+        for script in ("dagu-failure-triage", "dependency-updates", "workspace-manager"):
+            with self.subTest(script):
+                self.assertIn('"--workflow"', (ROOT / "bin" / script).read_text())
+        for dag in (ROOT / "sub-dags").glob("*.yml"):
+            text = dag.read_text()
+            if "dag: t3-thread-start\n" in text:
+                with self.subTest(dag.name):
+                    self.assertIn("        WORKFLOW: ", text)
+
+
 def in_parts(count=4):
     names = [test.id().removeprefix("__main__.") for suite in unittest.defaultTestLoader.loadTestsFromModule(sys.modules["__main__"])
              for test in suite]
