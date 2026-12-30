@@ -4,6 +4,8 @@ $STUB/t3code.json: its threads, and each command ID with what it did, which it r
 Code does. Every call is a line of $STUB/calls.jsonl. Files in $STUB steer it:
   t3c-codes    exit codes for the next `t3c thread start` calls, one on each line. The command
                is carried out first for `8 lost`, and not for a bare code
+  hidden       T3 Code shows no thread, as when it is still at work on the command
+  models.json  the models of each provider instance, and projects.json the projects
   notify-fails notify-send fails
 """
 import fcntl
@@ -61,6 +63,8 @@ def message(thread):
     one["status"] = "running"
 
 
+shown = {} if os.path.exists(f"{stub}/hidden") else threads
+
 if name == "ntfy":
     finish()
 if name == "notify-send":
@@ -74,10 +78,10 @@ if name == "dagu":
 if name == "t3":
     what = " ".join(args[:2])
     if what == "thread list":
-        print(json.dumps(list(threads.values())))
+        print(json.dumps(list(shown.values())))
         finish()
     if what == "thread show":
-        finish(thread=threads[args[2]]) if args[2] in threads else finish(1, "is no longer available")
+        finish(thread=shown[args[2]]) if args[2] in shown else finish(1, "is no longer available")
     if what == "thread start":
         thread = f"stock-{len(threads)}"
         add(thread, value("--title"))
@@ -93,10 +97,12 @@ if args == ["--version"]:
 args = args[3:] if args[0] == "--connect-timeout" else args  # and --json after its value
 what = " ".join(args[:2])
 if what == "project list":
-    finish(data=[{"id": "project-1", "workspaceRoot": stub, "archivedAt": None,
-                  "defaultModelSelection": load("default-model.json", None)}])
+    finish(data=load("projects.json", [{"id": "project-1", "workspaceRoot": stub, "archivedAt": None,
+                                        "defaultModelSelection": load("default-model.json", None)}]))
 if what == "thread status":
-    finish(0 if args[2] in threads else 10, data={})
+    finish(0 if args[2] in shown else 10, data={})
+if what == "provider status":
+    finish(data=[{"instanceId": args[2], "models": load("models.json", {}).get(args[2], [])}])
 if what == "server info":
     finish(data={"environment": {"environmentId": "workspace-1"}})
 codes = open(f"{stub}/t3c-codes").read().splitlines() if os.path.exists(f"{stub}/t3c-codes") else []

@@ -559,6 +559,10 @@ class ThreadChanged(Exception):
     """The thread that the start was for is not as it was before the wait."""
 
 
+class ModelNotListed(Exception):
+    """The start is admitted for a model that this call does not list."""
+
+
 class NotAsked(Exception):
     """Broam cannot be asked for this start, because something that it needs is not known."""
 
@@ -668,6 +672,9 @@ class ThroughBroam:
         self.request_id = args.launch_id or args.request_id or default_request_id(args, prompt)
         self.begun = Begun(self.request_id)
         self.projects: list[dict[str, Any]] | None = None
+        # Whether T3 Code may have the command. From then on only the same one is sent, and
+        # its start is not given back
+        self.in_doubt = False
 
     def say(self, text: str) -> None:
         print(f"t3-thread-start: {text}", file=sys.stderr, flush=True)
@@ -733,6 +740,26 @@ class ThroughBroam:
             request["launch-id"] = args.launch_id
         return request
 
+    def listed(self, named: dict[str, str], models: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """The caller's model that Broam names, by its name in T3 Code or another that it has
+        there, or None. Broam keeps the models of the first request with an ID."""
+        provider, model = named["provider-instance"], named["model"]
+        mine = [one for one in models if one["provider"] == provider]
+        for find in (lambda: {model.lower()}, lambda: self.names(provider, model)):
+            names = find() if mine else set()
+            for one in mine:
+                if one["model"].lower() in names:
+                    return {**one, "model": model}
+        return None
+
+    def names(self, provider: str, model: str) -> set[str]:
+        code, data, said = t3c(["provider", "status", provider], env=self.env, timeout=self.args.timeout)
+        if code != 0:
+            raise RuntimeError(f"T3 Code does not say which models {provider} has: {said}")
+        status = data if isinstance(data, list) else [data or {}]
+        return {name.lower() for one in status for known in one.get("models") or [] if known.get("slug") == model
+                for name in [model, *(known.get("aliases") or [])]}
+
     # -- The admission -------------------------------------------------------------------
 
     def admitted(self, request: dict[str, Any], models: list[dict[str, Any]]) -> dict[str, Any]:
@@ -757,16 +784,12 @@ class ThroughBroam:
             if self.is_ready and exc.code in {"launch-taken", "launch-over"}:
                 raise NothingBegins(str(exc)) from exc
             raise RuntimeError(f"Broam refuses the start: {exc}") from exc
-        named = start["model"]
-        self.say(f"begins with {named['model']} on {named['provider-instance']}"
-                 + (f", and counts in {start['budget'].get('name')}" if start.get("budget") else ""))
-        chosen = next((one for one in models if (one["provider"], one["model"]) == (named.get("provider-instance"), named.get("model"))), None)
-        if chosen is None:  # an answer to an earlier request with this ID, which listed others
-            chosen = {"provider": named["provider-instance"], "model": named["model"], "options": []}
-        return {name: start[name] for name in ("start", "thread-id", "command-id", "message-id")} | chosen
+        chosen = {"provider": start["model"]["provider-instance"], "model": start["model"]["model"], "options": []}
+        return {**{name: start[name] for name in ("start", "thread-id", "command-id", "message-id")}, **chosen,
+                "budget": (start.get("budget") or {}).get("name")}
 
     def withdraw(self, begin: dict[str, Any]) -> bool:
-        """Gives the start back. False when its run has begun after all."""
+        """Gives the start back, for good. False when its run has begun after all."""
         self.begun.drop()
         if begin["start"] is None:
             return True
@@ -797,6 +820,7 @@ class ThroughBroam:
         for attempt in range(ATTEMPTS):
             if attempt:
                 time.sleep(2)
+            before, self.in_doubt = self.in_doubt, True
             code, _, said = t3c(command, env=self.env, timeout=self.args.timeout, stdin_text=text)
             if code == 0:
                 return "begun"
@@ -804,7 +828,7 @@ class ThroughBroam:
                 self.say(f"T3 Code refuses the IDs of this start: {said}")
                 return "refused"
             if code in T3C_NOTHING_CREATED:
-                self.withdraw(begin)
+                self.in_doubt = before  # an earlier attempt can still have begun it
                 raise RuntimeError(f"t3c thread start failed: {said}")
         raise RuntimeError(f"t3c thread start gave no clear answer: {said}. The same call with "
                            f"--request-id {self.request_id!r} joins the run if it began")
@@ -821,8 +845,7 @@ class ThroughBroam:
                         raise RuntimeError(f"started {begin['thread-id']}, but {exc}") from exc
                 return outcome
             if self.refused_to(begin["thread-id"]):
-                self.withdraw(begin)
-                raise RuntimeError("the start was given back")
+                raise RuntimeError("nothing was sent")
             self.register(begin["thread-id"])
             return self.send(begin, text)
 
@@ -838,12 +861,6 @@ class ThroughBroam:
 
     # -- One call ------------------------------------------------------------------------
 
-    def exists(self, thread_id: str) -> bool:
-        code, _, said = t3c(["thread", "status", thread_id], env=self.env, timeout=self.args.timeout)
-        if code not in (0, T3C_NOT_FOUND):
-            raise RuntimeError(f"T3 Code does not say whether the thread {thread_id} exists: {said}")
-        return code == 0
-
     def repeated(self) -> int | None:
         """The outcome of an earlier call for the same work, whose answer was lost or not."""
         begin = self.begun.read()
@@ -853,10 +870,9 @@ class ThroughBroam:
             # One launch can be released for each provider with something left over, and each
             # release queues a run. What follows the start is for the first of them
             raise NothingBegins(f"another run began this launch in the thread {begin['thread-id']}")
-        if begin["is-new"] and begin["start"] is None and not self.exists(begin["thread-id"]):
-            # It never reached T3 Code. Broam was silent then, and may not be now
-            self.begun.drop()
-            return None
+        # Also when T3 Code does not show the thread, and Broam is back or the caller lists other
+        # models by now: the command can be on its way, and with other IDs it would begin twice
+        self.in_doubt = True
         if self.args.retry_failed_turn:
             shown = show_thread(begin["thread-id"], env=self.env, timeout=self.args.timeout)
             if shown and failed(shown):
@@ -909,31 +925,56 @@ class ThroughBroam:
         if thread and self.refused_to(thread["threadId"]):
             return 1
         models = self.models(thread)
+        if not thread:
+            self.project()  # so that nothing is admitted when T3 Code has none
         request = self.request(thread, models)
         name = self.request_id
         if thread and not self.is_ready:  # what is sent into this thread, and for a retry after this run
             name = request_name(name, thread["threadId"], *([thread["latestRunId"]] if retries else []))
         whole = not thread or retries or not self.args.send_if_exists
-        for attempt in range(1, ATTEMPTS + 1):
-            request["request-id"] = name if attempt == 1 else f"{name}-{attempt}"
-            begin = self.admitted(request, models)
-            # The answer to a repeated request is the first one's, whatever thread this call found
-            begin |= {"is-new": thread is None or begin["thread-id"] != thread["threadId"], "whole-prompt": whole,
-                      "reused-by": (f"{found_by}:retried" if retries else found_by) or None}
-            if thread:
-                now = show_thread(thread["threadId"], env=self.env, timeout=self.args.timeout)
-                if now is None:
-                    self.withdraw(begin)
-                    raise RuntimeError(f"T3 Code does not show the thread {thread['threadId']}")
-                if not is_thread_open(now) or (retries and not failed(now)):
-                    self.withdraw(begin)
-                    raise ThreadChanged
-            self.begun.write(begin)
-            if self.deliver(begin, self.prompt if whole else self.args.send_if_exists) == "begun":
-                return self.done(begin)
-            if not self.withdraw(begin):  # refused, and yet Broam saw its run begin
-                return self.done(begin)
-        raise RuntimeError(f"T3 Code refused the IDs of {ATTEMPTS} starts")
+        about = {"whole-prompt": whole, "reused-by": (f"{found_by}:retried" if retries else found_by) or None}
+        for ids in (name, request_name(name, hashlib.sha256(json.dumps(request["models"]).encode()).hexdigest()[:16])):
+            for attempt in range(1, ATTEMPTS + 1):
+                request["request-id"] = ids if attempt == 1 else f"{ids}-{attempt}"
+                begin = self.admitted(request, models) | about
+                # The answer to a repeated request is the first one's, whatever thread this call found
+                begin["is-new"] = thread is None or begin["thread-id"] != thread["threadId"]
+                self.in_doubt = False
+                try:
+                    outcome = self.dispatch(begin, thread, retries, models)
+                except ModelNotListed:
+                    if not self.withdraw(begin):
+                        return self.done(begin)
+                    self.say(f"the start was admitted for {begin['model']} on {begin['provider']}, which this call does not "
+                             "list, so it is asked for anew")
+                    break
+                except Exception:
+                    if not self.in_doubt:
+                        self.withdraw(begin)
+                    raise
+                if outcome == "begun" or not self.withdraw(begin):  # refused, and yet Broam saw its run begin
+                    return self.done(begin)
+            else:
+                raise RuntimeError(f"T3 Code refused the IDs of {ATTEMPTS} starts")
+        raise RuntimeError("Broam admits the start only for a model that this call does not list")
+
+    def dispatch(self, begin: dict[str, Any], thread: dict[str, Any] | None, retries: bool, models: list[dict[str, Any]]) -> str:
+        """Sends what was admitted, once it is sure that it may still be sent."""
+        if begin["start"] is not None:
+            model = self.listed({"provider-instance": begin["provider"], "model": begin["model"]}, models)
+            if model is None:
+                raise ModelNotListed
+            begin |= model
+            self.say(f"begins with {begin['model']} on {begin['provider']}"
+                     + (f", and counts in {begin['budget']}" if begin["budget"] else ""))
+        if thread:
+            now = show_thread(thread["threadId"], env=self.env, timeout=self.args.timeout)
+            if now is None:
+                raise RuntimeError(f"T3 Code does not show the thread {thread['threadId']}")
+            if not is_thread_open(now) or (retries and not failed(now)):
+                raise ThreadChanged
+        self.begun.write(begin)
+        return self.deliver(begin, self.prompt if begin["whole-prompt"] else self.args.send_if_exists)
 
 
 def failed(thread: dict[str, Any]) -> bool:

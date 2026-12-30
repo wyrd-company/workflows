@@ -35,7 +35,7 @@ class StandIn:
 
     def __init__(self):
         self.calls, self.starts, self.answers, self.waits, self.pick = [], {}, [], 0, 0
-        self.gates, self.labels = [], {}
+        self.gates, self.labels, self.name = [], {}, {}  # `name`: what T3 Code calls a model
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -89,9 +89,9 @@ class StandIn:
         about = {"start": name, "request-id": start["request-id"]}
         if start["asked"] <= self.waits:
             return 200, {**about, "status": "waiting", "reasons": [REASON], "reopens": {"at": "2027-03-08T12:30:00Z", "about": True}}
-        short = start["request-id"].replace("/", "_")
+        short, model = start["request-id"].replace("/", "_"), start["models"][self.pick]
         return 200, {**about, "status": "admitted", "dispatch": "caller", "owner": "storefront",
-                     "budget": {"id": "storefront", "name": "Storefront"}, "model": start["models"][self.pick],
+                     "budget": {"id": "storefront", "name": "Storefront"}, "model": {**model, "model": self.name.get(model["model"], model["model"])},
                      "thread-id": start.get("thread") or f"broam-{short}", "command-id": f"broam-{short}-command",
                      "message-id": f"broam-{short}-message"}
 
@@ -220,6 +220,35 @@ class Starts(Case):
         self.assertEqual((flag(sent, "--provider"), flag(sent, "--model")), ("claudeAgent", "claude-opus-5-6"))
         self.assertEqual(sent["args"][-4:], ["--model-option", "effort=high", "--model-option", "thinking=true"])
 
+    def test_a_model_that_broam_names_otherwise_keeps_its_options(self):
+        self.write("models.json", json.dumps({"claudeAgent": [{"slug": "claude-opus-5-6", "aliases": ["opus", "claude-opus-5.6"]}]}))
+        self.broam.name = {"opus": "claude-opus-5-6", "GPT-6.2-Sol": "gpt-6.2-sol"}
+        self.start(model=("--provider", "claudeAgent", "--model", "opus", "--option", "effort=high"))
+        self.start("--no-reuse-by-title", model=("--provider", "codex", "--model", "GPT-6.2-Sol", "--option", "effort=low"), request="work-2")
+        self.assertEqual([(flag(sent, "--model"), flag(sent, "--model-option")) for sent in self.calls("t3c", "thread", "start")],
+                         [("claude-opus-5-6", "effort=high"), ("gpt-6.2-sol", "effort=low")])
+        self.assertEqual(self.broam.asked("DELETE"), [])
+
+    def test_a_model_that_the_caller_lists_no_longer_is_not_used(self):
+        """Broam keeps the models of the first request with an ID."""
+        for launch in ((), ("--launch-id", "launch-1", "--workflow", "w")):
+            with self.subTest(launch):
+                name = launch[1] if launch else "work-1"
+                self.broam.pick = 1
+                self.broam.of("POST", "/v1/starts", {"request-id": name, "models": [CODEX, CLAUDE]})
+                self.broam.pick = 0
+                self.broam.starts[f"start-{name}"]["models"] = [CLAUDE]
+                self.start("--no-reuse-by-title", *launch, request=None if launch else name)
+                self.assertIn("admitted for claude-opus-5-6 on claudeAgent, which this call does not list", self.said)
+                [sent] = self.calls("t3c", "thread", "start")
+                self.assertEqual(flag(sent, "--provider"), "codex")
+                self.assertEqual(self.broam.asked("DELETE"), [f"/v1/starts/start-{name}"])
+                first, second = self.broam.asked()
+                self.assertRegex(second["request-id"], f"^{name}/[0-9a-f]{{16}}$")
+                self.assertEqual(second, {**first, "request-id": second["request-id"]})
+                self.broam.calls.clear()
+                (self.dir / "calls.jsonl").unlink()
+
     def test_a_caller_that_names_no_model_takes_the_projects(self):
         self.write("default-model.json", json.dumps({"instanceId": "codex", "model": "gpt-6.2-sol",
                                                      "options": [{"id": "reasoningEffort", "value": "low"}]}))
@@ -314,11 +343,29 @@ class Starts(Case):
         self.assertTrue(out["THREAD_ID"].startswith("start-"))
         self.assertEqual((len(self.threads()), len(self.broam.asked())), (1, 2))
 
-    def test_what_never_began_without_broam_is_asked_for_once_it_is_back(self):
-        self.broam.answers = [(503, None)] * 2
-        self.write("t3c-codes", "8\n8\n8\n")
-        self.start(code=1)
-        self.assertEqual(self.start()["THREAD_ID"], "broam-work-1")
+    def test_a_lost_command_keeps_its_ids_while_t3_code_does_not_show_its_thread(self):
+        """Broam is back, and the first command can still be on its way."""
+        for codes in ("8 lost\n8 lost\n8 lost\n", "8\n8\n8\n", "8\n10\n"):
+            with self.subTest(codes):
+                self.broam.answers = [(503, None)] * 2
+                self.write("t3c-codes", codes)
+                self.write("hidden", "")
+                self.start("--no-reuse-by-title", request=codes, code=1)
+                out = self.start("--no-reuse-by-title", request=codes)
+                self.assertTrue(out["THREAD_ID"].startswith("start-"))
+                self.assertEqual(len({flag(call, "--command-id") for call in self.calls("t3c", "thread", "start")}), 1)
+                self.assertEqual([one["messages"] for one in self.threads().values()], [1])
+                for name in ("t3code.json", "calls.jsonl", "hidden"):
+                    (self.dir / name).unlink()
+
+    def test_a_repeat_that_fails_leaves_the_lost_command_as_it_is(self):
+        self.write("t3c-codes", "8 lost\n8 lost\n8 lost\n10\n")
+        for _ in range(2):
+            self.start("--no-reuse-by-title", code=1)
+        self.assertEqual(self.broam.asked("DELETE"), [])
+        self.broam.stop()
+        self.assertEqual(self.start("--no-reuse-by-title")["THREAD_ID"], "broam-work-1")
+        self.assertEqual({thread: one["messages"] for thread, one in self.threads().items()}, {"broam-work-1": 1})
 
     def test_a_retried_dagu_run_is_the_same_request(self):
         for _ in range(2):
@@ -430,6 +477,23 @@ class Starts(Case):
         self.start("--launch-id", "launch-3e9a", request=None)
         [asked] = self.broam.asked()
         self.assertEqual(set(asked), {"request-id", "launch-id", "work-type", "models"})
+
+    def test_ready_work_of_an_owner_takes_no_launch_that_it_cannot_begin(self):
+        self.write("projects.json", "[]")
+        self.start("--launch-id", "launch-3e9a", request=None, code=1)
+        self.assertIn("T3 Code has no project for", self.said)
+        self.assertEqual(self.broam.calls, [])
+
+    def test_ready_work_that_fails_before_it_is_sent_gives_its_launch_back(self):
+        state = self.dir / ".local/state/t3-thread-start"
+        admit = self.broam.start
+
+        def unwritable(name, start):
+            (state / "begun").mkdir(mode=0o500)
+            return admit(name, start)
+        self.broam.start = unwritable
+        self.ready("--no-reuse-by-title", code=1)
+        self.assertEqual((self.broam.starts, len(self.broam.asked("DELETE")), self.calls("t3c", "thread", "start")), ({}, 1, []))
 
     def test_ready_work_begins_nothing_without_an_admission(self):
         waiting = self.broam.start("s", dict(models=[CODEX], asked=-9) | {"request-id": "r"})
