@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs bin/t3-thread-start against a stand-in for Broam's HTTP interface
+"""Runs bin/t3-thread-start and bin/broam-events against a stand-in for Broam's HTTP interface
 and stubs for t3, t3c, dagu and notify-send (tests/broam/stubs/tool), each case in a folder of
 its own.
 
@@ -569,6 +569,170 @@ class Callers(Case):
             if "dag: t3-thread-start\n" in text:
                 with self.subTest(dag.name):
                     self.assertIn("        WORKFLOW: ", text)
+
+
+GATE = {"budget": "storefront", "pool": "claude/7d", "state": "closed", "reasons": [REASON],
+        "reopens": {"at": "2027-03-10T09:00:00Z", "about": False}}
+OPEN = dict(GATE, state="open", reasons=[], reopens=None)
+RESET = {"id": "event-1063", "type": "broam.reset.due", "at": "2027-03-08T18:00:00Z", "provider": {"id": "claude", "name": "Claude"},
+         "because": "runs-out", "claim-by": "2097-03-09T16:00:00Z", "expires-at": "2097-03-12T00:00:00Z", "pool": "claude/7d"}
+READY = {"id": "event-1051", "type": "broam.ready.released", "at": "2027-03-07T09:41:00Z", "launch-id": "launch-41b7", "owner": "storefront",
+         "item": {"kind": "workflow", "workflow": "accessibility-pass", "workspace": {"id": "workspace-1", "name": "build-box"}}}
+
+
+class Events(Case):
+    def setUp(self):
+        super().setUp()
+        self.write("pass.yml", "steps: []\n")
+        self.write("broam.yml", "gates: [storefront]\nresets: true\nready:\n  workflows: {accessibility-pass: pass}\n  owners: {docs-site: pass}\n")
+
+    def handle(self, event, code=0):
+        out = self.run_tool("broam-events", "handle", env={"EVENT_B64": base64.b64encode(json.dumps(event).encode()).decode()})
+        self.assertEqual(out.returncode, code, out.stderr)
+        return out.stdout + out.stderr
+
+    def gate(self, kind, gate, event_id="event-1"):
+        return {"id": event_id, "type": f"broam.gate.{kind}", "at": "2027-03-07T09:12:40Z", "gate": gate}
+
+    def told(self):
+        return [flag(call, "--title") for call in self.calls("notify-send")]
+
+    # -- From Trowel to the workflow ---------------------------------------------------------
+
+    def test_an_event_reaches_its_workflow_word_for_word(self):
+        event = dict(RESET, provider={"id": "claude", "name": "`id` $(id) ${HOME}"})
+        out = self.run_tool("broam-events", "receive", stdin=json.dumps(event))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        [queued] = self.calls("dagu", "enqueue")
+        self.assertEqual(queued["args"][-1], "/workflows/main/sub-dags/broam-event.yml")
+        self.assertEqual(json.loads(base64.b64decode(json.loads(queued["stdin"])["EVENT_B64"])), event)
+
+    def test_what_is_not_turned_on_or_not_known_does_nothing(self):
+        later = {"id": "event-2001", "type": "broam.week.began", "at": "2027-03-10T09:00:20Z"}
+        self.write("broam.yml", "")
+        for event in (RESET, READY, self.gate("closed", GATE), later):
+            self.assertEqual(self.run_tool("broam-events", "receive", stdin=json.dumps(event)).returncode, 0)
+            self.handle(event)
+        self.assertEqual((self.calls("dagu"), self.told(), self.broam.calls), ([], [], []))
+
+    # -- Held resets -------------------------------------------------------------------------
+
+    def test_a_reminder_is_told_once_however_often_it_comes(self):
+        """Each call is a new process, so what was told is known after a restart."""
+        for _ in range(3):
+            self.handle(RESET)
+        self.assertEqual(self.told(), ["Claude holds a reset that is worth claiming"])
+        said = flag(self.calls("notify-send")[0], "--message")
+        self.assertIn("run out about 2097-03-09 16:00 UTC", said)
+        self.assertIn("Nothing claims it by itself", said)
+        self.handle(dict(RESET, id="event-1064", because="expires", pool=None))
+        self.assertEqual(len(self.told()), 2)
+
+    def test_a_reminder_that_reached_nobody_is_told_later(self):
+        self.write("notify-fails", "")
+        self.handle(RESET, code=1)
+        (self.dir / "notify-fails").unlink()
+        self.handle(RESET)
+        self.assertEqual(len(self.told()), 2)
+
+    def test_a_reminder_for_a_reset_that_is_gone_is_not_told(self):
+        self.handle(dict(RESET, **{"expires-at": "2020-03-12T00:00:00Z"}))
+        self.assertEqual(self.told(), [])
+
+    # -- Gates -------------------------------------------------------------------------------
+
+    def test_a_gate_is_read_again_and_told_once_for_each_change(self):
+        self.broam.gates = [GATE]
+        closed = self.gate("closed", GATE)
+        self.handle(closed)
+        self.handle(closed)
+        self.broam.gates = [OPEN]
+        self.handle(closed)  # late: it is open by now
+        self.handle(self.gate("opened", OPEN, "event-2"))
+        self.assertEqual(self.told(), ["Budget storefront is closed on claude/7d", "Budget storefront is open on claude/7d"])
+        self.assertIn("It opens 2027-03-10 09:00 UTC", flag(self.calls("notify-send")[0], "--message"))
+
+    def test_only_the_gates_that_were_asked_for(self):
+        other = dict(GATE, budget="docs-site")
+        self.broam.gates = [other]
+        self.handle(self.gate("closed", other))
+        self.assertEqual(self.told(), [])
+        self.write("broam.yml", "gates: all\n")
+        self.handle(self.gate("closed", other))
+        self.assertEqual(self.told(), ["Budget docs-site is closed on claude/7d"])
+
+    def test_the_gate_of_a_removed_budget_is_forgotten(self):
+        self.broam.gates = [GATE]
+        self.handle(self.gate("closed", GATE))
+        removed = {"id": "event-3", "type": "broam.gate.removed", "at": "2027-03-08T11:20:00Z", "budget": "storefront", "pool": "claude/7d"}
+        state = self.dir / ".local/state/broam-events/gates.json"
+        self.handle(removed)  # late: the budget is back
+        self.assertEqual(json.loads(state.read_text()), {"storefront claude/7d": "closed"})
+        self.broam.gates = []
+        self.handle(removed)
+        self.assertEqual(json.loads(state.read_text()), {})
+        self.broam.gates = [GATE]
+        self.handle(self.gate("closed", GATE, "event-4"))
+        self.assertEqual(len(self.told()), 2)
+
+    def test_a_gate_that_cannot_be_read_fails_for_a_retry(self):
+        self.broam.stop()
+        self.handle(self.gate("closed", GATE), code=1)
+
+    # -- Ready work --------------------------------------------------------------------------
+
+    def test_ready_work_is_queued_once_for_each_event(self):
+        self.handle(READY)
+        self.assertIn("was queued before", self.handle(READY))
+        self.handle(dict(READY, id="event-1052"))
+        first, repeat, second = self.calls("dagu", "enqueue")
+        self.assertEqual((flag(first, "--run-id"), first["args"][-1]), (flag(repeat, "--run-id"), str(self.dir / "pass.yml")))
+        self.assertNotEqual(flag(first, "--run-id"), flag(second, "--run-id"))
+        self.assertEqual(json.loads(first["stdin"]), {"LAUNCH_ID": "launch-41b7", "WORKFLOW": "accessibility-pass"})
+
+    def test_ready_work_of_an_owner(self):
+        self.handle(dict(READY, owner="docs-site", item={"kind": "owner"}))
+        self.assertEqual(json.loads(self.calls("dagu", "enqueue")[0]["stdin"]), {"LAUNCH_ID": "launch-41b7", "WORKFLOW": ""})
+
+    def test_ready_work_that_is_not_here(self):
+        elsewhere = dict(READY, item=dict(READY["item"], workspace={"id": "workspace-2", "name": "docs-box"}))
+        self.assertIn("another workspace", self.handle(elsewhere))
+        self.handle(dict(READY, item=dict(READY["item"], workflow="another")))
+        self.handle(dict(READY, item={"kind": "owner"}))
+        self.assertEqual(self.calls("dagu"), [])
+
+    # -- Trowel ------------------------------------------------------------------------------
+
+    @unittest.skipUnless(shutil.which("trowel"), "trowel is not installed")
+    def test_the_snippet_follows_what_is_turned_on(self):
+        (self.dir / "trowel/conf.d").mkdir(parents=True)
+        self.write("trowel/config.yml", "server: {listen: ':9090'}\nnats: {url: 'nats://127.0.0.1:4222', name: t}\n")
+        self.write("workspace.yml", "workspace: build-box\n")
+        snippet = self.dir / "trowel/conf.d/50-broam-events.yml"
+
+        def trowel():
+            out = self.run_tool("broam-events", "trowel")
+            self.assertEqual(out.returncode, 0, out.stderr)
+            return snippet.read_text() if snippet.exists() else None
+        text = trowel()
+        self.assertEqual([line.split()[-1] for line in text.splitlines() if "subject:" in line],
+                         ["broam.gate.>", "broam.reset.due", "broam.ready.released"])
+        self.assertIn("- name: build-box-broam-resets", text)
+        self.write("broam.yml", "resets: true\n")
+        self.assertNotIn("broam.gate", trowel())
+        self.write("broam.yml", "")
+        self.assertIsNone(trowel())
+
+    def test_gates_and_ready_work_need_broams_address(self):
+        (self.dir / "hook.yml").unlink()
+        out = self.run_tool("broam-events", "trowel")
+        self.assertEqual((out.returncode, "broam-hook setup" in out.stderr), (1, True))
+
+    def test_a_configuration_that_means_nothing_is_refused(self):
+        for text in ("gates: storefront\n", "resets: maybe\n", "ready: {workflows: {w: no-such-dag}}\n", "ready: {workflow: {w: pass}}\n"):
+            with self.subTest(text):
+                self.write("broam.yml", text)
+                self.assertEqual(self.run_tool("broam-events", "check").returncode, 1)
 
 
 def in_parts(count=4):
