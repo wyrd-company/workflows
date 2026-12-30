@@ -201,7 +201,7 @@ The claims are read with the workspace's `gh`, as its GitHub App. A check on wha
 - Deduplicates events under an exclusive file lock (`triage.lock`) with atomic state writes, coalesces parent/child failures for the same root run, resolves durable log paths from persisted Dagu status (never `EXECUTION_LOG`) inside configured log roots, and never includes raw output, params, or secrets in prompts or alerts.
 - Enforces storm control: one open thread per DAG, at most one repeat digest every 6 hours, at least 6 hours between threads for the same DAG, and at most 5 new triage threads per workspace per hour. Recovery opens a follow-up for undelivered failures when a thread settles and for new failures during its cooldown.
 - Sends newly identified release-watch lookup failures to the open thread without waiting for the repeat digest. When a later child log cannot be read, recovery batches those runs for inspection after the digest interval, even if no further failure occurs. The batch retains up to 64 runs and reports any overflow.
-- With [Broam](#broam), a launch whose budget is closed stays queued like one during an outage, and each recovery run asks for the same start again. The alert then says that it waits for its budget.
+- With [Broam](#broam), a launch whose budget is closed stays queued, and each recovery run asks again for every launch that waits. That is no outage: it holds up no other incident, uses none of the five threads per hour, and has an alert of its own, at most every 6 hours.
 - Falls back to a single rate-limited `ntfy` alert (at most every 6 hours) when T3 is unavailable, and excludes `dagu-triage-recover` (and any configured helpers, including child runs of excluded roots) to prevent recursion.
 
 Tests:

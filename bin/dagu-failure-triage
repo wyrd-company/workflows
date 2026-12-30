@@ -180,6 +180,7 @@ def default_state() -> dict[str, Any]:
             "last_alert_at": 0,
             "last_error": "",
         },
+        "waiting_alert_at": 0,
         "health_alerts": {},
     }
 
@@ -671,9 +672,12 @@ def build_triage_prompt(cfg: dict[str, Any], incident: dict[str, Any]) -> str:
 
 
 WAITS_FOR_BUDGET = 75  # t3-thread-start's exit code
-WAITS = "waits for its budget"
 # Shorter than the ten minutes for which Broam keeps a start's place in the line
 WAITS_RETRY_SEC = 240.0
+
+
+class WaitsForBudget(Exception):
+    """T3 Code works, and Broam has the launch wait."""
 
 
 def launch_triage_thread(
@@ -726,7 +730,7 @@ def launch_triage_thread(
         return (False, str(exc))
 
     if proc.returncode == WAITS_FOR_BUDGET:
-        return (False, f"{WAITS}: {proc.stderr.strip().splitlines()[-1].partition('budget: ')[2]}")
+        raise WaitsForBudget(proc.stderr.strip().splitlines()[-1].partition("budget: ")[2])
     if proc.returncode != 0:
         return (False, proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}")
 
@@ -780,6 +784,16 @@ def send_ntfy_alert(
     return (True, "")
 
 
+def pending_items(state: dict[str, Any]) -> int:
+    return sum(
+        1
+        for inc in state["incidents"].values()
+        if inc.get("state") == "pending"
+        or inc.get("pending_update")
+        or bool(inc.get("pending_child_updates"))
+    )
+
+
 def maybe_send_outage_ntfy(
     cfg: dict[str, Any],
     state: dict[str, Any],
@@ -798,26 +812,42 @@ def maybe_send_outage_ntfy(
     if last_alert > 0 and (now - last_alert) < reminder:
         return (True, "rate-limited")
 
-    pending_count = sum(
-        1
-        for inc in state["incidents"].values()
-        if inc.get("state") == "pending"
-        or inc.get("pending_update")
-        or bool(inc.get("pending_child_updates"))
-    )
+    pending_count = pending_items(state)
     ws = clean_inline(str(cfg.get("workspace") or "workspace"))
-    waits = error_summary.startswith(WAITS)
-    title = f"Dagu triage fallback ({ws}): {WAITS if waits else 'T3 unavailable'}"
+    title = f"Dagu triage fallback ({ws}): T3 unavailable"
     msg = (
-        f"The triage thread {clean_inline(error_summary, 200)}. It is for DAG {clean_inline(dag)} in workspace {ws} "
-        f"({pending_count} pending incident/update item(s) queued for retry)."
-        if waits
-        else f"T3 Code triage delivery failed in workspace {ws} for DAG {clean_inline(dag)} "
+        f"T3 Code triage delivery failed in workspace {ws} for DAG {clean_inline(dag)} "
         f"({pending_count} pending incident/update item(s) queued for retry)."
     )
     ok, err = send_ntfy_alert(cfg, title=title, message=msg, url=run_url, timeout=timeout)
     if ok:
         outage["last_alert_at"] = now
+    return (ok, err)
+
+
+def maybe_send_waiting_ntfy(
+    cfg: dict[str, Any],
+    state: dict[str, Any],
+    incident: dict[str, Any],
+    *,
+    now: float,
+    timeout: float,
+) -> tuple[bool, str]:
+    """Tells people that a launch waits for its budget, as often as of an outage and apart from
+    one: T3 Code works, and its next outage still has its own alert."""
+    if now - float(state.get("waiting_alert_at") or 0) < float(cfg.get("ntfy_reminder_interval_sec", 21600)):
+        return (True, "rate-limited")
+    ws = clean_inline(str(cfg.get("workspace") or "workspace"))
+    ok, err = send_ntfy_alert(
+        cfg,
+        title=f"Dagu triage ({ws}): waits for its budget",
+        message=f"The triage thread waits for its budget: {clean_inline(incident['last_error'], 200)}. It is for DAG "
+        f"{clean_inline(incident['dag'])} in workspace {ws} ({pending_items(state)} pending incident/update item(s) queued for retry).",
+        url=str((incident.get("latest_event") or {}).get("run_url") or ""),
+        timeout=timeout,
+    )
+    if ok:
+        state["waiting_alert_at"] = now
     return (ok, err)
 
 
@@ -874,7 +904,8 @@ def attempt_launch_for_incident(
 ) -> tuple[str, str]:
     """Try to launch a triage thread for `incident`.
 
-    Returns ('launched', thread_id), ('deferred', reason), or ('t3_error', error_msg).
+    Returns ('launched', thread_id), ('deferred', reason), ('waiting', reason) while its
+    budget is closed, or ('t3_error', error_msg).
     """
     cooldown = float(cfg.get("reopen_cooldown_sec", 21600))
     last_created = float(incident.get("last_created_at") or 0)
@@ -918,12 +949,23 @@ def attempt_launch_for_incident(
     incident["defer_reason"] = ""
     save_state_atomic(state_file, state)
 
-    ok, res = launch_triage_thread(cfg, incident, budget.t3_timeout(), budget.patience)
+    try:
+        ok, res = launch_triage_thread(cfg, incident, budget.t3_timeout(), budget.patience)
+    except WaitsForBudget as exc:
+        if not has_active_reservation:  # nothing was created, so others may use the slot
+            state["thread_creations"].remove(now)
+            incident["budget_reserved_at"] = 0
+        incident["recovery_attempts"] = 0
+        incident["next_retry_at"] = now + WAITS_RETRY_SEC
+        incident["last_error"] = clean_inline(str(exc), 240)
+        incident["waits_for_budget"] = True
+        save_state_atomic(state_file, state)
+        return ("waiting", str(exc))
+    incident["waits_for_budget"] = False
     if not ok:
         attempts = int(incident.get("recovery_attempts") or 0) + 1
         incident["recovery_attempts"] = attempts
-        waits = str(res).startswith(WAITS)
-        incident["next_retry_at"] = now + (WAITS_RETRY_SEC if waits else compute_backoff(cfg, attempts))
+        incident["next_retry_at"] = now + compute_backoff(cfg, attempts)
         incident["last_error"] = clean_inline(str(res), 240)
         # Persist backoff state BEFORE any ntfy call so a deadline interrupt
         # never loses retry metadata.
@@ -1323,7 +1365,9 @@ def cmd_handle(cfg: dict[str, Any]) -> int:
                 return 0
 
         # If already pending under active outage backoff, avoid hammering T3 on every failure.
-        if incident.get("state") == "pending" and now < float(incident.get("next_retry_at") or 0):
+        backs_off = incident.get("state") == "pending" and now < float(incident.get("next_retry_at") or 0)
+        still_waits = backs_off and incident.get("waits_for_budget")  # and the recovery run asks again
+        if backs_off and not still_waits:
             ntfy_ok, ntfy_err = maybe_send_outage_ntfy(
                 cfg,
                 state,
@@ -1342,7 +1386,8 @@ def cmd_handle(cfg: dict[str, Any]) -> int:
                 return 1
             return 0
 
-        outcome, detail = attempt_launch_for_incident(cfg, state, incident, state_file, now, budget)
+        outcome, detail = (("waiting", "") if still_waits
+                           else attempt_launch_for_incident(cfg, state, incident, state_file, now, budget))
         if outcome == "launched":
             if not has_any_pending_work(state):
                 state["outage"]["active"] = False
@@ -1351,6 +1396,13 @@ def cmd_handle(cfg: dict[str, Any]) -> int:
             return 0
         if outcome == "deferred":
             save_state_atomic(state_file, state)
+            return 0
+        if outcome == "waiting":
+            ntfy_ok, ntfy_err = maybe_send_waiting_ntfy(cfg, state, incident, now=now, timeout=budget.ntfy_timeout())
+            save_state_atomic(state_file, state)
+            if not ntfy_ok:
+                print(f"dagu-failure-triage: the launch waits for its budget and ntfy failed ({ntfy_err})", file=sys.stderr)
+                return 1
             return 0
 
         ntfy_ok, ntfy_err = maybe_send_outage_ntfy(
@@ -1382,11 +1434,15 @@ def cmd_recover(cfg: dict[str, Any]) -> int:
         return 0
 
     budget = DeadlineBudget(float(cfg.get("command_timeout_sec", 20)))
+    one_launch = 0.0
     try:
         if broam_client.load():
-            # The DAG has two minutes, and a start goes on without Broam only after it was
-            # silent for ten seconds, which `handle` cannot spare
+            # The DAG has two minutes. A start goes on without Broam only after it was silent
+            # for ten seconds, which `handle` cannot spare, and every launch that waits is
+            # asked for again, or it loses its place
+            budget = DeadlineBudget(100.0)
             budget.patience = 45.0
+            one_launch = 10.0 + budget.patience + budget.fallback_reserve_sec
     except broam_client.Misconfigured:
         pass  # the start says so
     now = now_ts()
@@ -1442,9 +1498,13 @@ def cmd_recover(cfg: dict[str, Any]) -> int:
                 for inc in state["incidents"].values()
                 if inc.get("state") == "pending"
             ]
-            pending.sort(key=lambda inc: float(inc.get("latest_event", {}).get("observed_at") or 0))
+            # Of those that wait for their budget, the one that was asked for longest ago first
+            pending.sort(key=lambda inc: (float(inc.get("next_retry_at") or 0) if inc.get("waits_for_budget") else 0.0,
+                                          float(inc.get("latest_event", {}).get("observed_at") or 0)))
 
             for inc in pending:
+                if budget.remaining() < one_launch:
+                    break  # the next run goes on
                 not_before = float(inc.get("not_before") or 0)
                 next_retry = float(inc.get("next_retry_at") or 0)
                 if now < max(not_before, next_retry):
@@ -1454,6 +1514,12 @@ def cmd_recover(cfg: dict[str, Any]) -> int:
                 if outcome == "deferred":
                     if detail == "hourly_budget":
                         break
+                    continue
+                if outcome == "waiting":
+                    ntfy_ok, ntfy_err = maybe_send_waiting_ntfy(cfg, state, inc, now=now, timeout=budget.ntfy_timeout())
+                    if not ntfy_ok:
+                        print(f"dagu-failure-triage recover: a launch waits for its budget and ntfy failed ({ntfy_err})", file=sys.stderr)
+                        rc = 1
                     continue
                 if outcome == "t3_error":
                     ev = inc.get("latest_event") or {}

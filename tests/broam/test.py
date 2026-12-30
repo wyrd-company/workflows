@@ -614,6 +614,24 @@ class Callers(Case):
         self.assertEqual((len({one["request-id"] for one in asked}), asked[0]["workflow"], asked[0]["work-type"]),
                          (1, "dagu-failure-triage", "failure-triage"))
 
+    def test_triage_renews_every_launch_that_waits_and_still_tells_of_an_outage(self):
+        (self.dir / "bin/ntfy").symlink_to(ROOT / "tests/broam/stubs/tool")
+        self.broam.waits = 99
+        dags = [f"nightly-{n}" for n in range(7)]  # more than the threads that triage starts in an hour
+        for n, dag in enumerate(dags):
+            self.triage("handle", 1_700_000_000 + n, EVENT_TYPE="dag.run.failed", DAG_NAME=dag, DAG_RUN_ID="r1", ATTEMPT_ID="a1")
+        for tick in range(1, 4):
+            self.broam.calls.clear()
+            self.triage("recover", 1_700_000_000 + 300 * tick)
+            self.assertEqual(len({one["request-id"] for one in self.broam.asked()}), 7, tick)
+        self.assertEqual(len(self.calls("ntfy")), 1)
+        self.write("t3c-codes", "8\n8\n8\n")
+        self.broam.waits = 0
+        self.triage("recover", 1_700_001_200)
+        self.assertIn("T3 unavailable", " ".join(self.calls("ntfy")[-1]["args"]))
+        self.triage("recover", 1_700_006_000)
+        self.assertEqual(len(self.threads()), 5)
+
     def test_a_deadline_stands_still_while_a_start_may_wait(self):
         """As in dependency-updates and workspace-manager."""
         code = ("import sys, time; sys.path.insert(0, sys.argv[1]); import broam_client as b; b.fail_after(1, 'job')\n"
