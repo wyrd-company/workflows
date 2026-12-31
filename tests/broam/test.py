@@ -195,6 +195,14 @@ class Starts(Case):
         self.write("hook.yml", "token: {value: brm_test}\n")
         self.assertEqual(self.start()["THREAD_ID"], "stock-0")
 
+    def test_an_address_without_a_token_is_no_broam(self):
+        """The workspace has yet to join, or its join failed."""
+        self.write("hook.yml", f"broam-url: {self.broam.url}\n")
+        self.assertEqual((self.start()["THREAD_ID"], self.broam.calls), ("stock-0", []))
+        self.write("hook.yml", f"broam-url: {self.broam.url}\ntoken: {{}}\n")
+        self.start(code=1)
+        self.assertIn("`token` has to name one source", self.said)
+
     def test_without_broam_a_deadline_ends_the_call(self):
         self.has_thread("other")
         lock = subprocess.Popen(["flock", str(self.dir / "lock"), "sleep", "30"])  # t3 hangs on it

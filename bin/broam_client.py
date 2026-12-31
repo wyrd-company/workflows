@@ -6,7 +6,8 @@ there: `POST /v1/starts` says everything that a caller has to do.
 
 A workspace has Broam when its hook file does: $BROAM_HOOK_CONFIG, or /etc/broam/hook.yml
 and then ~/.config/broam/hook.yml, whose values win. `broam-hook setup` writes the second.
-With no file, or none that names `broam-url`, `load()` gives None and nobody asks.
+With no file, or none that names `broam-url`, `load()` gives None and nobody asks. The same
+goes for an address without a `token`: the workspace has yet to join, or its join failed.
 
 What a workspace does with Broam's events is in /workflows/local/broam.yml
 ($BROAM_WORKFLOWS_CONFIG); skills/broam describes it.
@@ -142,7 +143,7 @@ def hook_settings() -> tuple[dict[str, Any], dict[str, str]]:
 def load() -> Broam | None:
     """Broam as this workspace reaches it, or None when nothing gives its address."""
     settings, came_from = hook_settings()
-    if not settings.get("broam-url"):
+    if not settings.get("broam-url") or "token" not in settings:
         return None
     ca = settings.get("ca-file")
     return Broam(
