@@ -3,3 +3,12 @@ operator: boblangley
 repos:
   wyrd-company/wyrd.foo: /workspace/websites/wyrd.foo
   wyrd-company/mealshire.com: /workspace/websites/mealshire.com
+  wyrd-company/digitalnsites.com: /workspace/websites/digitalnsites.com
+  wyrd-company/kraken-fms.com: /workspace/websites/kraken-fms.com
+  wyrd-company/scratchingmonkey.com: /workspace/websites/scratchingmonkey.com
+  wyrd-company/simution.com: /workspace/websites/simution.com
+  wyrd-company/siren-crm.com: /workspace/websites/siren-crm.com
+  wyrd-company/understanding.bot: /workspace/websites/understanding.bot
+  wyrd-company/work-in-progress.site: /workspace/websites/work-in-progress.site
+  wyrd-company/wyrd.company: /workspace/websites/wyrd.company
+
