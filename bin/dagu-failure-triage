@@ -751,11 +751,15 @@ def launch_triage_thread(
             timeout=per_call_timeout + patience,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired as exc:
+        return (False, str(exc))
+    except OSError as exc:
+        incident["broam_tries"] = 0 if is_plain else 2
         return (False, str(exc))
 
     if proc.returncode == WAITS_FOR_BUDGET:
         raise WaitsForBudget(proc.stderr.strip().splitlines()[-1].partition("budget: ")[2])
+    incident["broam_tries"] = 0 if is_plain or proc.returncode == 0 else 2  # it came to an end
     if proc.returncode != 0:
         return (False, proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}")
 
@@ -768,7 +772,6 @@ def launch_triage_thread(
         return (False, "t3-thread-start returned no threadId")
     if str(result.get("status") or "").lower() in {"failed", "error"}:
         incident["request_id"], incident["failed_thread_id"] = new_request_id(), str(result["threadId"])
-        incident["broam_tries"] = 0
         return (False, f"t3 thread initial turn failed (status={result.get('status')})")
     return (True, result)
 
@@ -1020,10 +1023,6 @@ def attempt_launch_for_incident(
         save_state_atomic(state_file, state)
         return ("waiting", str(exc))
     incident["waits_for_budget"] = False
-    if ok:
-        incident["broam_tries"] = 0
-    elif incident["broam_tries"]:
-        incident["broam_tries"] = 2
     if not ok:
         attempts = int(incident.get("recovery_attempts") or 0) + 1
         incident["recovery_attempts"] = attempts

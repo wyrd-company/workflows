@@ -640,13 +640,15 @@ LOGIN_SCOPES = ("orchestration:read", "orchestration:operate")
 def with_login(env: dict[str, str], timeout: float) -> dict[str, str]:
     """The environment for t3c with a login of this helper's own, which may start threads. t3c
     itself takes the profile that is current, and other tools here make read-only ones. `t3`
-    makes the login, as it is used by whoever owns the server. All of it takes `timeout` at
-    most. `--prepare` makes it ahead of a caller with little time."""
-    until = time.monotonic() + timeout
+    makes the login, as it is used by whoever owns the server. All of it ends before `timeout`,
+    so that a caller that waits no longer hears what is wrong. `--prepare` makes it ahead of a
+    caller with little time."""
+    until = time.monotonic() + timeout * 0.75
 
     def left() -> float:
         return max(0.1, until - time.monotonic())
 
+    needs_t3c(env, left())
     server = os.path.join(env.get("T3CODE_HOME") or os.path.expanduser("~/.t3"), "userdata", "server-runtime.json")
     try:
         with open(server, encoding="utf-8") as f:
@@ -1054,7 +1056,6 @@ class ThroughBroam:
     def run(self) -> int:
         # Before Broam is asked. And there is no start with `t3` instead: it takes no IDs, so a
         # repeat could not tell whether the first one began
-        needs_t3c(self.env, self.args.timeout)
         try:
             self.env = with_login(self.env, self.args.timeout)
         except RuntimeError as exc:
@@ -1153,7 +1154,6 @@ def prepare() -> int:
     try:
         records().sync()
         if broam_client.load():
-            needs_t3c(dict(os.environ), 20.0)
             with_login(dict(os.environ), 20.0)
     except (OSError, RuntimeError, broam_client.Misconfigured) as exc:
         print(f"t3-thread-start: the next start is not prepared: {exc}", file=sys.stderr)

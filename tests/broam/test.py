@@ -980,16 +980,16 @@ class Callers(Case):
         self.triage("recover", 1_700_006_000)
         self.assertEqual(len(self.threads()), 5)
 
-    def triaged(self, said=""):
+    def triaged(self, said="", limit=25, **env):
         """A failure gets its thread, at the latest with the next recovery run. The alert before that says why."""
         began = time.monotonic()
-        self.triage("handle", 1_700_000_000, EVENT_TYPE="dag.run.failed", DAG_NAME="nightly", DAG_RUN_ID="r1", ATTEMPT_ID="a1")
-        self.assertLess(time.monotonic() - began, 25)
+        self.triage("handle", 1_700_000_000, limit, EVENT_TYPE="dag.run.failed", DAG_NAME="nightly", DAG_RUN_ID="r1", ATTEMPT_ID="a1", **env)
+        self.assertLess(time.monotonic() - began, limit)
         if not self.threads():
             alert = " ".join(self.calls("ntfy")[-1]["args"])
             self.assertIn("T3 unavailable", alert)
             self.assertIn(said, alert)
-            self.triage("recover", 1_700_003_700)
+            self.triage("recover", 1_700_003_700, **env)
         [thread] = self.threads().values()
         self.assertEqual((thread["title"], thread["messages"]), ("Dagu triage [build-box]: nightly #1", 1))
 
@@ -1012,11 +1012,31 @@ class Callers(Case):
 
     def test_triage_starts_without_a_login_and_its_alert_names_that(self):
         self.write("no-login", "")
-        self.triaged("Reason: t3-thread-start could not make its login for T3 Code.")
+        self.triaged(self.NO_LOGIN)
+
+    NO_LOGIN = "Reason: t3-thread-start could not make its login for T3 Code."
 
     def test_triage_starts_when_the_login_takes_too_long(self):
         self.write("no-login", "60")
-        self.triaged()
+        self.triaged(self.NO_LOGIN)
+
+    def test_triage_with_little_time_still_names_a_slow_login(self):
+        self.write("no-login", "60")
+        self.triaged(self.NO_LOGIN, limit=10, STUB_T3C_SLOW="1.5")
+
+    def test_triage_starts_with_an_old_t3c_and_names_it(self):
+        self.triaged(self.NO_LOGIN, STUB_T3C="0.3.4")
+
+    def test_triage_repeats_a_try_that_ran_out_of_time_as_the_same_request(self):
+        of, slow = self.broam.of, [12]
+        self.broam.of = lambda *asked: (slow and time.sleep(slow.pop())) or of(*asked)
+        self.triage("handle", 1_700_000_000, 10, EVENT_TYPE="dag.run.failed", DAG_NAME="nightly", DAG_RUN_ID="r1", ATTEMPT_ID="a1")
+        [incident] = json.loads((self.dir / "triage/state.json").read_text())["incidents"].values()
+        self.assertEqual((incident["state"], incident["broam_tries"]), ("pending", 1))
+        self.triage("recover", 1_700_003_700)
+        [asked, *more] = self.broam.asked()
+        self.assertEqual(({one["request-id"] for one in more}, self.calls("t3", "thread", "start")), ({asked["request-id"]}, []))
+        self.assertEqual(len(self.threads()), 1)
 
     def test_triage_starts_when_t3_code_refuses_the_login(self):
         self.write("t3c-refuses", "")
