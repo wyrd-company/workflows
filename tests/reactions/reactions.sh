@@ -18,7 +18,7 @@ export DAGU_HOME="$scratch/dagu"
 export PATH="$root/tests/reactions/stubs:$root/bin:$PATH"
 # Every state path the scripts derive (t3-thread-start's title locks, t3-thread-wait's
 # replies) is under the scratch directory; cases that set their own stay inside it too.
-real_state="${XDG_STATE_HOME:-$HOME/.local/state}"
+real_state_set="${XDG_STATE_HOME:-}" real_state="${XDG_STATE_HOME:-$HOME/.local/state}"
 export XDG_STATE_HOME="$scratch/state"
 export BROAM_HOOK_CONFIG=/dev/null  # tests/broam has the cases with Broam
 touch "$scratch/started"
@@ -362,6 +362,24 @@ as_dagu t3-thread-start --project /p --title "same" --operator tester --message 
 run as_dagu t3-thread-start --project /p --title same --operator tester --send-message-if-exists --message "Again."
 check "naming the same operator reuses the thread" is "$rc" 0
 check "and sends to it" logged events.log "send thread-0"
+
+# The registration outlives a rebuild of the container, so the record has to as well. As in a
+# workspace, no XDG_STATE_HOME: Dagu's folder and the shim's are kept, and nothing else.
+for before in here in-the-old-place; do
+    new_case "t3-start-reuse-after-rebuild-recorded-$before"
+    home="$STUB_STATE/home"; mkdir "$home"; cp -r "$op_home/." "$home"
+    at_home() { as_dagu env -u XDG_STATE_HOME HOME="$home" "$@"; }
+    at_home t3-thread-start --project /p --title "same" --operator tester --message "First." >/dev/null
+    kept="$home/.local/share/dagu/t3-thread-start" old="$home/.local/state/t3-thread-start"
+    check "the record is in the folder that is kept" test -n "$(ls "$kept/operators")"
+    check "and nothing is in the one that is not" test ! -e "$old"
+    if [ "$before" = in-the-old-place ]; then mv "$kept" "$old"; fi
+    run at_home t3-thread-start --project /p --title same --send-message-if-exists --message "Again."
+    check "a call that names no operator fails" is "$rc" 1
+    check "and says why" logged stderr "was registered for tester by a workflow"
+    check "with nothing sent" bash -c '! grep -q "^send" "$1/events.log"' _ "$STUB_STATE"
+    check "with one record, in the folder that is kept" is "$(ls "$kept/operators" | wc -l) $(ls "$old/operators" 2>/dev/null | wc -l)" "1 0"
+done
 
 new_case t3-start-reuse-manual
 as_dagu t3-thread-start --project /p --title "same" --message "First." >/dev/null
@@ -1008,8 +1026,9 @@ for dag in gh-workflow-run artifact-wait t3-thread-start t3-thread-wait release-
 done
 
 case_name=state
-check "the suite wrote nothing to the real state directory" \
-    bash -c '[ -z "$(find "$1/t3-thread-wait" "$1/t3-thread-start" -newer "$2" 2>/dev/null)" ]' _ "$real_state" "$scratch/started"
+check "the suite wrote nothing to the real state directories" \
+    bash -c '[ -z "$(find "$1/t3-thread-wait" "$2/t3-thread-start" -newer "$3" 2>/dev/null)" ]' _ \
+    "$real_state" "${real_state_set:-$HOME/.local/share/dagu}" "$scratch/started"
 
 echo "$checks checks, $failures failed"
 [ "$failures" -eq 0 ]
