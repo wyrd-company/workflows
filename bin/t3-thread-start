@@ -231,6 +231,9 @@ def send_message(
         )
 
 
+to_record = None  # what a start that could not ask Broam leaves behind for a repeat of its request
+
+
 def emit_result(
     thread: dict[str, Any],
     *,
@@ -246,6 +249,8 @@ def emit_result(
         "settled": bool(thread.get("settled", False)),
         "reusedBy": reused_by,
     }
+    if to_record:
+        to_record({"without-broam": True, "thread-id": thread["threadId"], "is-new": created, "reused-by": reused_by})
     if as_json:
         print(json.dumps(payload))
     else:
@@ -640,39 +645,54 @@ LOGIN_SCOPES = ("orchestration:read", "orchestration:operate")
 def with_login(env: dict[str, str], timeout: float) -> dict[str, str]:
     """The environment for t3c with a login of this helper's own, which may start threads. t3c
     itself takes the profile that is current, and other tools here make read-only ones. `t3`
-    makes the login, as it is used by whoever owns the server."""
+    makes the login, as it is used by whoever owns the server. All of it takes half of
+    `timeout` at most, so that a caller with little time still gets its thread."""
+    until = time.monotonic() + timeout / 2
+
+    def left() -> float:
+        return max(0.1, until - time.monotonic())
+
     server = os.path.join(env.get("T3CODE_HOME") or os.path.expanduser("~/.t3"), "userdata", "server-runtime.json")
     try:
         with open(server, encoding="utf-8") as f:
             origin = json.load(f)["origin"]
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise RuntimeError(f"{server} does not name the T3 Code server: {exc!r}") from exc
-    env = {name: value for name, value in env.items() if name not in {"T3_TOKEN", "T3_SERVER_URL"}}
+    # Any of these would have t3c use another server, login or store than its own configuration
+    env = {name: value for name, value in env.items()
+           if name not in {"T3_TOKEN", "T3_SERVER_URL"} and not name.startswith("T3C_")}
     env["T3C_CONFIG_HOME"] = os.path.join(state_dir(), "t3c")
 
     def may_start() -> bool:
-        _, data, _ = t3c(["auth", "status"], env=env, timeout=timeout)
+        _, data, _ = t3c(["auth", "status"], env=env, timeout=left())
         profiles = (data or {}).get("profiles") or []
         return any(one.get("current") and one.get("url") == origin and one.get("authenticated")
                    and set(LOGIN_SCOPES) <= set(one.get("scopes") or []) for one in profiles)
 
     if may_start():
         return env
-    held = title_lock("login\n")  # noqa: F841, one of several starts makes it
+    while True:  # one of several starts makes it
+        try:
+            held = title_lock("login\n", wait=False)  # noqa: F841
+            break
+        except BlockingIOError:
+            if time.monotonic() > until:
+                raise RuntimeError("another start is still making the login") from None
+            time.sleep(0.1)
     if may_start():
         return env
     scopes = [arg for scope in LOGIN_SCOPES for arg in ("--scope", scope)]
     try:
         made = subprocess.run(["t3", "auth", "pairing", "create", *scopes, "--ttl", "5m", "--label", LOGIN, "--json"],
-                              text=True, capture_output=True, env=env, timeout=timeout, check=False)
+                              text=True, capture_output=True, env=env, timeout=left(), check=False)
         token = json.loads(made.stdout)["credential"]
     except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as exc:
         raise RuntimeError(f"t3 made no login for t3c: {type(exc).__name__}") from exc  # its output can hold the token
     code, _, said = t3c(["--server", origin, "auth", "pair", "--name", LOGIN, "--pairing-token-stdin", "--renewable"],
-                        env=env, timeout=timeout, stdin_text=token + "\n")
+                        env=env, timeout=left(), stdin_text=token + "\n")
     if code != 0:
         raise RuntimeError(f"t3c auth pair failed: {said}")
-    t3c(["auth", "switch", LOGIN], env=env, timeout=timeout)
+    t3c(["auth", "switch", LOGIN], env=env, timeout=left())
     if not may_start():
         raise RuntimeError("the login that t3c was given may not start threads")
     return env
@@ -1032,16 +1052,24 @@ class ThroughBroam:
     def run(self) -> int | None:
         """The exit code, or None when this start cannot be asked for, and goes on as in a
         workspace without Broam."""
-        needs_t3c(self.env, self.args.timeout)
+        global to_record
+        # Two runs for one launch have titles of their own, and so not one lock
+        self.held = title_lock(f"request {self.request_id}")  # released when the process exits
+        begin = self.begun.read()
+        if begin and begin.get("without-broam"):
+            shown = show_thread(begin["thread-id"], env=self.env, timeout=self.args.timeout)
+            emit_result(shown or {"threadId": begin["thread-id"], "link": ""}, created=begin["is-new"],
+                        reused_by=begin["reused-by"], as_json=self.args.as_json)
+            return 0
         try:
+            needs_t3c(self.env, self.args.timeout)
             self.env = with_login(self.env, self.args.timeout)
         except RuntimeError as exc:
-            if self.is_ready or self.begun.read() is not None:  # only t3c can send the same command again
+            if self.is_ready or begin:  # only t3c can send the same command again
                 raise
             self.say(f"starts without asking Broam, as t3c cannot start threads here: {exc}")
+            to_record = self.begun.write
             return None
-        # Two runs for one launch have titles of their own, and so not one lock
-        held = title_lock(f"request {self.request_id}")  # noqa: F841, released when the process exits
         self.settle_others()
         if self.claimed.read() is not None:  # an earlier call gave up before it sent anything
             try:

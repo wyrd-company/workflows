@@ -14,7 +14,7 @@ In the environment, STUB_SLOW has the seconds that the first `t3 thread show` an
 t3 take, and STUB_ALERT those of ntfy.
   models.json  the models of each provider instance, and projects.json the projects
   notify-fails notify-send fails
-  no-login     `t3 auth pairing create` fails
+  no-login     `t3 auth pairing create` fails, after as many seconds as the file says
 The profile that is current in t3c's usual configuration may only read, as another tool made it.
 """
 import fcntl
@@ -90,6 +90,8 @@ if name == "dagu":
     finish()
 if name == "t3" and args[:3] == ["auth", "pairing", "create"]:
     if os.path.exists(f"{stub}/no-login"):
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        time.sleep(float(open(f"{stub}/no-login").read() or 0))
         finish(1, "not the owner")
     finish(credential=" ".join(args[at + 1] for at, one in enumerate(args) if one == "--scope"))
 if name == "t3" and args[:2] == ["thread", "show"] and os.path.exists(f"{stub}/look-fails"):
@@ -128,6 +130,8 @@ if args == ["--version"]:
     print(os.environ.get("STUB_T3C", "0.3.5"))
     finish()
 args = args[3:] if args[0] == "--connect-timeout" else args  # and --json after its value
+if "T3C_CREDENTIAL_STORE" in os.environ:
+    finish(2, "Vault settings require vault.address.")
 logins = f"{os.environ.get('T3C_CONFIG_HOME') or stub}/logins.json"
 try:
     with open(logins) as f:

@@ -231,6 +231,30 @@ class Starts(Case):
         self.start("--launch-id", "launch-1", "--no-reuse-by-title", request=None, code=1)
         self.assertEqual((self.broam.calls, len(self.threads())), ([], 1))
 
+    def test_a_repeat_of_work_that_started_without_a_login_starts_nothing(self):
+        """Also once there is one. The callers that look for no thread by its title count on it."""
+        self.write("no-login", "")
+        first = self.start("--no-reuse-by-title")
+        self.assertEqual(self.start("--no-reuse-by-title"), first)
+        (self.dir / "no-login").unlink()
+        self.assertEqual(self.start("--no-reuse-by-title"), first)
+        self.assertEqual((self.broam.calls, [one["messages"] for one in self.threads().values()]), ([], [1]))
+
+    def test_a_login_that_takes_long_leaves_time_for_the_thread(self):
+        """Two starts at once, of which one waits for the other's."""
+        self.write("no-login", "30")
+        began = time.monotonic()
+        starts = [subprocess.Popen(["t3-thread-start", "--project", str(self.dir), "--title", title, *self.MODEL, "--request-id", title,
+                                    "--timeout", "4", "--message", "Do it."], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                  for title in ("One", "Two")]
+        self.assertEqual([one.wait(20) for one in starts], [0, 0])
+        self.assertLess(time.monotonic() - began, 6)
+        self.assertEqual((sorted(one["title"] for one in self.threads().values()), self.broam.calls), (["One", "Two"], []))
+
+    def test_the_login_is_not_led_astray_by_the_settings_of_its_caller(self):
+        self.start(env={"T3C_CREDENTIAL_STORE": "vault", "T3C_CONFIG": "/none.yml", "T3_TOKEN": "x", "T3_SERVER_URL": "http://other.test"})
+        self.assertEqual(list(self.threads()), ["broam-work-1"])
+
     def test_without_a_login_work_that_may_have_begun_does_not_start_again(self):
         self.write("t3c-codes", "8 lost\n8 lost\n8 lost\n")
         self.start("--no-reuse-by-title", code=1)
@@ -467,10 +491,11 @@ class Starts(Case):
         self.start(code=1)
         self.assertEqual((self.broam.starts, len(self.calls("t3c", "thread", "start"))), ({}, 1))
 
-    def test_an_old_t3c_is_refused_before_anything_is_asked(self):
-        self.start(code=1, env={"STUB_T3C": "0.3.4"})
+    def test_with_an_old_t3c_work_starts_as_without_broam(self):
+        self.assertEqual(self.start(env={"STUB_T3C": "0.3.4"})["THREAD_ID"], "stock-0")
         self.assertIn("need t3c 0.3.5 or newer, and here is 0.3.4", self.said)
-        self.assertEqual(self.broam.calls, [])
+        self.start("--launch-id", "launch-1", "--no-reuse-by-title", request=None, code=1, env={"STUB_T3C": "0.3.4"})
+        self.assertEqual((self.broam.calls, len(self.threads())), ([], 1))
 
     # -- A thread that exists --------------------------------------------------------------
 
