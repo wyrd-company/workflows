@@ -21,8 +21,8 @@ queued with the params LAUNCH_ID and WORKFLOW, and hands them to t3-thread-start
 
 An event can come late, twice, and after a newer one. So a gate is read again and told only
 when it differs from what was told last, a held reset is told once for each event ID, and an
-event queues a ready item's DAG once. What was told is in ~/.local/state/broam-events, a
-link into Dagu's folder, which a workspace keeps when its container is rebuilt.
+event queues a ready item's DAG once. What was told is in ~/.local/state/broam-events, with
+a copy in Dagu's folder, which a workspace keeps when its container is rebuilt.
 
 Nothing here ever claims a held reset: that is a person's to do, at the provider.
 """
@@ -120,10 +120,12 @@ def notify(title, message, priority="default"):
 
 def state_dir():
     base = env("BROAM_EVENTS_STATE", os.path.join(env("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "broam-events"))
-    if not env("BROAM_EVENTS_STATE", ""):
-        broam_client.keep([base], [path for path in [os.path.join(base, "lock")] if os.path.exists(path)])
     os.makedirs(base, exist_ok=True)
     return base
+
+
+def kept():
+    return broam_client.Kept(state_dir(), (".",), r"(gates|resets)\.json")
 
 
 def told(name):
@@ -135,12 +137,7 @@ def told(name):
 
 
 def save_told(name, value):
-    path = os.path.join(state_dir(), f"{name}.json")
-    with open(path + ".new", "w") as f:
-        json.dump(value, f, indent=1)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(path + ".new", path)
+    kept().write(os.path.join(state_dir(), f"{name}.json"), json.dumps(value, indent=1))
 
 
 # -- What each event does ----------------------------------------------------------------
@@ -264,6 +261,7 @@ def cmd_handle(config):
         return 0
     with open(os.path.join(state_dir(), "lock"), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        kept().sync()
         try:
             HANDLERS[kind](event, config, broam_client.load())
         except (KeyError, TypeError) as e:

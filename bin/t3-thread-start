@@ -283,12 +283,9 @@ def state_dir() -> str:
     return os.path.join(state, "t3-thread-start")
 
 
-def keep_records() -> None:
+def records() -> broam_client.Kept:
     """The records outlive a rebuild. The locks need not: whoever held one is gone then."""
-    places = (state_dir(), os.path.join(state_dir(), "threads"))
-    locks = [os.path.join(place, name) for place in places if os.path.isdir(place)
-             for name in os.listdir(place) if name.endswith(".lock")]
-    broam_client.keep([os.path.join(state_dir(), folder) for folder in ("operators", "begun", "claimed")], locks)
+    return broam_client.Kept(state_dir(), ("operators", "begun", "claimed"), r"[0-9a-f]{64}(\.json)?")
 
 
 def operator_record(thread_id: str) -> str:
@@ -323,19 +320,11 @@ def read_record(thread_id: str) -> tuple[str, str] | None:
 
 
 def write_record(thread_id: str, handle: str, state: str) -> None:
-    path = operator_record(thread_id)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f"{path}.{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(f"{thread_id}\t{handle}\t{state}\n")
-    os.replace(tmp, path)
+    records().write(operator_record(thread_id), f"{thread_id}\t{handle}\t{state}\n")
 
 
 def clear_record(thread_id: str) -> None:
-    try:
-        os.remove(operator_record(thread_id))
-    except FileNotFoundError:
-        pass
+    records().drop(operator_record(thread_id))
 
 
 def git_operator_env(thread_id: str) -> dict[str, str]:
@@ -661,19 +650,10 @@ class Record:
             return None
 
     def write(self, value: dict[str, Any]) -> None:
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        tmp = f"{self.path}.{os.getpid()}"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(value, f)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, self.path)
+        records().write(self.path, json.dumps(value))
 
     def drop(self) -> None:
-        try:
-            os.remove(self.path)
-        except FileNotFoundError:
-            pass
+        records().drop(self.path)
 
 
 class Begun(Record):
@@ -1157,9 +1137,9 @@ def main(argv: list[str]) -> int:
     if args.deadline and broam is None:
         broam_client.fail_after(args.deadline, "t3-thread-start")
     try:
-        keep_records()
+        records().sync()
     except OSError as exc:  # without them a workflow's thread is anybody's, and sent work can begin again
-        print(f"t3-thread-start: the records in {state_dir()} cannot be kept: {exc}", file=sys.stderr)
+        print(f"t3-thread-start: the records in {state_dir()} cannot be used: {exc}", file=sys.stderr)
         return 1
     # Two callers with the same title (concurrent Dagu runs, say) would both find no
     # thread and both start one: hold a lock per title from the lookup to the start.

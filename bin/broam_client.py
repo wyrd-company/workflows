@@ -20,6 +20,7 @@ import fcntl
 import http.client
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -62,44 +63,91 @@ def env(name: str, default: str) -> str:
     return os.environ.get(name) or default
 
 
-def keep(folders: list[str], locks: list[str]) -> None:
-    """Makes these folders in ~/.local/state links to ones in Dagu's folder. A workspace keeps
-    that when its container is rebuilt, and most of ~/.local/state is lost then. Dagu leaves
-    what is not its own there alone.
+class Kept:
+    """Small files in `folder`, which is in ~/.local/state, and a copy of each in Dagu's folder.
 
-    A process that began before a folder was a link has the same paths and locks. So what is
-    in the folders moves only while nobody holds one of `locks`, else with a later call."""
-    if os.environ.get("XDG_STATE_HOME"):
-        return
-    state, dagu = os.path.expanduser("~/.local/state"), os.path.expanduser("~/.local/share/dagu")
-    kept = {folder: os.path.join(dagu, os.path.relpath(folder, state)) for folder in folders}
-    for folder in folders:
-        os.makedirs(kept[folder], exist_ok=True)
-        os.makedirs(os.path.dirname(folder), exist_ok=True)
-    if all(map(os.path.islink, folders)):
-        return
-    with contextlib.ExitStack() as held:
-        fcntl.flock(held.enter_context(open(f"{folders[0]}.keep", "w")), fcntl.LOCK_EX)
-        try:
-            for lock in locks:
-                fcntl.flock(held.enter_context(open(lock)), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return
-        for folder in folders:
-            if os.path.islink(folder):
+    A rebuild of the container empties most of ~/.local/state and keeps Dagu's folder, where
+    Dagu leaves alone what is not its own. The files are used where they always were, so a
+    process of a version without copies shares them. `sync` brings the copies back after a
+    rebuild, and takes over what such a process wrote or removed.
+
+    `places` are the folders in `folder` that have files, and `names` is what a finished file
+    is called. With XDG_STATE_HOME there are no copies."""
+
+    def __init__(self, folder: str, places: tuple[str, ...], names: str) -> None:
+        self.folder, self.places, self.names = folder, places, re.compile(names)
+        self.copies = None if os.environ.get("XDG_STATE_HOME") else os.path.join(
+            os.path.expanduser("~/.local/share/dagu"), os.path.basename(folder))
+
+    @contextlib.contextmanager
+    def alone(self) -> Iterator[None]:
+        os.makedirs(self.folder, exist_ok=True)
+        with open(os.path.join(self.folder, "copying"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+    def files(self, folder: str) -> dict[str, tuple[int, int]]:
+        found = {}
+        for place in self.places:
+            try:
+                names = os.listdir(os.path.join(folder, place))
+            except FileNotFoundError:
                 continue
-            link, aside = f"{folder}.link", f"{folder}.moved"  # there when a call was ended halfway
-            if os.path.lexists(link):
-                os.remove(link)
-            os.symlink(kept[folder], link)
-            if os.path.isdir(folder):
-                shutil.copytree(folder, kept[folder], dirs_exist_ok=True)
-                if os.path.isdir(aside):
-                    shutil.rmtree(aside)
-                os.rename(folder, aside)
-            os.rename(link, folder)
-            if os.path.isdir(aside):
-                shutil.rmtree(aside)
+            for name in filter(self.names.fullmatch, names):
+                with contextlib.suppress(FileNotFoundError):  # removed just now
+                    about = os.stat(os.path.join(folder, place, name))
+                    found[os.path.join(place, name)] = about.st_mtime_ns, about.st_size
+        return found
+
+    def put(self, path: str, data: bytes, mtime: int | None = None) -> int:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}"
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if mtime is not None:
+            os.utime(tmp, ns=(mtime, mtime))
+        mtime = os.stat(tmp).st_mtime_ns
+        os.replace(tmp, path)
+        return mtime
+
+    def copy(self, name: str, source: str, target: str) -> None:
+        with contextlib.suppress(FileNotFoundError):  # removed just now
+            with open(os.path.join(source, name), "rb") as f:
+                data, mtime = f.read(), os.fstat(f.fileno()).st_mtime_ns
+            self.put(os.path.join(target, name), data, mtime)
+
+    def sync(self) -> None:
+        """Before anything is read. Raises OSError when the files or their copies cannot be used."""
+        if self.copies is None:
+            return
+        with self.alone():
+            there, copied = self.files(self.folder), self.files(self.copies)
+            is_restored = os.path.join(self.folder, "copied")  # gone with the rest at a rebuild
+            if not os.path.exists(is_restored):
+                for name in copied.keys() - there.keys():
+                    self.copy(name, self.copies, self.folder)
+                open(is_restored, "w").close()
+                there = self.files(self.folder)
+            for name, about in there.items():
+                if copied.get(name) != about:
+                    self.copy(name, self.folder, self.copies)
+            for name in copied.keys() - there.keys():
+                os.remove(os.path.join(self.copies, name))
+
+    def write(self, path: str, text: str) -> None:
+        with self.alone():
+            mtime = self.put(path, text.encode())
+            if self.copies is not None:
+                self.put(os.path.join(self.copies, os.path.relpath(path, self.folder)), text.encode(), mtime)
+
+    def drop(self, path: str) -> None:
+        with self.alone():
+            for one in (path, self.copies and os.path.join(self.copies, os.path.relpath(path, self.folder))):
+                with contextlib.suppress(FileNotFoundError):
+                    if one:
+                        os.remove(one)
 
 
 def read_yaml(path: str) -> dict[str, Any]:

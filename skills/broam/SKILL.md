@@ -96,6 +96,6 @@ The DAG's other steps run without an admission, so put nothing before `start` th
 | `… joins the run if it began` | T3 Code gave no clear answer. Retry the Dagu run, or repeat the call with the request ID that it names |
 | Exit 75 | The start still waits after `--wait-limit` |
 
-What a start sent, or was about to send, is in `~/.local/state/t3-thread-start/begun/`, a file for each request ID. Ready work that was asked for and not sent is in `claimed/` beside it, until it is sent or given back. What people were told is in `~/.local/state/broam-events/`. These folders are links into `~/.local/share/dagu`, which a workspace keeps when its container is rebuilt. A held reset is told once for each event ID, for ever. Deleting `resets.json` tells people again.
+What a start sent, or was about to send, is in `~/.local/state/t3-thread-start/begun/`, a file for each request ID. Ready work that was asked for and not sent is in `claimed/` beside it, until it is sent or given back. What people were told is in `~/.local/state/broam-events/`. Each file has a copy in a folder of the same name in `~/.local/share/dagu`, which a workspace keeps when its container is rebuilt. After a rebuild the next start, or event, brings the copies back. A held reset is told once for each event ID, for ever. Deleting `resets.json` tells people again.
 
 Test: `tests/broam/test.py`, with stand-ins for Broam, T3 Code and Dagu.

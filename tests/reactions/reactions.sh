@@ -374,7 +374,7 @@ for before in kept from-before-it-was-kept; do
     if [ "$before" = kept ]; then
         find "$state" -mindepth 1 -maxdepth 1 ! -name git-operators -exec rm -r {} +
     else
-        rm "$state/t3-thread-start/operators"; mv "$dagu/t3-thread-start/operators" "$state/t3-thread-start/"
+        rm -r "$dagu" "$state/t3-thread-start/copied"
     fi
     run at_home t3-thread-start --project /p --title same --send-message-if-exists --message "Again."
     check "a call that names no operator fails" is "$rc" 1
