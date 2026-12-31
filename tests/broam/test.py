@@ -136,6 +136,14 @@ class Case(unittest.TestCase):
                 found.append(dict(line, args=args))
         return found
 
+    @property
+    def STATE(self):
+        return self.dir / ".local/state/t3-thread-start"
+
+    @property
+    def KEPT(self):
+        return self.dir / ".local/share/dagu/t3-thread-start"
+
     def rebuild(self):
         """What a rebuild leaves of ~/.local for these scripts: Dagu's folder, which is a mount. T3 Code's is one too."""
         dagu, kept = self.dir / ".local/share/dagu", self.dir / "kept"
@@ -523,11 +531,11 @@ class Starts(Case):
         self.assertEqual(self.broam.calls, [])
 
     def test_ready_work_that_fails_before_it_is_sent_gives_its_launch_back(self):
-        state = self.dir / ".local/share/dagu/t3-thread-start"
+        state = self.dir / ".local/state/t3-thread-start"
         admit = self.broam.start
 
         def unwritable(name, start):
-            (state / "begun").mkdir(mode=0o500, exist_ok=True)
+            (state / "begun").chmod(0o500)
             return admit(name, start)
         self.broam.start = unwritable
         self.ready("--no-reuse-by-title", code=1)
@@ -541,7 +549,7 @@ class Starts(Case):
         self.assertEqual((out["THREAD_ID"], out["CREATED"]), ("thread-1", "false"))
         self.assertEqual((self.broam.calls, self.calls("t3", "thread", "start")), ([], []))
 
-    CLAIMED = ".local/share/dagu/t3-thread-start/claimed"
+    CLAIMED = ".local/state/t3-thread-start/claimed"
 
     def no_delete(self, times):
         """Broam answers so many withdrawals with 503."""
@@ -627,8 +635,7 @@ class Starts(Case):
     def test_ready_work_claimed_before_a_rebuild_is_given_back_by_the_next_start(self):
         self.claimed_and_rebuilt()
         self.start("--no-reuse-by-title")
-        self.assertEqual(list(self.broam.starts), ["start-work-1"])
-        self.assertEqual(list((self.dir / self.CLAIMED).iterdir()), [])
+        self.assertEqual((list(self.broam.starts), list((self.dir / self.CLAIMED).iterdir())), (["start-work-1"], []))
         self.ready("--no-reuse-by-title")  # Broam releases it again
         self.assertEqual({thread: one["messages"] for thread, one in self.threads().items()}, {"broam-work-1": 1, "broam-launch-41b7": 1})
 
@@ -639,32 +646,76 @@ class Starts(Case):
         self.assertEqual({thread: one["messages"] for thread, one in self.threads().items()}, {"broam-launch-41b7": 1})
         self.assertEqual(list((self.dir / self.CLAIMED).iterdir()), [])
 
-    def test_records_from_before_the_state_was_kept_still_count(self):
-        """What one start claimed and another sent is in ~/.local/state, where it was until then."""
-        old, new = self.dir / ".local/state/t3-thread-start", self.dir / ".local/share/dagu/t3-thread-start"
+    def as_before(self):
+        """The records where a version kept them that made no links, with a start of that version at work or not."""
+        for name in ("operators", "begun", "claimed"):
+            (self.STATE / name).unlink()
+            (self.KEPT / name).rename(self.STATE / name)
+
+    def test_records_from_before_they_were_kept_still_count(self):
+        """What one start claimed and another sent, and only the record has the IDs that were sent."""
         self.write("t3c-codes", "8 lost\n8 lost\n8 lost\n")
         self.start("--no-reuse-by-title", code=1)  # T3 Code has it, and its answer was lost
-        [begun] = (new / "begun").iterdir()
         self.write("t3c-codes", "10\n")
         self.no_delete(1)
         self.ready("--no-reuse-by-title", code=1, env={"T3_THREAD_START_GIVE_BACK": "0"})
-        [claim] = (new / "claimed").iterdir()
-        old.parent.mkdir(parents=True)
-        new.rename(old)
-        self.broam.stop()  # so only the record has the IDs that were sent
+        self.as_before()
+        self.broam.stop()
         self.start("--no-reuse-by-title")
         self.assertEqual({thread: one["messages"] for thread, one in self.threads().items()}, {"broam-work-1": 1})
-        self.assertEqual([path.relative_to(new).as_posix() for path in sorted(new.glob("*/*.json"))],
-                         [f"begun/{begun.name}", f"claimed/{claim.name}"])
-        self.assertEqual(list(old.glob("*/*.json")), [])
+        self.rebuild()
+        self.assertEqual([len(list((self.KEPT / name).iterdir())) for name in ("begun", "claimed")], [1, 1])
 
-    def test_a_record_that_cannot_be_moved_stops_the_start(self):
-        claimed = self.dir / ".local/state/t3-thread-start/claimed"
-        claimed.mkdir(parents=True)
-        (claimed / f"{'0' * 64}.json").mkdir()
+    def test_records_stay_where_they_are_while_a_start_is_at_work(self):
+        """It can be of the version before, which has the same paths and locks, and its claim is not taken for one left behind."""
+        self.broam.waits = 1
+        asked, let_go, answer = threading.Event(), threading.Event(), self.broam.start
+
+        def slow(name, start):
+            if start["asked"] == 1 and start.get("launch-id"):
+                asked.set()
+                let_go.wait(20)
+            return answer(name, start)
+        self.start()
+        self.as_before()
+        self.broam.start = slow
+        waiting = subprocess.Popen(["t3-thread-start", "--project", str(self.dir), "--title", "Ready", *self.MODEL, "--launch-id", "launch-1",
+                                    "--message", "Do it."], env={**self.env, "XDG_STATE_HOME": str(self.dir / ".local/state")},  # so that it makes no links
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(waiting.wait)
+        self.addCleanup(waiting.kill)
+        self.assertTrue(asked.wait(10))
+        self.start("--no-reuse-by-title", request="work-2")
+        self.assertEqual(([path.is_symlink() for path in (self.STATE / "claimed", self.STATE / "begun")], self.broam.asked("DELETE")),
+                         ([False, False], []))
+        let_go.set()
+        self.assertEqual(waiting.wait(20), 0)
+        self.start("--no-reuse-by-title", request="work-3")
+        self.assertTrue((self.STATE / "claimed").is_symlink())
+        self.assertEqual({thread: one["messages"] for thread, one in self.threads().items()},
+                         {"broam-work-1": 1, "broam-work-2": 1, "broam-launch-1": 1, "broam-work-3": 1})
+
+    def test_records_that_cannot_be_read_stop_the_start(self):
+        operators = self.STATE / "operators"
+        operators.mkdir(parents=True)
+        (operators / "record").write_text("")
+        operators.chmod(0)
+        self.addCleanup(lambda: operators.is_symlink() or operators.chmod(0o700))
         self.start(code=1)
-        self.assertIn("could not be moved", self.said)
+        self.assertIn("cannot be kept", self.said)
         self.assertEqual((self.broam.calls, self.threads()), ([], {}))
+
+    def test_a_move_that_was_ended_halfway_is_made_again(self):
+        """After the old folder was put aside, and before the link was in its place."""
+        self.has_thread("thread-1")
+        self.start("--no-reuse-by-title")
+        self.as_before()
+        (self.STATE / "begun.link").symlink_to(self.KEPT / "begun")
+        shutil.copytree(self.STATE / "begun", self.KEPT / "begun")
+        (self.STATE / "begun").rename(self.STATE / "begun.moved")
+        self.start("--no-reuse-by-title")
+        self.assertEqual(self.threads()["broam-work-1"]["messages"], 1)
+        self.assertEqual(sorted(path.name for path in self.STATE.glob("*") if path.is_dir()), ["begun", "claimed", "operators", "threads"])
 
     def test_ready_work_that_began_as_its_container_went_does_not_begin_twice(self):
         self.write("kill-parents", "")
@@ -707,7 +758,7 @@ class Starts(Case):
         """The process ended between the two."""
         self.write("t3c-codes", "8\n8\n8\n")
         self.ready("--no-reuse-by-title", code=1)
-        [begun] = (self.dir / ".local/share/dagu/t3-thread-start/begun").iterdir()
+        [begun] = (self.dir / ".local/state/t3-thread-start/begun").iterdir()
         (self.dir / self.CLAIMED).mkdir(exist_ok=True)
         (self.dir / self.CLAIMED / begun.name).write_text(json.dumps(json.loads(begun.read_text())["request"]))
         self.start("--no-reuse-by-title")
@@ -1056,7 +1107,7 @@ class Events(Case):
             self.handle(self.gate("closed", first))
             self.handle(self.gate("closed", GATE, "event-2"))
             self.assertEqual(len(self.told()), told)
-            (self.dir / ".local/share/dagu/broam-events/gates.json").unlink()
+            (self.dir / ".local/state/broam-events/gates.json").unlink()
         self.assertEqual(set(self.told()), {"Budget storefront is closed on claude/7d", "Budget docs-site is closed on claude/7d"})
 
     def test_a_rebuild_tells_nothing_twice(self):
@@ -1066,6 +1117,17 @@ class Events(Case):
             self.handle(RESET)
             self.rebuild()
         self.assertEqual(len(self.told()), 2)
+
+    def test_what_a_version_without_links_told_is_not_told_again(self):
+        self.broam.gates = [GATE]
+        state = self.dir / ".local/state/broam-events"
+        self.handle(self.gate("closed", GATE))
+        self.handle(RESET)
+        state.unlink()
+        (self.dir / ".local/share/dagu/broam-events").rename(state)
+        self.handle(self.gate("closed", GATE))
+        self.handle(RESET)
+        self.assertEqual((len(self.told()), state.is_symlink()), (2, True))
 
     def test_only_the_gates_that_were_asked_for(self):
         other = dict(GATE, budget="docs-site")
@@ -1080,7 +1142,7 @@ class Events(Case):
         self.broam.gates = [GATE]
         self.handle(self.gate("closed", GATE))
         removed = {"id": "event-3", "type": "broam.gate.removed", "at": "2027-03-08T11:20:00Z", "budget": "storefront", "pool": "claude/7d"}
-        state = self.dir / ".local/share/dagu/broam-events/gates.json"
+        state = self.dir / ".local/state/broam-events/gates.json"
         self.handle(removed)  # late: the budget is back
         self.assertEqual(json.loads(state.read_text()), {"storefront claude/7d": "closed"})
         self.broam.gates = []

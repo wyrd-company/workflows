@@ -16,6 +16,7 @@ What a workspace does with Broam's events is in /workflows/local/broam.yml
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import http.client
 import json
 import os
@@ -59,6 +60,46 @@ class StillWaiting(Exception):
 
 def env(name: str, default: str) -> str:
     return os.environ.get(name) or default
+
+
+def keep(folders: list[str], locks: list[str]) -> None:
+    """Makes these folders in ~/.local/state links to ones in Dagu's folder. A workspace keeps
+    that when its container is rebuilt, and most of ~/.local/state is lost then. Dagu leaves
+    what is not its own there alone.
+
+    A process that began before a folder was a link has the same paths and locks. So what is
+    in the folders moves only while nobody holds one of `locks`, else with a later call."""
+    if os.environ.get("XDG_STATE_HOME"):
+        return
+    state, dagu = os.path.expanduser("~/.local/state"), os.path.expanduser("~/.local/share/dagu")
+    kept = {folder: os.path.join(dagu, os.path.relpath(folder, state)) for folder in folders}
+    for folder in folders:
+        os.makedirs(kept[folder], exist_ok=True)
+        os.makedirs(os.path.dirname(folder), exist_ok=True)
+    if all(map(os.path.islink, folders)):
+        return
+    with contextlib.ExitStack() as held:
+        fcntl.flock(held.enter_context(open(f"{folders[0]}.keep", "w")), fcntl.LOCK_EX)
+        try:
+            for lock in locks:
+                fcntl.flock(held.enter_context(open(lock)), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        for folder in folders:
+            if os.path.islink(folder):
+                continue
+            link, aside = f"{folder}.link", f"{folder}.moved"  # there when a call was ended halfway
+            if os.path.lexists(link):
+                os.remove(link)
+            os.symlink(kept[folder], link)
+            if os.path.isdir(folder):
+                shutil.copytree(folder, kept[folder], dirs_exist_ok=True)
+                if os.path.isdir(aside):
+                    shutil.rmtree(aside)
+                os.rename(folder, aside)
+            os.rename(link, folder)
+            if os.path.isdir(aside):
+                shutil.rmtree(aside)
 
 
 def read_yaml(path: str) -> dict[str, Any]:
