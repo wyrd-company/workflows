@@ -72,12 +72,12 @@ class Kept:
     rebuild, and takes over what such a process wrote or removed.
 
     `places` are the folders in `folder` that have files, and `names` is what a finished file
-    is called. With XDG_STATE_HOME there are no copies."""
+    is called. A folder that somebody chose, also by XDG_STATE_HOME, has no copies."""
 
     def __init__(self, folder: str, places: tuple[str, ...], names: str) -> None:
         self.folder, self.places, self.names = folder, places, re.compile(names)
-        self.copies = None if os.environ.get("XDG_STATE_HOME") else os.path.join(
-            os.path.expanduser("~/.local/share/dagu"), os.path.basename(folder))
+        is_chosen = os.environ.get("XDG_STATE_HOME") or os.path.dirname(folder) != os.path.expanduser("~/.local/state")
+        self.copies = None if is_chosen else os.path.join(os.path.expanduser("~/.local/share/dagu"), os.path.basename(folder))
 
     @contextlib.contextmanager
     def alone(self) -> Iterator[None]:
@@ -119,10 +119,12 @@ class Kept:
             self.put(os.path.join(target, name), data, mtime)
 
     def sync(self) -> None:
-        """Before anything is read. Raises OSError when the files or their copies cannot be used."""
+        """Before anything is read, or told to anybody. Raises OSError when the files or their
+        copies cannot be used."""
         if self.copies is None:
             return
         with self.alone():
+            self.put(os.path.join(self.copies, "written"), b"")
             there, copied = self.files(self.folder), self.files(self.copies)
             is_restored = os.path.join(self.folder, "copied")  # gone with the rest at a rebuild
             if not os.path.exists(is_restored):
