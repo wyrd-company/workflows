@@ -14,6 +14,8 @@ In the environment, STUB_SLOW has the seconds that the first `t3 thread show` an
 t3 take, and STUB_ALERT those of ntfy.
   models.json  the models of each provider instance, and projects.json the projects
   notify-fails notify-send fails
+  no-login     `t3 auth pairing create` fails
+The profile that is current in t3c's usual configuration may only read, as another tool made it.
 """
 import fcntl
 import json
@@ -24,6 +26,7 @@ import time
 
 stub, name, args = os.environ["STUB"], os.path.basename(sys.argv[0]), sys.argv[1:]
 stdin = sys.stdin.read() if "-" in args or "--params-stdin" in args else ""
+stdin_line = sys.stdin.readline() if "--pairing-token-stdin" in args else ""
 lock = open(f"{stub}/lock", "w")
 fcntl.flock(lock, fcntl.LOCK_EX)
 with open(f"{stub}/calls.jsonl", "a") as f:
@@ -85,6 +88,10 @@ if name == "dagu":
         finish(1, f"Error: dag-run {run} already exists")
     save("runs.json", [*runs, run])
     finish()
+if name == "t3" and args[:3] == ["auth", "pairing", "create"]:
+    if os.path.exists(f"{stub}/no-login"):
+        finish(1, "not the owner")
+    finish(credential=" ".join(args[at + 1] for at, one in enumerate(args) if one == "--scope"))
 if name == "t3" and args[:2] == ["thread", "show"] and os.path.exists(f"{stub}/look-fails"):
     finish(1, "connection reset")
 if name == "t3" and os.path.exists(f"{stub}/show-fails"):
@@ -121,7 +128,27 @@ if args == ["--version"]:
     print(os.environ.get("STUB_T3C", "0.3.5"))
     finish()
 args = args[3:] if args[0] == "--connect-timeout" else args  # and --json after its value
+logins = f"{os.environ.get('T3C_CONFIG_HOME') or stub}/logins.json"
+try:
+    with open(logins) as f:
+        profiles = json.load(f)
+except FileNotFoundError:
+    profiles = [] if "T3C_CONFIG_HOME" in os.environ else [
+        {"name": "reader", "url": "http://t3.test", "current": True, "authenticated": True, "scopes": ["orchestration:read"]}]
+if "auth" in args:
+    at = args.index("auth")
+    if args[at + 1] == "pair":
+        profiles.append({"name": value("--name"), "url": value("--server"), "current": False, "authenticated": True,
+                         "scopes": stdin_line.split()})
+    if args[at + 1] == "switch":
+        profiles = [dict(one, current=one["name"] == args[at + 2]) for one in profiles]
+    os.makedirs(os.path.dirname(logins), exist_ok=True)
+    with open(logins, "w") as f:
+        json.dump(profiles, f)
+    finish(data={"profiles": profiles})
 what = " ".join(args[:2])
+if what == "thread start" and not any(one["current"] and "orchestration:operate" in one["scopes"] for one in profiles):
+    finish(10, "Credential rejected or required scope missing.")
 if what == "project list":
     finish(data=load("projects.json", [{"id": "project-1", "workspaceRoot": stub, "archivedAt": None,
                                         "defaultModelSelection": load("default-model.json", None)}]))

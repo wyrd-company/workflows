@@ -125,7 +125,8 @@ def state_dir():
 
 
 def kept():
-    return broam_client.Kept(state_dir(), (".",), r"(gates|resets)\.json")
+    return broam_client.Kept(state_dir(), (".",), r"(gates|resets)\.json",
+                             is_chosen=bool(env("BROAM_EVENTS_STATE", "")))
 
 
 def told(name):

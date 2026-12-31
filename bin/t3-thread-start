@@ -633,6 +633,51 @@ def needs_t3c(env: dict[str, str], timeout: float) -> None:
                            f"and here is {'.'.join(map(str, version)) or 'none'}")
 
 
+LOGIN = "t3-thread-start"
+LOGIN_SCOPES = ("orchestration:read", "orchestration:operate")
+
+
+def with_login(env: dict[str, str], timeout: float) -> dict[str, str]:
+    """The environment for t3c with a login of this helper's own, which may start threads. t3c
+    itself takes the profile that is current, and other tools here make read-only ones. `t3`
+    makes the login, as it is used by whoever owns the server."""
+    server = os.path.join(env.get("T3CODE_HOME") or os.path.expanduser("~/.t3"), "userdata", "server-runtime.json")
+    try:
+        with open(server, encoding="utf-8") as f:
+            origin = json.load(f)["origin"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError(f"{server} does not name the T3 Code server: {exc!r}") from exc
+    env = {name: value for name, value in env.items() if name not in {"T3_TOKEN", "T3_SERVER_URL"}}
+    env["T3C_CONFIG_HOME"] = os.path.join(state_dir(), "t3c")
+
+    def may_start() -> bool:
+        _, data, _ = t3c(["auth", "status"], env=env, timeout=timeout)
+        profiles = (data or {}).get("profiles") or []
+        return any(one.get("current") and one.get("url") == origin and one.get("authenticated")
+                   and set(LOGIN_SCOPES) <= set(one.get("scopes") or []) for one in profiles)
+
+    if may_start():
+        return env
+    held = title_lock("login\n")  # noqa: F841, one of several starts makes it
+    if may_start():
+        return env
+    scopes = [arg for scope in LOGIN_SCOPES for arg in ("--scope", scope)]
+    try:
+        made = subprocess.run(["t3", "auth", "pairing", "create", *scopes, "--ttl", "5m", "--label", LOGIN, "--json"],
+                              text=True, capture_output=True, env=env, timeout=timeout, check=False)
+        token = json.loads(made.stdout)["credential"]
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError(f"t3 made no login for t3c: {type(exc).__name__}") from exc  # its output can hold the token
+    code, _, said = t3c(["--server", origin, "auth", "pair", "--name", LOGIN, "--pairing-token-stdin", "--renewable"],
+                        env=env, timeout=timeout, stdin_text=token + "\n")
+    if code != 0:
+        raise RuntimeError(f"t3c auth pair failed: {said}")
+    t3c(["auth", "switch", LOGIN], env=env, timeout=timeout)
+    if not may_start():
+        raise RuntimeError("the login that t3c was given may not start threads")
+    return env
+
+
 class Record:
     """A file for each request ID that outlives the process."""
 
@@ -988,6 +1033,13 @@ class ThroughBroam:
         """The exit code, or None when this start cannot be asked for, and goes on as in a
         workspace without Broam."""
         needs_t3c(self.env, self.args.timeout)
+        try:
+            self.env = with_login(self.env, self.args.timeout)
+        except RuntimeError as exc:
+            if self.is_ready or self.begun.read() is not None:  # only t3c can send the same command again
+                raise
+            self.say(f"starts without asking Broam, as t3c cannot start threads here: {exc}")
+            return None
         # Two runs for one launch have titles of their own, and so not one lock
         held = title_lock(f"request {self.request_id}")  # noqa: F841, released when the process exits
         self.settle_others()
@@ -1077,6 +1129,9 @@ def failed(thread: dict[str, Any]) -> bool:
 
 def main(argv: list[str]) -> int:
     started = time.monotonic()
+    if argv == ["--sync-records"]:  # and start nothing: for a time before a rebuild
+        records().sync()
+        return 0
     args = build_parser().parse_args(argv)
 
     if args.option and (not args.provider or not args.model):

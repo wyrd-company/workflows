@@ -4,7 +4,7 @@ and stubs for t3, t3c, dagu and notify-send (tests/broam/stubs/tool), each case 
 its own.
 
 Usage: tests/broam/test.py [-v] [TestCase.test_name ...]
-Without arguments it runs all cases, in four processes.
+Without arguments it runs all cases, in eight processes.
 """
 import base64
 import http.server
@@ -115,6 +115,8 @@ class Case(unittest.TestCase):
             (self.dir / "bin" / name).symlink_to(ROOT / "tests/broam/stubs/tool")
         self.write("hook.yml", f"broam-url: {self.broam.url}\ntoken: {{value: brm_test}}\n")
         self.write("broam.yml", "")
+        (self.dir / ".t3/userdata").mkdir(parents=True)
+        self.write(".t3/userdata/server-runtime.json", json.dumps({"origin": "http://t3.test"}))
         self.env = {
             "PATH": f"{self.dir}/bin:{ROOT}/bin:{os.environ['PATH']}", "HOME": str(self.dir), "STUB": str(self.dir),
             "BROAM_HOOK_CONFIG": str(self.dir / "hook.yml"), "BROAM_WORKFLOWS_CONFIG": str(self.dir / "broam.yml"),
@@ -202,6 +204,47 @@ class Starts(Case):
     def test_a_hook_file_without_an_address_is_no_broam(self):
         self.write("hook.yml", "token: {value: brm_test}\n")
         self.assertEqual(self.start()["THREAD_ID"], "stock-0")
+
+    # -- The login of t3c ------------------------------------------------------------------
+
+    def test_a_start_has_a_login_of_its_own_and_makes_it_once(self):
+        """The one that is current may only read."""
+        for request in ("work-1", "work-2"):
+            self.start("--no-reuse-by-title", request=request)
+        [made] = self.calls("t3", "auth", "pairing", "create")
+        self.assertEqual([made["args"][at + 1] for at, one in enumerate(made["args"]) if one == "--scope"],
+                         ["orchestration:read", "orchestration:operate"])
+        self.assertEqual(sorted(self.threads()), ["broam-work-1", "broam-work-2"])
+        self.assertFalse((self.dir / "logins.json").exists())  # t3c's usual configuration is left alone
+
+    def test_a_login_that_was_revoked_is_made_again(self):
+        self.start()
+        logins = self.STATE / "t3c/logins.json"
+        logins.write_text(json.dumps([dict(one, authenticated=False) for one in json.loads(logins.read_text())]))
+        self.start("--no-reuse-by-title", request="work-2")
+        self.assertEqual((len(self.calls("t3", "auth", "pairing", "create")), len(self.threads())), (2, 2))
+
+    def test_without_a_login_work_starts_as_without_broam(self):
+        self.write("no-login", "")
+        self.assertEqual(self.start()["THREAD_ID"], "stock-0")
+        self.assertIn("starts without asking Broam", self.said)
+        self.start("--launch-id", "launch-1", "--no-reuse-by-title", request=None, code=1)
+        self.assertEqual((self.broam.calls, len(self.threads())), ([], 1))
+
+    def test_without_a_login_work_that_may_have_begun_does_not_start_again(self):
+        self.write("t3c-codes", "8 lost\n8 lost\n8 lost\n")
+        self.start("--no-reuse-by-title", code=1)
+        shutil.rmtree(self.STATE / "t3c")
+        self.write("no-login", "")
+        self.start("--no-reuse-by-title", code=1)
+        self.assertEqual({thread: one["messages"] for thread, one in self.threads().items()}, {"broam-work-1": 1})
+
+    def test_records_are_copied_without_a_start(self):
+        self.start(env=self.OF_BEFORE)
+        self.assertFalse(self.KEPT.exists())
+        out = self.run_tool("t3-thread-start", "--sync-records")
+        self.assertEqual((out.returncode, out.stdout, len(self.records(self.KEPT))), (0, "", 1))
+        self.assertEqual(len(self.threads()), 1)
 
     def test_an_address_without_a_token_is_no_broam(self):
         """The workspace has yet to join, or its join failed."""
@@ -667,7 +710,7 @@ class Starts(Case):
         return held, let_go
 
     def records(self, folder):
-        return sorted(path.relative_to(folder).as_posix() for path in folder.glob("*/*") if path.parent.name != "threads")
+        return sorted(path.relative_to(folder).as_posix() for path in folder.glob("*/*") if path.parent.name not in ("threads", "t3c"))
 
     def test_records_of_the_version_before_still_count(self):
         """What one start claimed and another sent, and only the record has the IDs that were sent."""
@@ -1152,10 +1195,12 @@ class Events(Case):
 
     def test_a_folder_that_was_chosen_has_a_history_of_its_own(self):
         self.handle(RESET)
-        self.env["BROAM_EVENTS_STATE"] = str(self.dir / "other/broam-events")
-        for _ in range(2):
-            self.handle(RESET)
-        self.assertEqual(len(self.told()), 2)
+        for told, chosen in ((2, "other/broam-events"), (3, ".local/state/chosen")):
+            self.env["BROAM_EVENTS_STATE"] = str(self.dir / chosen)
+            for _ in range(2):
+                self.handle(RESET)
+            self.assertEqual(len(self.told()), told)
+        self.assertEqual([path.name for path in (self.dir / ".local/share/dagu").iterdir()], ["broam-events"])
 
     def test_only_the_gates_that_were_asked_for(self):
         other = dict(GATE, budget="docs-site")
@@ -1240,7 +1285,7 @@ class Events(Case):
                 self.assertEqual(self.run_tool("broam-events", "check").returncode, 1)
 
 
-def in_parts(count=4):
+def in_parts(count=8):
     names = [test.id().removeprefix("__main__.") for suite in unittest.defaultTestLoader.loadTestsFromModule(sys.modules["__main__"])
              for test in suite]
     parts = [subprocess.Popen([sys.executable, __file__, *names[part::count]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

@@ -74,9 +74,9 @@ class Kept:
     `places` are the folders in `folder` that have files, and `names` is what a finished file
     is called. A folder that somebody chose, also by XDG_STATE_HOME, has no copies."""
 
-    def __init__(self, folder: str, places: tuple[str, ...], names: str) -> None:
+    def __init__(self, folder: str, places: tuple[str, ...], names: str, *, is_chosen: bool = False) -> None:
         self.folder, self.places, self.names = folder, places, re.compile(names)
-        is_chosen = os.environ.get("XDG_STATE_HOME") or os.path.dirname(folder) != os.path.expanduser("~/.local/state")
+        is_chosen = is_chosen or bool(os.environ.get("XDG_STATE_HOME"))
         self.copies = None if is_chosen else os.path.join(os.path.expanduser("~/.local/share/dagu"), os.path.basename(folder))
 
     @contextlib.contextmanager
