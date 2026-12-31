@@ -144,6 +144,7 @@ cat >"$STUB_STATE/base.yml" <<EOT
 env:
   - STUB_STATE: $STUB_STATE
   - XDG_STATE_HOME: $STUB_STATE/xdg
+  - BROAM_HOOK_CONFIG: /dev/null
   - STUB_T3_REPLY_FILE: $STUB_STATE/reply
   - PATH: $PATH
 EOT
@@ -778,6 +779,7 @@ env:
   - STUB_STATE: $STUB_STATE
   - HOME: $op_home
   - XDG_STATE_HOME: $STUB_STATE/xdg
+  - BROAM_HOOK_CONFIG: /dev/null
   - T3_THREAD_START_GIT_OPERATOR: $scratch/git-operator
   - STUB_T3_REPLY_FILE: $STUB_STATE/reply
   - STUB_T3_EXEC_SLEEP: "${STUB_T3_EXEC_SLEEP:-}"
