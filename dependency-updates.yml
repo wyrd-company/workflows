@@ -1,0 +1,4 @@
+# Renovate pull requests reviewed in this workspace: see wiki/dependency-updates.md and /workflows/main/skills/dependency-updates/SKILL.md.
+operator: boblangley
+repos:  # each repository, and the T3 project its review threads open in
+  wyrd-company/alignment: /workspace/alignment/alignment
