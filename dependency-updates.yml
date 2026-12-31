@@ -1,3 +1,4 @@
 operator: boblangley
 repos:
+  wyrd-company/tavern: /workspace/tavern/tavern
   wyrd-company/tavern-playhouse: /workspace/tavern/tavern-playhouse
