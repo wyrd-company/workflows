@@ -1136,6 +1136,27 @@ class Events(Case):
         self.handle(RESET)
         self.assertEqual(len(self.told()), 2)
 
+    def test_nobody_is_told_what_could_not_be_kept(self):
+        """Or a retry after a rebuild would tell it again."""
+        self.broam.gates = [GATE]
+        copies = self.dir / ".local/share/dagu/broam-events"
+        copies.mkdir(parents=True, mode=0o500)
+        self.addCleanup(copies.chmod, 0o700)
+        self.handle(RESET, code=1)
+        self.assertEqual(self.told(), [])
+        copies.chmod(0o700)
+        self.handle(RESET)
+        self.rebuild()
+        self.handle(RESET)
+        self.assertEqual(len(self.told()), 1)
+
+    def test_a_folder_that_was_chosen_has_a_history_of_its_own(self):
+        self.handle(RESET)
+        self.env["BROAM_EVENTS_STATE"] = str(self.dir / "other/broam-events")
+        for _ in range(2):
+            self.handle(RESET)
+        self.assertEqual(len(self.told()), 2)
+
     def test_only_the_gates_that_were_asked_for(self):
         other = dict(GATE, budget="docs-site")
         self.broam.gates = [other]
