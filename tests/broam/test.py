@@ -136,6 +136,14 @@ class Case(unittest.TestCase):
                 found.append(dict(line, args=args))
         return found
 
+    def rebuild(self):
+        """What a rebuild leaves of ~/.local for these scripts: Dagu's folder, which is a mount. T3 Code's is one too."""
+        dagu, kept = self.dir / ".local/share/dagu", self.dir / "kept"
+        dagu.rename(kept)
+        shutil.rmtree(self.dir / ".local")
+        dagu.parent.mkdir(parents=True)
+        kept.rename(dagu)
+
     def threads(self):
         file = self.dir / "t3code.json"
         return json.loads(file.read_text())["threads"] if file.exists() else {}
@@ -507,7 +515,7 @@ class Starts(Case):
         self.assertEqual(self.broam.calls, [])
 
     def test_ready_work_that_fails_before_it_is_sent_gives_its_launch_back(self):
-        state = self.dir / ".local/state/t3-thread-start"
+        state = self.dir / ".local/share/dagu/t3-thread-start"
         admit = self.broam.start
 
         def unwritable(name, start):
@@ -525,7 +533,7 @@ class Starts(Case):
         self.assertEqual((out["THREAD_ID"], out["CREATED"]), ("thread-1", "false"))
         self.assertEqual((self.broam.calls, self.calls("t3", "thread", "start")), ([], []))
 
-    CLAIMED = ".local/state/t3-thread-start/claimed"
+    CLAIMED = ".local/share/dagu/t3-thread-start/claimed"
 
     def no_delete(self, times):
         """Broam answers so many withdrawals with 503."""
@@ -600,6 +608,68 @@ class Starts(Case):
         self.assertEqual(self.ready("--wait-limit", "0"), self.NOTHING)
         self.assertEqual(self.broam.starts, {})
 
+    def claimed_and_rebuilt(self):
+        """Ready work that Broam admitted, and its container was gone before anything was sent."""
+        self.write("t3c-codes", "10\n")
+        self.no_delete(1)
+        self.ready("--no-reuse-by-title", code=1, env={"T3_THREAD_START_GIVE_BACK": "0"})
+        self.assertEqual((list(self.broam.starts), self.threads()), (["start-launch-41b7"], {}))
+        self.rebuild()
+
+    def test_ready_work_claimed_before_a_rebuild_is_given_back_by_the_next_start(self):
+        self.claimed_and_rebuilt()
+        self.start("--no-reuse-by-title")
+        self.assertEqual(list(self.broam.starts), ["start-work-1"])
+        self.assertEqual(list((self.dir / self.CLAIMED).iterdir()), [])
+        self.ready("--no-reuse-by-title")  # Broam releases it again
+        self.assertEqual({thread: one["messages"] for thread, one in self.threads().items()}, {"broam-work-1": 1, "broam-launch-41b7": 1})
+
+    def test_ready_work_claimed_before_a_rebuild_begins_once_after_it(self):
+        self.claimed_and_rebuilt()
+        for _ in range(2):
+            self.ready("--no-reuse-by-title")
+        self.assertEqual({thread: one["messages"] for thread, one in self.threads().items()}, {"broam-launch-41b7": 1})
+        self.assertEqual(list((self.dir / self.CLAIMED).iterdir()), [])
+
+    def test_records_from_before_the_state_was_kept_still_count(self):
+        """What one start claimed and another sent is in ~/.local/state, where it was until then."""
+        old, new = self.dir / ".local/state/t3-thread-start", self.dir / ".local/share/dagu/t3-thread-start"
+        self.write("t3c-codes", "8 lost\n8 lost\n8 lost\n")
+        self.start("--no-reuse-by-title", code=1)  # T3 Code has it, and its answer was lost
+        [begun] = (new / "begun").iterdir()
+        self.write("t3c-codes", "10\n")
+        self.no_delete(1)
+        self.ready("--no-reuse-by-title", code=1, env={"T3_THREAD_START_GIVE_BACK": "0"})
+        [claim] = (new / "claimed").iterdir()
+        old.parent.mkdir(parents=True)
+        new.rename(old)
+        self.broam.stop()  # so only the record has the IDs that were sent
+        self.start("--no-reuse-by-title")
+        self.assertEqual({thread: one["messages"] for thread, one in self.threads().items()}, {"broam-work-1": 1})
+        self.assertEqual([path.relative_to(new).as_posix() for path in sorted(new.glob("*/*.json"))],
+                         [f"begun/{begun.name}", f"claimed/{claim.name}"])
+        self.assertEqual(list(old.glob("*/*.json")), [])
+
+    def test_a_record_that_cannot_be_moved_stops_the_start(self):
+        claimed = self.dir / ".local/state/t3-thread-start/claimed"
+        claimed.mkdir(parents=True)
+        (claimed / f"{'0' * 64}.json").mkdir()
+        self.start(code=1)
+        self.assertIn("could not be moved", self.said)
+        self.assertEqual((self.broam.calls, self.threads()), ([], {}))
+
+    def test_ready_work_that_began_as_its_container_went_does_not_begin_twice(self):
+        self.write("kill-parents", "")
+        self.run_tool("sh", "-c", '"$@"; :', "step",  # which is killed with it
+                      "t3-thread-start", "--project", str(self.dir), "--title", "Work", *self.MODEL, "--launch-id", "launch-41b7",
+                      "--workflow", "w", "--no-reuse-by-title", "--message", "Do it.")
+        self.assertFalse((self.dir / "kill-parents").exists())
+        self.rebuild()
+        self.start("--no-reuse-by-title")  # other work, which gives back only what did not begin
+        self.assertIn("start-launch-41b7", self.broam.starts)
+        self.ready("--no-reuse-by-title")
+        self.assertEqual({thread: one["messages"] for thread, one in self.threads().items()}, {"broam-launch-41b7": 1, "broam-work-1": 1})
+
     def test_ready_work_whose_process_was_ended_is_given_back_by_the_next_start(self):
         self.broam.waits = 1
         asked, let_go = threading.Event(), threading.Event()
@@ -629,7 +699,7 @@ class Starts(Case):
         """The process ended between the two."""
         self.write("t3c-codes", "8\n8\n8\n")
         self.ready("--no-reuse-by-title", code=1)
-        [begun] = (self.dir / ".local/state/t3-thread-start/begun").iterdir()
+        [begun] = (self.dir / ".local/share/dagu/t3-thread-start/begun").iterdir()
         (self.dir / self.CLAIMED).mkdir(exist_ok=True)
         (self.dir / self.CLAIMED / begun.name).write_text(json.dumps(json.loads(begun.read_text())["request"]))
         self.start("--no-reuse-by-title")
@@ -978,8 +1048,16 @@ class Events(Case):
             self.handle(self.gate("closed", first))
             self.handle(self.gate("closed", GATE, "event-2"))
             self.assertEqual(len(self.told()), told)
-            (self.dir / ".local/state/broam-events/gates.json").unlink()
+            (self.dir / ".local/share/dagu/broam-events/gates.json").unlink()
         self.assertEqual(set(self.told()), {"Budget storefront is closed on claude/7d", "Budget docs-site is closed on claude/7d"})
+
+    def test_a_rebuild_tells_nothing_twice(self):
+        self.broam.gates = [GATE]
+        for _ in range(2):
+            self.handle(self.gate("closed", GATE))
+            self.handle(RESET)
+            self.rebuild()
+        self.assertEqual(len(self.told()), 2)
 
     def test_only_the_gates_that_were_asked_for(self):
         other = dict(GATE, budget="docs-site")
@@ -994,7 +1072,7 @@ class Events(Case):
         self.broam.gates = [GATE]
         self.handle(self.gate("closed", GATE))
         removed = {"id": "event-3", "type": "broam.gate.removed", "at": "2027-03-08T11:20:00Z", "budget": "storefront", "pool": "claude/7d"}
-        state = self.dir / ".local/state/broam-events/gates.json"
+        state = self.dir / ".local/share/dagu/broam-events/gates.json"
         self.handle(removed)  # late: the budget is back
         self.assertEqual(json.loads(state.read_text()), {"storefront claude/7d": "closed"})
         self.broam.gates = []

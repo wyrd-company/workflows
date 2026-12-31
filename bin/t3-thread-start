@@ -41,6 +41,7 @@ import time
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import uuid
@@ -279,8 +280,31 @@ def git_operator_tool() -> str:
 
 
 def state_dir() -> str:
-    state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    """In Dagu's folder, which a workspace keeps when its container is rebuilt. Most of
+    ~/.local/state is lost then. Dagu leaves folders there that are not its own alone."""
+    state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/share/dagu")
     return os.path.join(state, "t3-thread-start")
+
+
+def bring_records() -> None:
+    """Records from before the state was in Dagu's folder come along. A failure stops the
+    call: without them a workflow's thread is anybody's, and sent work can begin again."""
+    old = os.path.expanduser("~/.local/state/t3-thread-start")
+    if os.environ.get("XDG_STATE_HOME") or not os.path.isdir(old):
+        return
+    os.makedirs(state_dir(), exist_ok=True)
+    with open(os.path.join(state_dir(), "bring.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for path in glob.glob(os.path.join(glob.escape(old), "*", "*")):
+            folder, name = os.path.split(os.path.relpath(path, old))
+            if folder not in {"operators", "begun", "claimed"} or not re.fullmatch(r"[0-9a-f]{64}(\.json)?", name):
+                continue  # a lock, or a file that is still written
+            new = os.path.join(state_dir(), folder, name)
+            if not os.path.exists(new):
+                os.makedirs(os.path.dirname(new), exist_ok=True)
+                shutil.copyfile(path, f"{new}.{os.getpid()}")
+                os.replace(f"{new}.{os.getpid()}", new)
+            os.remove(path)
 
 
 def operator_record(thread_id: str) -> str:
@@ -1192,6 +1216,11 @@ def main(argv: list[str]) -> int:
         emit_result(existing_thread, created=False, reused_by=reused_by, as_json=args.as_json)
         return 0
 
+    try:
+        bring_records()
+    except OSError as exc:
+        print(f"t3-thread-start: the records in ~/.local/state could not be moved: {exc}", file=sys.stderr)
+        return 1
     if args.launch_id and broam is None:
         print("t3-thread-start: nothing begins: this workspace has no Broam, and ready work begins "
               "only when it is admitted", file=sys.stderr)

@@ -21,7 +21,8 @@ queued with the params LAUNCH_ID and WORKFLOW, and hands them to t3-thread-start
 
 An event can come late, twice, and after a newer one. So a gate is read again and told only
 when it differs from what was told last, a held reset is told once for each event ID, and an
-event queues a ready item's DAG once. What was told is in ~/.local/state/broam-events.
+event queues a ready item's DAG once. What was told is in ~/.local/share/dagu/broam-events: a
+workspace keeps Dagu's folder when its container is rebuilt.
 
 Nothing here ever claims a held reset: that is a person's to do, at the provider.
 """
@@ -118,7 +119,7 @@ def notify(title, message, priority="default"):
 # -- State -------------------------------------------------------------------------------
 
 def state_dir():
-    base = env("BROAM_EVENTS_STATE", os.path.join(env("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "broam-events"))
+    base = env("BROAM_EVENTS_STATE", os.path.join(env("XDG_STATE_HOME", os.path.expanduser("~/.local/share/dagu")), "broam-events"))
     os.makedirs(base, exist_ok=True)
     return base
 
