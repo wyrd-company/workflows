@@ -14,6 +14,7 @@ In the environment, STUB_SLOW has the seconds that the first `t3 thread show` an
 t3 take, and STUB_ALERT those of ntfy.
   models.json  the models of each provider instance, and projects.json the projects
   notify-fails notify-send fails
+  t3c-refuses  T3 Code refuses the login of t3c
   no-login     `t3 auth pairing create` fails, after as many seconds as the file says
 The profile that is current in t3c's usual configuration may only read, as another tool made it.
 """
@@ -151,7 +152,7 @@ if "auth" in args:
         json.dump(profiles, f)
     finish(data={"profiles": profiles})
 what = " ".join(args[:2])
-if what == "thread start" and not any(one["current"] and "orchestration:operate" in one["scopes"] for one in profiles):
+if what == "thread start" and os.path.exists(f"{stub}/t3c-refuses") or what == "thread start" and not any(one["current"] and "orchestration:operate" in one["scopes"] for one in profiles):
     finish(10, "Credential rejected or required scope missing.")
 if what == "project list":
     finish(data=load("projects.json", [{"id": "project-1", "workspaceRoot": stub, "archivedAt": None,
@@ -160,8 +161,6 @@ if what == "thread status":
     finish(0 if args[2] in shown else 10, data={})
 if what == "provider status":
     finish(data=[{"instanceId": args[2], "models": load("models.json", {}).get(args[2], [])}])
-if what == "server info":
-    finish(data={"environment": {"environmentId": "workspace-1"}})
 codes = open(f"{stub}/t3c-codes").read().splitlines() if os.path.exists(f"{stub}/t3c-codes") else []
 with open(f"{stub}/t3c-codes", "w") as f:
     f.write("".join(f"{one}\n" for one in codes[1:]))

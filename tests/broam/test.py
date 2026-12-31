@@ -117,6 +117,7 @@ class Case(unittest.TestCase):
         self.write("broam.yml", "")
         (self.dir / ".t3/userdata").mkdir(parents=True)
         self.write(".t3/userdata/server-runtime.json", json.dumps({"origin": "http://t3.test"}))
+        self.write(".t3/userdata/environment-id", "workspace-1")
         self.env = {
             "PATH": f"{self.dir}/bin:{ROOT}/bin:{os.environ['PATH']}", "HOME": str(self.dir), "STUB": str(self.dir),
             "BROAM_HOOK_CONFIG": str(self.dir / "hook.yml"), "BROAM_WORKFLOWS_CONFIG": str(self.dir / "broam.yml"),
@@ -224,51 +225,54 @@ class Starts(Case):
         self.start("--no-reuse-by-title", request="work-2")
         self.assertEqual((len(self.calls("t3", "auth", "pairing", "create")), len(self.threads())), (2, 2))
 
-    def test_without_a_login_work_starts_as_without_broam(self):
+    def test_without_a_login_nothing_is_asked_and_nothing_starts(self):
         self.write("no-login", "")
-        self.assertEqual(self.start()["THREAD_ID"], "stock-0")
-        self.assertIn("starts without asking Broam", self.said)
-        self.start("--launch-id", "launch-1", "--no-reuse-by-title", request=None, code=1)
-        self.assertEqual((self.broam.calls, len(self.threads())), ([], 1))
-
-    def test_a_repeat_of_work_that_started_without_a_login_starts_nothing(self):
-        """Also once there is one. The callers that look for no thread by its title count on it."""
-        self.write("no-login", "")
-        first = self.start("--no-reuse-by-title")
-        self.assertEqual(self.start("--no-reuse-by-title"), first)
+        for more in ({}, {"env": {"BROAM_HOOK_CONFIG": str(self.dir / "hook.yml")}}):
+            self.start(code=1, **more)
+        self.assertIn("t3 made no login for t3c", self.said)
+        self.assertEqual((self.broam.calls, self.threads()), ([], {}))
         (self.dir / "no-login").unlink()
-        self.assertEqual(self.start("--no-reuse-by-title"), first)
-        self.assertEqual((self.broam.calls, [one["messages"] for one in self.threads().values()]), ([], [1]))
+        self.start()
+        self.assertEqual(list(self.threads()), ["broam-work-1"])
 
-    def test_a_login_that_takes_long_leaves_time_for_the_thread(self):
+    def test_a_login_ends_in_time(self):
         """Two starts at once, of which one waits for the other's."""
         self.write("no-login", "30")
         began = time.monotonic()
         starts = [subprocess.Popen(["t3-thread-start", "--project", str(self.dir), "--title", title, *self.MODEL, "--request-id", title,
-                                    "--timeout", "4", "--message", "Do it."], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                    "--timeout", "3", "--message", "Do it."], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                   for title in ("One", "Two")]
-        self.assertEqual([one.wait(20) for one in starts], [0, 0])
-        self.assertLess(time.monotonic() - began, 6)
-        self.assertEqual((sorted(one["title"] for one in self.threads().values()), self.broam.calls), (["One", "Two"], []))
+        self.assertEqual([one.wait(20) for one in starts], [1, 1])
+        self.assertLess(time.monotonic() - began, 8)
+
+    def test_starts_at_once_make_one_login(self):
+        starts = [subprocess.Popen(["t3-thread-start", "--project", str(self.dir), "--title", f"Work {at}", *self.MODEL, "--request-id", f"work-{at}",
+                                    "--message", "Do it."], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for at in range(6)]
+        self.assertEqual([one.wait(40) for one in starts], [0] * 6)
+        self.assertEqual((len(self.calls("t3", "auth", "pairing", "create")), len(self.threads())), (1, 6))
 
     def test_the_login_is_not_led_astray_by_the_settings_of_its_caller(self):
         self.start(env={"T3C_CREDENTIAL_STORE": "vault", "T3C_CONFIG": "/none.yml", "T3_TOKEN": "x", "T3_SERVER_URL": "http://other.test"})
         self.assertEqual(list(self.threads()), ["broam-work-1"])
 
-    def test_without_a_login_work_that_may_have_begun_does_not_start_again(self):
-        self.write("t3c-codes", "8 lost\n8 lost\n8 lost\n")
-        self.start("--no-reuse-by-title", code=1)
-        shutil.rmtree(self.STATE / "t3c")
-        self.write("no-login", "")
-        self.start("--no-reuse-by-title", code=1)
-        self.assertEqual({thread: one["messages"] for thread, one in self.threads().items()}, {"broam-work-1": 1})
-
-    def test_records_are_copied_without_a_start(self):
+    def test_records_are_copied_and_a_login_made_without_a_start(self):
         self.start(env=self.OF_BEFORE)
         self.assertFalse(self.KEPT.exists())
-        out = self.run_tool("t3-thread-start", "--sync-records")
-        self.assertEqual((out.returncode, out.stdout, len(self.records(self.KEPT))), (0, "", 1))
-        self.assertEqual(len(self.threads()), 1)
+        (self.STATE / "t3c/logins.json").unlink()
+        out = self.run_tool("t3-thread-start", "--prepare")
+        self.assertEqual((out.returncode, out.stdout + out.stderr, len(self.records(self.KEPT))), (0, "", 1))
+        self.assertEqual((len(self.threads()), (self.STATE / "t3c/logins.json").exists()), (1, True))
+
+    def test_nothing_makes_a_login_without_broam(self):
+        self.assertEqual(self.run_tool("t3-thread-start", "--prepare", env={"BROAM_HOOK_CONFIG": "/dev/null"}).returncode, 0)
+        self.assertEqual((self.calls("t3"), self.calls("t3c")), ([], []))
+
+    def test_a_token_of_two_lines_is_refused_and_not_shown(self):
+        self.write("token", "brm_first\nbrm_second\n")
+        self.write("hook.yml", f"broam-url: {self.broam.url}\ntoken: {{file: token}}\n")
+        self.start(code=1)
+        self.assertIn("more than one word", self.said)
+        self.assertNotIn("brm_", self.said)
 
     def test_an_address_without_a_token_is_no_broam(self):
         """The workspace has yet to join, or its join failed."""
@@ -348,10 +352,13 @@ class Starts(Case):
         self.assertEqual(self.broam.asked()[0]["models"], [CODEX])
         self.assertEqual(self.calls("t3c", "thread", "start")[0]["args"][-1], "reasoningEffort=low")
 
-    def test_what_cannot_be_asked_for_starts_as_before_and_says_so(self):
-        self.start(model=())
+    def test_what_cannot_be_asked_for_starts_once_and_says_so(self):
+        first = self.start("--no-reuse-by-title", model=())
         self.assertIn("starts without asking Broam: the call names no model", self.said)
-        self.assertEqual((self.broam.asked(), len(self.calls("t3", "thread", "start"))), ([], 1))
+        self.assertEqual(self.start("--no-reuse-by-title", model=()), first)
+        [sent, _] = self.calls("t3c", "thread", "start")
+        self.assertEqual((flag(sent, "--provider"), flag(sent, "--model")), (None, None))
+        self.assertEqual((self.broam.asked(), [one["messages"] for one in self.threads().values()]), ([], [1]))
 
     def test_an_owner_is_named_only_when_the_caller_gives_one(self):
         self.start("--owner", "docs-site")
@@ -491,11 +498,10 @@ class Starts(Case):
         self.start(code=1)
         self.assertEqual((self.broam.starts, len(self.calls("t3c", "thread", "start"))), ({}, 1))
 
-    def test_with_an_old_t3c_work_starts_as_without_broam(self):
-        self.assertEqual(self.start(env={"STUB_T3C": "0.3.4"})["THREAD_ID"], "stock-0")
+    def test_an_old_t3c_is_refused_before_anything_is_asked(self):
+        self.start(code=1, env={"STUB_T3C": "0.3.4"})
         self.assertIn("need t3c 0.3.5 or newer, and here is 0.3.4", self.said)
-        self.start("--launch-id", "launch-1", "--no-reuse-by-title", request=None, code=1, env={"STUB_T3C": "0.3.4"})
-        self.assertEqual((self.broam.calls, len(self.threads())), ([], 1))
+        self.assertEqual((self.broam.calls, self.threads()), ([], {}))
 
     # -- A thread that exists --------------------------------------------------------------
 
@@ -973,6 +979,55 @@ class Callers(Case):
         self.assertIn("T3 unavailable", " ".join(self.calls("ntfy")[-1]["args"]))
         self.triage("recover", 1_700_006_000)
         self.assertEqual(len(self.threads()), 5)
+
+    def triaged(self, said=""):
+        """A failure gets its thread, at the latest with the next recovery run. The alert before that says why."""
+        began = time.monotonic()
+        self.triage("handle", 1_700_000_000, EVENT_TYPE="dag.run.failed", DAG_NAME="nightly", DAG_RUN_ID="r1", ATTEMPT_ID="a1")
+        self.assertLess(time.monotonic() - began, 25)
+        if not self.threads():
+            alert = " ".join(self.calls("ntfy")[-1]["args"])
+            self.assertIn("T3 unavailable", alert)
+            self.assertIn(said, alert)
+            self.triage("recover", 1_700_003_700)
+        [thread] = self.threads().values()
+        self.assertEqual((thread["title"], thread["messages"]), ("Dagu triage [build-box]: nightly #1", 1))
+
+    def test_triage_starts_when_broam_does_not_answer(self):
+        self.broam.answers = [(None, 60)] * 9
+        self.triaged()
+
+    def test_triage_starts_when_broam_answers_after_15_seconds(self):
+        of = self.broam.of
+        self.broam.of = lambda *asked: time.sleep(15) or of(*asked)
+        self.triaged()
+
+    def test_triage_starts_when_broam_refuses_the_token(self):
+        self.broam.of = lambda *_: error(401, "unknown-token")
+        self.triaged("Reason: Broam refused the start.")
+
+    def test_triage_starts_when_the_token_cannot_be_read(self):
+        self.write("hook.yml", "broam-url: http://x\ntoken: {}\n")
+        self.triaged("Reason: the settings for Broam cannot be used.")
+
+    def test_triage_starts_without_a_login_and_its_alert_names_that(self):
+        self.write("no-login", "")
+        self.triaged("Reason: t3-thread-start could not make its login for T3 Code.")
+
+    def test_triage_starts_when_the_login_takes_too_long(self):
+        self.write("no-login", "60")
+        self.triaged()
+
+    def test_triage_starts_when_t3_code_refuses_the_login(self):
+        self.write("t3c-refuses", "")
+        self.triaged("Reason: T3 Code refused the login of t3-thread-start.")
+
+    def test_triage_tries_broam_again_for_the_next_failure(self):
+        self.write("t3c-codes", "10\n")
+        self.triage("handle", 1_700_000_000, EVENT_TYPE="dag.run.failed", DAG_NAME="nightly", DAG_RUN_ID="r1", ATTEMPT_ID="a1")
+        self.triage("recover", 1_700_003_700)
+        self.triage("handle", 1_700_003_800, EVENT_TYPE="dag.run.failed", DAG_NAME="weekly", DAG_RUN_ID="r2", ATTEMPT_ID="a2")
+        self.assertEqual((len(self.calls("t3", "thread", "start")), len(self.calls("t3c", "thread", "start")), len(self.threads())), (1, 2, 2))
 
     def test_triage_tries_a_failed_turn_again_as_another_request(self):
         self.triage("handle", 1_700_000_000, EVENT_TYPE="dag.run.failed", DAG_NAME="nightly", DAG_RUN_ID="r1", ATTEMPT_ID="a1",

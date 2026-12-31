@@ -702,9 +702,10 @@ def is_thread_over(thread_id: str, timeout: float) -> bool | None:
 
 
 def launch_triage_thread(
-    cfg: dict[str, Any], incident: dict[str, Any], t3_timeout: float, patience: float, failed_thread: str
+    cfg: dict[str, Any], incident: dict[str, Any], t3_timeout: float, patience: float, failed_thread: str, is_plain: bool
 ) -> tuple[bool, dict[str, Any] | str]:
-    """`failed_thread` is the open one to try its turn again in, when that goes by its ID."""
+    """`failed_thread` is the open one to try its turn again in, when that goes by its ID. With
+    `is_plain` neither Broam nor the login for its starts has a part in it."""
     prompt = build_triage_prompt(cfg, incident)
     per_call_timeout = max(1.0, t3_timeout)
     cmd = [
@@ -746,7 +747,7 @@ def launch_triage_thread(
             input=prompt,
             text=True,
             capture_output=True,
-            env=sanitized_t3_env(),
+            env=sanitized_t3_env() | ({"BROAM_HOOK_CONFIG": os.devnull} if is_plain else {}),
             timeout=per_call_timeout + patience,
             check=False,
         )
@@ -767,6 +768,7 @@ def launch_triage_thread(
         return (False, "t3-thread-start returned no threadId")
     if str(result.get("status") or "").lower() in {"failed", "error"}:
         incident["request_id"], incident["failed_thread_id"] = new_request_id(), str(result["threadId"])
+        incident["broam_tries"] = 0
         return (False, f"t3 thread initial turn failed (status={result.get('status')})")
     return (True, result)
 
@@ -819,6 +821,16 @@ def pending_items(state: dict[str, Any]) -> int:
     )
 
 
+# What t3-thread-start says, and the words for it in an alert. An alert leaves the workspace, so
+# it never quotes an error
+OUTAGE_REASONS = (
+    ("no login that may start threads", "t3-thread-start could not make its login for T3 Code"),
+    ("Credential rejected", "T3 Code refused the login of t3-thread-start"),
+    ("Broam refuses the start", "Broam refused the start"),
+    ("t3-thread-start: Broam: ", "the settings for Broam cannot be used"),
+)
+
+
 def maybe_send_outage_ntfy(
     cfg: dict[str, Any],
     state: dict[str, Any],
@@ -844,6 +856,9 @@ def maybe_send_outage_ntfy(
         f"T3 Code triage delivery failed in workspace {ws} for DAG {clean_inline(dag)} "
         f"({pending_count} pending incident/update item(s) queued for retry)."
     )
+    reason = next((words for sign, words in OUTAGE_REASONS if sign in error_summary), "")
+    if reason:
+        msg += f" Reason: {reason}. The next try goes without Broam."
     ok, err = send_ntfy_alert(cfg, title=title, message=msg, url=run_url, timeout=timeout)
     if ok:
         outage["last_alert_at"] = now
@@ -981,12 +996,20 @@ def attempt_launch_for_incident(
         is_over = is_thread_over(failed_thread, max(1.0, budget.t3_timeout() / 2.0))
         if is_over:  # somebody is done with the thread whose turn failed, so this is a new launch
             incident["request_id"], incident["failed_thread_id"], failed_thread = new_request_id(), "", ""
+    # A fault on the way through Broam must not keep its own triage from starting. So after a try
+    # that way which came to nothing, or two that never came to an end, the next goes by plain
+    # `t3`, and finds by its title what they may have begun. A second thread is better than none.
+    # After one without an end, the same request is asked for again, which begins nothing twice
+    tries = int(incident.get("broam_tries") or 0)
+    is_plain = tries >= 2
+    incident["broam_tries"] = 0 if is_plain else tries + 1
     save_state_atomic(state_file, state)
 
     try:
         ok, res = ((False, "T3 Code does not say whether the triage thread whose turn failed is still open") if is_over is None
-                   else launch_triage_thread(cfg, incident, budget.t3_timeout(), budget.patience, failed_thread))
+                   else launch_triage_thread(cfg, incident, budget.t3_timeout(), budget.patience, failed_thread, is_plain))
     except WaitsForBudget as exc:
+        incident["broam_tries"] = 0
         if not has_active_reservation:  # nothing was created, so others may use the slot
             state["thread_creations"].remove(now)
             incident["budget_reserved_at"] = 0
@@ -997,6 +1020,10 @@ def attempt_launch_for_incident(
         save_state_atomic(state_file, state)
         return ("waiting", str(exc))
     incident["waits_for_budget"] = False
+    if ok:
+        incident["broam_tries"] = 0
+    elif incident["broam_tries"]:
+        incident["broam_tries"] = 2
     if not ok:
         attempts = int(incident.get("recovery_attempts") or 0) + 1
         incident["recovery_attempts"] = attempts
@@ -1461,9 +1488,10 @@ def cmd_handle(cfg: dict[str, Any]) -> int:
 
 
 def cmd_recover(cfg: dict[str, Any]) -> int:
-    # This runs every few minutes, so what a start recorded is soon where a rebuild keeps it
+    # This runs every few minutes, so what a start recorded is soon where a rebuild keeps it,
+    # and `handle`, which has little time, finds a login
     with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-        subprocess.run([helper_path("t3-thread-start"), "--sync-records"], capture_output=True, timeout=10, check=False)
+        subprocess.run([helper_path("t3-thread-start"), "--prepare"], timeout=30, check=False)
     if not cfg.get("enabled", True):
         return 0
 

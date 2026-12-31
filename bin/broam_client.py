@@ -205,6 +205,8 @@ def read_token(source: Any, vault: Any, file: str) -> str:
                             "with an address and no sign-in")
     if not text.strip():
         raise Misconfigured(f"{file}: the source of `token` is empty")
+    if not re.fullmatch(r"[!-~]+", text.strip()):  # else the error about the header quotes it
+        raise Misconfigured(f"{file}: the source of `token` gives more than one word of plain text")
     return text.strip()
 
 

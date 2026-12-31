@@ -231,9 +231,6 @@ def send_message(
         )
 
 
-to_record = None  # what a start that could not ask Broam leaves behind for a repeat of its request
-
-
 def emit_result(
     thread: dict[str, Any],
     *,
@@ -249,8 +246,6 @@ def emit_result(
         "settled": bool(thread.get("settled", False)),
         "reusedBy": reused_by,
     }
-    if to_record:
-        to_record({"without-broam": True, "thread-id": thread["threadId"], "is-new": created, "reused-by": reused_by})
     if as_json:
         print(json.dumps(payload))
     else:
@@ -645,9 +640,9 @@ LOGIN_SCOPES = ("orchestration:read", "orchestration:operate")
 def with_login(env: dict[str, str], timeout: float) -> dict[str, str]:
     """The environment for t3c with a login of this helper's own, which may start threads. t3c
     itself takes the profile that is current, and other tools here make read-only ones. `t3`
-    makes the login, as it is used by whoever owns the server. All of it takes half of
-    `timeout` at most, so that a caller with little time still gets its thread."""
-    until = time.monotonic() + timeout / 2
+    makes the login, as it is used by whoever owns the server. All of it takes `timeout` at
+    most. `--prepare` makes it ahead of a caller with little time."""
+    until = time.monotonic() + timeout
 
     def left() -> float:
         return max(0.1, until - time.monotonic())
@@ -850,6 +845,8 @@ class ThroughBroam:
 
     def admitted(self, request: dict[str, Any], models: list[dict[str, Any]]) -> dict[str, Any]:
         """The IDs and the model to begin with: those of the admitted start, or our own."""
+        if not models:  # T3 Code takes its own
+            return self.unasked(request, {"provider": self.args.provider, "model": self.args.model, "options": []})
         limit = self.args.wait_limit
         if limit is None and self.is_ready:
             limit = 600.0  # what was released for it is over by then, and is offered again
@@ -865,9 +862,7 @@ class ThroughBroam:
                     self.give_back()
                 raise NothingBegins(f"Broam cannot be reached ({exc}), and ready work begins only when it is admitted") from exc
             self.say(f"Broam cannot be reached ({exc}), so this starts without it")
-            name = hashlib.sha256(request["request-id"].encode()).hexdigest()[:32]
-            return {"start": None, "thread-id": request.get("thread") or f"start-{name}",
-                    "command-id": f"start-{name}-command", "message-id": f"start-{name}-message", **models[0]}
+            return self.unasked(request, models[0])
         except broam_client.StillWaiting as exc:
             if self.is_ready:
                 self.give_back()  # or it is admitted later, for nobody
@@ -882,6 +877,13 @@ class ThroughBroam:
         chosen = {"provider": start["model"]["provider-instance"], "model": start["model"]["model"], "options": []}
         return {**{name: start[name] for name in ("start", "thread-id", "command-id", "message-id")}, **chosen,
                 "budget": (start.get("budget") or {}).get("name"), "request": dict(request)}
+
+    def unasked(self, request: dict[str, Any], model: dict[str, Any]) -> dict[str, Any]:
+        """What to begin with when Broam has no part in it. The IDs come from the request's, so
+        a repeat sends the same command."""
+        name = hashlib.sha256(request["request-id"].encode()).hexdigest()[:32]
+        return {"start": None, "thread-id": request.get("thread") or f"start-{name}",
+                "command-id": f"start-{name}-command", "message-id": f"start-{name}-message", **model}
 
     def withdraw(self, begin: dict[str, Any]) -> bool:
         """Gives the start back, for good. False when its run has begun after all. Raises
@@ -963,8 +965,8 @@ class ThroughBroam:
                 where += ["--branch", self.args.branch] if self.args.branch else []
         else:
             where = ["--thread", begin["thread-id"]]
-        command = ["thread", "start", *where, "--provider", begin["provider"], "--model", begin["model"],
-                   "--command-id", begin["command-id"], "--message-id", begin["message-id"], "--prompt-file", "-"]
+        command = ["thread", "start", *where, *(["--provider", begin["provider"]] if begin["provider"] else []),
+                   *(["--model", begin["model"]] if begin["model"] else []), "--command-id", begin["command-id"], "--message-id", begin["message-id"], "--prompt-file", "-"]
         for option in begin["options"]:
             command += ["--model-option", option]
         said = ""
@@ -1049,27 +1051,16 @@ class ThroughBroam:
                 return matched, "title"
         return None, ""
 
-    def run(self) -> int | None:
-        """The exit code, or None when this start cannot be asked for, and goes on as in a
-        workspace without Broam."""
-        global to_record
-        # Two runs for one launch have titles of their own, and so not one lock
-        self.held = title_lock(f"request {self.request_id}")  # released when the process exits
-        begin = self.begun.read()
-        if begin and begin.get("without-broam"):
-            shown = show_thread(begin["thread-id"], env=self.env, timeout=self.args.timeout)
-            emit_result(shown or {"threadId": begin["thread-id"], "link": ""}, created=begin["is-new"],
-                        reused_by=begin["reused-by"], as_json=self.args.as_json)
-            return 0
+    def run(self) -> int:
+        # Before Broam is asked. And there is no start with `t3` instead: it takes no IDs, so a
+        # repeat could not tell whether the first one began
+        needs_t3c(self.env, self.args.timeout)
         try:
-            needs_t3c(self.env, self.args.timeout)
             self.env = with_login(self.env, self.args.timeout)
         except RuntimeError as exc:
-            if self.is_ready or begin:  # only t3c can send the same command again
-                raise
-            self.say(f"starts without asking Broam, as t3c cannot start threads here: {exc}")
-            to_record = self.begun.write
-            return None
+            raise RuntimeError(f"no login that may start threads: {exc}") from exc
+        # Two runs for one launch have titles of their own, and so not one lock
+        held = title_lock(f"request {self.request_id}")  # noqa: F841, released when the process exits
         self.settle_others()
         if self.claimed.read() is not None:  # an earlier call gave up before it sent anything
             try:
@@ -1086,17 +1077,18 @@ class ThroughBroam:
                 code = self.begin(thread, found_by, retries)
             except ThreadChanged:
                 self.say(f"the thread {thread['threadId'] if thread else ''} changed while the start waited")
-            except NotAsked as exc:
-                if self.is_ready:
-                    raise RuntimeError(f"Broam cannot be asked for ready work: {exc}") from exc
-                self.say(f"starts without asking Broam: {exc}")
-                return None
         return code
 
     def begin(self, thread: dict[str, Any] | None, found_by: str, retries: bool) -> int:
         if thread and self.refused_to(thread["threadId"]):
             return 1
-        models = self.models(thread)
+        try:
+            models = self.models(thread)
+        except NotAsked as exc:
+            if self.is_ready:
+                raise RuntimeError(f"Broam cannot be asked for ready work: {exc}") from exc
+            self.say(f"starts without asking Broam: {exc}")
+            models = []
         if not thread:
             self.project()  # so that nothing is admitted when T3 Code has none
         request = self.request(thread, models)
@@ -1155,11 +1147,24 @@ def failed(thread: dict[str, Any]) -> bool:
     return thread.get("status", "").lower() in {"failed", "error"}
 
 
+def prepare() -> int:
+    """Copies the records to where a rebuild keeps them and, in a workspace that has Broam,
+    makes the login. Failure triage does it every few minutes."""
+    try:
+        records().sync()
+        if broam_client.load():
+            needs_t3c(dict(os.environ), 20.0)
+            with_login(dict(os.environ), 20.0)
+    except (OSError, RuntimeError, broam_client.Misconfigured) as exc:
+        print(f"t3-thread-start: the next start is not prepared: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: list[str]) -> int:
     started = time.monotonic()
-    if argv == ["--sync-records"]:  # and start nothing: for a time before a rebuild
-        records().sync()
-        return 0
+    if argv == ["--prepare"]:  # what the next start needs, and start nothing
+        return prepare()
     args = build_parser().parse_args(argv)
 
     if args.option and (not args.provider or not args.model):
@@ -1276,7 +1281,7 @@ def main(argv: list[str]) -> int:
     if broam is not None:
         through = ThroughBroam(broam, args, prompt, env, register=register, refused_to=refused_to, reuse=handle_reused)
         try:
-            code = through.run()
+            return through.run()
         except NothingBegins as exc:
             through.say(f"nothing begins: {exc}")
             emit_nothing(args.as_json)
@@ -1287,10 +1292,6 @@ def main(argv: list[str]) -> int:
         except (OSError, subprocess.TimeoutExpired, RuntimeError, ValueError, StillClaimed, broam_client.Misconfigured) as exc:
             through.say(str(exc))
             return 1
-        if code is not None:
-            return code
-        if args.deadline:
-            broam_client.fail_after(args.deadline, "t3-thread-start")
 
     # 1. Explicit stored thread ID reuse.
     if args.thread_id:

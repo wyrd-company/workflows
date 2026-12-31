@@ -221,12 +221,13 @@ def on_ready(event, config, broam):
 
 
 def workspace_id():
-    out = subprocess.run([tool("t3c", os.path.expanduser("~/.local/bin/t3c")), "server", "info", "--json"],
-                         capture_output=True, text=True, timeout=60)
+    # From the server's own folder: t3c would ask whichever server its caller has it use
+    path = os.path.join(env("T3CODE_HOME", os.path.expanduser("~/.t3")), "userdata", "environment-id")
     try:
-        return json.loads(out.stdout)["data"]["environment"]["environmentId"]
-    except (ValueError, KeyError, TypeError):
-        raise Fail(f"t3c server info does not give this workspace's ID: {out.stderr.strip()}") from None
+        with open(path) as f:
+            return f.read().strip()
+    except OSError as e:
+        raise Fail(f"{path} does not give this workspace's ID: {e.strerror}") from None
 
 
 HANDLERS = {"gates": on_gate, "resets": on_reset, "ready": on_ready}
