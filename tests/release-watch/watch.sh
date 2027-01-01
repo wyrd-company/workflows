@@ -506,6 +506,58 @@ check "confirmation clears the expired entry" jq -e '.expired == []' "$RELEASE_W
 RELEASE_WATCH_NOW=2026-11-22T00:30:00Z poll
 check "the late release starts only once" is "$(enqueued h)" 1
 
+new_case recover-expired
+watches <<'EOF'
+watches:
+  - {name: stable, repo: a/b, latest: true, match: {prerelease: false}, run: h}
+EOF
+feed a/b releases v1
+latest a/b v1
+poll
+feed a/b releases v2 v1
+poll
+RELEASE_WATCH_NOW=2026-11-22T00:00:00Z poll
+rc=0; out=$(release-watch replay stable v2 --expired 2>&1) || rc=$?
+check "expired recovery requires publication" is "$rc" 1
+check "the failure identifies the unpublished tag" has "$out" 'v2 has no published Release'
+check "unpublished recovery leaves the tag expired" jq -e '.expired == ["v2"]' "$RELEASE_WATCH_STATE/stable.json"
+check "unpublished recovery starts nothing" is "$(enqueued h)" 0
+release a/b v2 false
+check "manual recovery delivers the published Release" release-watch replay stable v2 --expired
+rid=$(release-watch run-id stable v2)
+check "the recorded delivery uses the normal run ID" is "$(jq -r '.delivered.v2' "$RELEASE_WATCH_STATE/stable.json")" "$rid"
+check "manual recovery clears the expired entry" jq -e '.expired == []' "$RELEASE_WATCH_STATE/stable.json"
+latest a/b v2
+RELEASE_WATCH_NOW=2026-11-22T00:15:00Z poll
+check "recovery after a recorded delivery succeeds" release-watch replay stable v2 --expired
+check "the latest link and another recovery start nothing more" is "$(enqueued h)" 1
+
+new_case publication-deadline-after-error
+watches <<'EOF'
+watches:
+  - {name: w, repo: a/b, run: h}
+EOF
+feed a/b releases v1
+poll
+feed a/b releases v2 v1
+api="$dir/served/repos/a/b/releases/tags"
+mkdir -p "$api"
+printf 'HTTP 404\n' >"$api/v2.1"
+printf 'HTTP 503\n' >"$api/v2.2"
+printf 'HTTP 404\n' >"$api/v2.3"
+serve "$dir/served"
+poll
+deadline=$(jq -er '.pending[0].publication_expires_at' "$RELEASE_WATCH_STATE/w.json")
+RELEASE_WATCH_NOW=2026-11-21T00:15:00Z poll
+check "an API error interrupts the publication wait" is "$rc" 1
+check "the failed lookup retains the original deadline" is \
+    "$(jq -r '.pending[0].publication_expires_at' "$RELEASE_WATCH_STATE/w.json")" "$deadline"
+RELEASE_WATCH_NOW=2026-11-21T00:30:00Z poll
+check "a 404 after the API recovers succeeds" is "$rc" 0
+check "the recovered lookup clears the error without extending the deadline" jq -e --argjson deadline "$deadline" \
+    '.pending[0] | .error == null and .publication_expires_at == $deadline' "$RELEASE_WATCH_STATE/w.json"
+stop_serving
+
 new_case publication-errors
 watches <<'EOF'
 watches:

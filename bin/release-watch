@@ -6,6 +6,7 @@ Usage:
   release-watch poll [--dry-run]      read each feed-sourced watch's Atom feed
   release-watch route [--dry-run]     route one webhook event, given as env (see below)
   release-watch replay WATCH TAG      start WATCH's handler for TAG again, with a new run ID
+  release-watch replay WATCH TAG --expired  deliver a published release after its wait expired
   release-watch trowel [--dry-run]    write the Trowel snippet for webhook-sourced watches
   release-watch newer A B             exit 0 when version A is newer than version B
   release-watch run-id WATCH TAG      print the run ID a delivery of TAG gets (from the watch list)
@@ -396,8 +397,8 @@ def api_events(w, items):
 
 
 @functools.cache  # Reuse release and 404 results across watches in this invocation
-def release_prerelease(repo, tag):
-    """Whether a published release is a prerelease, or None while it is unpublished."""
+def published_release(repo, tag):
+    """Returns the release data, or None while the release is unpublished."""
     r = api_json(f"/repos/{repo}/releases/tags/{urllib.parse.quote(tag, safe='')}")
     if r is None:
         return None
@@ -407,7 +408,7 @@ def release_prerelease(repo, tag):
         return None
     if not isinstance(r.get("prerelease"), bool):
         raise Fail(f"{repo}: the release for {tag} has no prerelease flag")
-    return r["prerelease"]
+    return r
 
 
 def event(w, tag, title="", url="", published="", prerelease=None, commit="", source=""):
@@ -584,12 +585,12 @@ def select(w, st, candidates):
                 retry.append(entry)
                 continue
             try:
-                prerelease = release_prerelease(w["repo"].lower(), tag)
+                release = published_release(w["repo"].lower(), tag)
             except Fail as e:
                 log(f"{w['name']}: cannot tell whether {tag} is a prerelease, retrying next poll: {e}")
                 retry.append({**entry, "error": f"release check failed: {e}"})
                 continue
-            if prerelease is None:
+            if release is None:
                 expires = entry.get("publication_expires_at", now + PUBLICATION_WINDOW)
                 if now >= expires:
                     log(f"{w['name']}: {tag} was still unpublished after 24 hours")
@@ -600,7 +601,7 @@ def select(w, st, candidates):
                     retry.append({"event": ev, "error": None, "publication_expires_at": expires,
                                   "retry_at": min(now + delay, expires)})
                 continue
-            ev["PRERELEASE"] = "true" if prerelease else "false"
+            ev["PRERELEASE"] = "true" if release["prerelease"] else "false"
         if w["prerelease"] is not None and (ev["PRERELEASE"] == "true") != w["prerelease"]:
             record.append(ev)
             continue
@@ -888,11 +889,36 @@ def cmd_route(dry_run):
         raise Fail(f"{repo} {tag}: delivery failed")
 
 
-def cmd_replay(name, tag):
+def recover_expired(w, tag):
+    """Delivers an expired tag using the same run ID as a poll or webhook."""
+    with lock():
+        st = watch_state(w, dry_run=True) or {}
+        if tag in st.get("delivered", {}):
+            print(f"{w['name']}: {tag} already delivered")
+            return
+        if w["kind"] != "release" or tag not in st.get("expired", []):
+            raise Fail(f"{w['name']}: {tag} has no expired publication wait")
+        release = published_release(w["repo"].lower(), tag)
+        if release is None:
+            raise Fail(f"{w['name']}: {tag} has no published Release")
+        ev = api_events(w, [release])[0]
+        todo, _, _ = select(w, st, [ev])
+        if ev["TAG"] != tag or not todo:
+            raise Fail(f"{w['name']}: the published Release for {tag} does not match the watch")
+        ok, err = deliver(w, ev, False)
+        if not ok:
+            raise Fail(err)
+        st["delivered"][tag] = run_id(w, tag)
+        save_state(w["name"], st)
+
+
+def cmd_replay(name, tag, expired_only=False):
     ws = {w["name"]: w for w in load_watches()}
     if name not in ws:
         raise Fail(f"no watch named {name}")
     w = ws[name]
+    if expired_only:
+        return recover_expired(w, tag)
     ev = None
     if w["kind"] == "release":
         try:
@@ -1023,8 +1049,8 @@ def main(argv):
             cmd_poll(dry)
         elif cmd == "route":
             cmd_route(dry)
-        elif cmd == "replay" and len(rest) == 2:
-            cmd_replay(*rest)
+        elif cmd == "replay" and (len(rest) == 2 or (len(rest) == 3 and rest[2] == "--expired")):
+            cmd_replay(*rest[:2], expired_only=len(rest) == 3)
         elif cmd == "trowel":
             cmd_trowel(dry)
         elif cmd == "newer" and len(rest) == 2:
