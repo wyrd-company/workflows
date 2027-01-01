@@ -959,15 +959,23 @@ watches:
   - {name: a, repo: wyrd-company/trowel, source: [webhook], run: h}
   - {name: b, repo: wyrd-company/seek, source: [webhook, feed], run: h}
   - {name: c, repo: boblangley/thing, run: h}
+  - {name: d, repo: TheLangleys/one, source: [webhook], run: h}
+  - {name: e, repo: thelangleys/two, source: [webhook], run: h}
 EOF
 mkdir -p "$dir/trowel/conf.d"
 printf 'subjects: []\n' >"$dir/trowel/config.yml"
 export RELEASE_WATCH_TROWEL_CONFIG="$dir/trowel/config.yml"
 if command -v trowel >/dev/null; then export RELEASE_WATCH_TROWEL=trowel; else export RELEASE_WATCH_TROWEL=true; fi
-rc=0; out=$(release-watch trowel 2>&1) || rc=$?
 snippet="$dir/trowel/conf.d/50-release-watch.yml"
+rc=0; out=$(release-watch trowel --dry-run 2>&1) || rc=$?
+check "the dry run succeeds" is "$rc" 0
+check "the dry run does not write the snippet" test ! -e "$snippet"
+check "mixed-case webhook owners produce one lowercase subject" is \
+    "$(grep -Fc 'subject: github.thelangleys.*.release.published' <<<"$out" || true)" 1
+check "there is one relay for each distinct webhook owner" is "$(grep -c '^  - name: ' <<<"$out" || true)" 2
+rc=0; out=$(release-watch trowel 2>&1) || rc=$?
 check "writes the snippet" test -f "$snippet"
-check "one relay per owner with a webhook watch" is "$(grep -c '^  - name: ' "$snippet")" 1
+check "one relay per owner with a webhook watch" is "$(grep -c '^  - name: ' "$snippet")" 2
 check "named for the workspace" grep -q 'name: test-release-watch-wyrd-company$' "$snippet"
 check "on release.published" grep -q 'subject: github.wyrd-company.\*.release.published$' "$snippet"
 check "enqueueing the route DAG by path" grep -q -- '- /workflows/main/sub-dags/release-watch-route.yml$' "$snippet"

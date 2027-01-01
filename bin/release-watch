@@ -897,7 +897,7 @@ def snippet_text(owners, slug):
         safe = re.sub(r"[^a-z0-9-]", "-", owner.lower())
         lines += [
             f"  - name: {slug}-release-watch-{safe}",
-            f"    subject: github.{owner}.*.release.published",
+            f"    subject: github.{owner.lower()}.*.release.published",
             "    transform:",
             "      payload: >-",
             "        {\"REPO\": payload.repository.full_name, \"TAG\": payload.release.tag_name,",
@@ -927,7 +927,7 @@ def cmd_trowel(dry_run):
     watches = load_watches(allow_missing=True)
     if watches is None:
         return
-    owners = sorted({w["repo"].split("/")[0] for w in watches if "webhook" in w["source"]})
+    owners = sorted({w["repo"].split("/")[0].lower() for w in watches if "webhook" in w["source"]})
     config = env("RELEASE_WATCH_TROWEL_CONFIG", "/etc/trowel/config.yml")
     confd = os.path.join(os.path.dirname(config), "conf.d")
     target = os.path.join(confd, SNIPPET)
