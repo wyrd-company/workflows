@@ -64,6 +64,7 @@ FEED_SIZE = 10  # GitHub's Atom feeds hold the 10 newest entries
 PUBLICATION_WINDOW = 24 * 60 * 60
 PUBLICATION_FIRST_RETRY = 15 * 60
 PUBLICATION_RETRY = 60 * 60
+PUBLICATION_RETRY_SLACK = 60  # consecutive scheduled polls can read the clock slightly early
 USER_AGENT = "release-watch (workflows)"
 ROUTE_DAG = "/workflows/main/sub-dags/release-watch-route.yml"
 SNIPPET = "50-release-watch.yml"
@@ -394,7 +395,7 @@ def api_events(w, items):
                   commit=(t.get("commit") or {}).get("sha", ""), source="api") for t in items]
 
 
-@functools.cache  # One lookup per repository and tag across watches in this invocation
+@functools.cache  # Reuse release and 404 results across watches in this invocation
 def release_prerelease(repo, tag):
     """Whether a published release is a prerelease, or None while it is unpublished."""
     r = api_json(f"/repos/{repo}/releases/tags/{urllib.parse.quote(tag, safe='')}")
@@ -456,6 +457,9 @@ def watch_state(w, dry_run):
 
 def save_state(name, st):
     st["seen"] = st["seen"][-SEEN_LIMIT:]
+    if st.get("expired"):
+        seen = set(st["seen"])
+        st["expired"] = [tag for tag in st["expired"] if tag in seen]
     path = os.path.join(state_dir(), f"{name}.json")
     fd, tmp = tempfile.mkstemp(dir=state_dir(), prefix=f".{name}.")
     with os.fdopen(fd, "w") as f:
@@ -559,20 +563,24 @@ def select(w, st, candidates):
     Returns (deliver, record, retry): retry entries include errors or publication timing."""
     todo, record, retry = [], [], []
     pending = {p["event"]["TAG"]: p for p in st.get("pending", [])}
+    expired = st.setdefault("expired", [])
     now = calendar.timegm(time.strptime(env("RELEASE_WATCH_NOW", "") or utc(time.time()),
                                        "%Y-%m-%dT%H:%M:%SZ"))
     # With coalesce: newest, nothing older than the newest delivery can start, so do not
     # spend an API call, or keep a retry alive, on one
     floor = newest_delivered(st) if w["coalesce"] == "newest" else None
     for ev in candidates:
-        if not matches(w, ev) or (floor and not newer(ev["TAG"], floor)):
+        tag = ev["TAG"]
+        # An expired tag is a candidate again only when a source confirms publication.
+        if tag in expired:
+            expired.remove(tag)
+        if not matches(w, ev) or (floor and not newer(tag, floor)):
             record.append(ev)
             continue
-        tag = ev["TAG"]
         from_release_feed = w["kind"] == "release" and ev["SOURCE"] == "feed"
         if ev["PRERELEASE"] == "unknown" and (from_release_feed or w["prerelease"] is not None):
             entry = {**pending.get(tag, {}), "event": ev}
-            if now < entry.get("retry_at", 0):
+            if now + PUBLICATION_RETRY_SLACK < entry.get("retry_at", 0):
                 retry.append(entry)
                 continue
             try:
@@ -585,6 +593,7 @@ def select(w, st, candidates):
                 expires = entry.get("publication_expires_at", now + PUBLICATION_WINDOW)
                 if now >= expires:
                     log(f"{w['name']}: {tag} was still unpublished after 24 hours")
+                    expired.append(tag)
                     record.append(ev)
                 else:
                     delay = PUBLICATION_RETRY if "publication_expires_at" in entry else PUBLICATION_FIRST_RETRY
@@ -746,7 +755,10 @@ def poll_one(w, dry_run):
         candidates = backfill_gap(w, checkpoint, candidates, st.get("polled_at"))
 
     held = pending_tags(st)
-    new = [ev for ev in candidates if ev["TAG"] not in seen and ev["TAG"] not in held]
+    expired = set(st.get("expired", []))
+    # An expired tag in the feed alone stays seen. The latest link or backfill can confirm it.
+    new = [ev for ev in candidates if ev["TAG"] not in held and
+           (ev["TAG"] not in seen or (ev["TAG"] in expired and ev["PRERELEASE"] != "unknown"))]
     retrying = waiting(w, st, {ev["TAG"]: ev for ev in candidates})
     if first:
         log(f"{w['name']}: first poll, recording {len(new)} entries")

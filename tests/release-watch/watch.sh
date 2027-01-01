@@ -216,6 +216,18 @@ poll
 check "a tag feed parses" is "$(jq '.seen | length' "$RELEASE_WATCH_STATE/t3code-tags.json")" 10
 check "the first poll of a tag feed starts nothing" is "$(enqueued h)" 0
 
+new_case tag-without-release
+watches <<'EOF'
+watches:
+  - {name: tags, repo: a/b, kind: tag, run: h}
+EOF
+feed a/b tags v1
+poll
+feed a/b tags v2 v1
+poll
+check "a new Git tag starts without a GitHub Release" grep -q \
+    "^enqueue h $(release-watch run-id tags v2)$" "$STUB_STATE/dagu.log"
+
 # --- delivery -------------------------------------------------------------------
 
 new_case deliver
@@ -458,19 +470,41 @@ serve "$dir/served"
 poll
 check "a missing release does not fail the poll" is "$rc" 0
 check "both watches share one lookup" is "$(wc -l <"$dir/served/requests.log")" 1
-RELEASE_WATCH_NOW=2026-11-21T00:15:00Z poll
+RELEASE_WATCH_NOW=2026-11-21T00:14:58Z poll
 check "the next scheduled poll retries the missing release once" is "$(wc -l <"$dir/served/requests.log")" 2
 RELEASE_WATCH_NOW=2026-11-21T00:30:00Z poll
 check "later polls skip the lookup until it is due" is "$(wc -l <"$dir/served/requests.log")" 2
-RELEASE_WATCH_NOW=2026-11-21T01:15:00Z poll
+RELEASE_WATCH_NOW=2026-11-21T01:14:56Z poll
 check "an hourly retry checks again" is "$(wc -l <"$dir/served/requests.log")" 3
+RELEASE_WATCH_NOW=2026-11-21T23:45:00Z poll
+check "the retry is still pending shortly before the 24-hour deadline" is "$(pending every) $(pending stable)" '["v2"] ["v2"]'
 RELEASE_WATCH_NOW=2026-11-22T00:00:00Z poll
 check "an unpublished tag expires without failing the poll" is "$rc" 0
 check "both watches clear the expired tag" is "$(pending every) $(pending stable)" '[] []'
 RELEASE_WATCH_NOW=2026-11-22T00:15:00Z poll
-check "a bare tag that stays in the feed does not restart retries" is "$(wc -l <"$dir/served/requests.log")" 4
+check "a bare tag that stays in the feed does not restart retries" is "$(wc -l <"$dir/served/requests.log")" 5
 check "expiry starts no handlers" test ! -s "$STUB_STATE/dagu.log"
 stop_serving
+
+new_case publication-after-expiry
+watches <<'EOF'
+watches:
+  - {name: stable, repo: a/b, latest: true, match: {prerelease: false}, run: h}
+EOF
+feed a/b releases v1
+latest a/b v1
+poll
+feed a/b releases v2 v1
+poll
+RELEASE_WATCH_NOW=2026-11-22T00:00:00Z poll
+check "the state records that the wait expired" jq -e '.expired == ["v2"]' "$RELEASE_WATCH_STATE/stable.json"
+check "expiry starts no handler" is "$(enqueued h)" 0
+latest a/b v2
+RELEASE_WATCH_NOW=2026-11-22T00:15:00Z poll
+check "the latest link confirms late publication without another API lookup" is "$(enqueued h)" 1
+check "confirmation clears the expired entry" jq -e '.expired == []' "$RELEASE_WATCH_STATE/stable.json"
+RELEASE_WATCH_NOW=2026-11-22T00:30:00Z poll
+check "the late release starts only once" is "$(enqueued h)" 1
 
 new_case publication-errors
 watches <<'EOF'
