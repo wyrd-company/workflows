@@ -45,7 +45,7 @@ The template adds an empty `release-watches.yml` and `wiki/release-watch.md`. Me
 | `latest` | `false` | Also follow `/releases/latest`. Use it when the feed is noisy |
 | `match.tag` | any | Regular expression the tag must contain (anchor it) |
 | `match.exclude` | `[]` | Patterns that drop a tag when they match the tag or title |
-| `match.prerelease` | either | `false` for releases only, `true` for prereleases only. Feeds cannot tell, so it costs an API call per matching tag |
+| `match.prerelease` | either | `false` for stable releases, `true` for prereleases |
 | `coalesce` | `all` | `newest`: when several tags arrive at once, start only the newest, and never one older than the last delivered |
 | `run` | required | The handler DAG's name in `dags/` |
 | `params` | `{}` | Fixed values added to the handler's params. They may not reuse event names |
@@ -55,6 +55,8 @@ The template adds an empty `release-watches.yml` and `wiki/release-watch.md`. Me
 - **`feed`** works for any public repository and needs no token. Each feed holds only the 10 newest entries, and a poll runs every 15 minutes. A busy repository, such as T3 Code with its nightlies and mobile builds, can push a stable release off its feed within a day or two, so set `latest: true` for stable releases. When a full feed holds nothing the watch saw before, the poll backfills from the REST API. The releases listing is only roughly in date order, so it reads back page by page until a whole page was published before a cutoff, and starts every unseen entry published since. The cutoff is the earliest entry it saw last or, if those were all deleted, a day before its last poll. It notifies if it cannot: the API fails, the gap is deeper than `RELEASE_WATCH_API_PAGES` pages of 100 (10 by default), or the whole listing lacks the entries it saw. A state file from before this change records no poll time: with its entries gone, the backfill alerts and starts nothing from the API, rather than the whole archive. The listing pages by offset, so a release deleted or published mid-read can shift entries across a page boundary: the backfill reads the listing, asking caches to revalidate, until two reads in a row agree, and alerts if three never do. It also alerts after any backfill of a `kind: tag` watch, since the tags API lists by name, not date. The API allows 60 unauthenticated requests an hour, and each backfill reads the listing at least twice, so a deep backfill of several watches at once can hit that limit and alert.
 - **`webhook`** covers releases of owners whose GitHub webhook the homelab relays to NATS: today only `wyrd-company`. It is immediate, covers private repositories, and NATS keeps 30 days, so a workspace that was off catches up. Tags have no webhook route.
 - **Both**: the run ID makes the second source a backstop that never starts a second run.
+
+For new matching entries in `releases.atom`, the poll confirms a published GitHub Release and reads its prerelease flag, even when `match.prerelease` is omitted. The latest release link and releases returned by a backfill already confirm publication. Use `kind: tag` to react to Git tags without a Release.
 
 ## The event
 
@@ -91,14 +93,16 @@ Release notes are not a param. Whoever made the release wrote them, so a thread 
 | See what a poll would start | `release-watch poll --dry-run` |
 | See the Trowel snippet | `release-watch trowel --dry-run` |
 | Start a handler again for a tag | `release-watch replay <watch> <tag>` (a new run ID) |
+| Deliver a published release after its wait expired | `release-watch replay <watch> <tag> --expired` |
 | Retry a failed handler run | `dagu retry --config /etc/dagu/config.yml --run-id <rw-...> <dag>` |
 | Find a delivery's run ID | `release-watch run-id <watch> <tag>` |
 | Read what a watch has seen | `~/.local/state/release-watch/<watch>.json` |
 
-- A tag is recorded as delivered only after Dagu accepts its run, or already has it. A failed enqueue, or a prerelease check that cannot reach the API, puts the tag in the state's `pending` list, oldest first, with the error. Every poll retries `pending` first: after the tag has fallen off the feed, while the feed is down, and for webhook-only watches. A later observation of a pending tag only fills in what it did not know.
+- A tag is recorded as delivered only after Dagu accepts its run, or already has it. A failed enqueue or release lookup puts the tag in the state's `pending` list, oldest first, with the error. Polls retry due `pending` entries first, including after a tag falls off the feed, while the feed is down, and for webhook-only watches.
+- A 404 or draft release waits in `pending` without an alert. The poll checks again on the next scheduled poll, then about hourly to save API calls. If the release is still unpublished after 24 hours, the state moves the tag to `expired` and stops looking it up. The latest link or a publication webhook can still confirm a late release. For an expired tag that appears only in the Atom feed, run `release-watch replay <watch> <tag> --expired`. This checks for a matching published release and uses the same delivery ID as a poll or webhook.
 - A new failure fails the poll, which notifies. The same failure again is only logged, so a broken handler alerts once and not every 15 minutes; read `pending` in the state file to see what is waiting.
-- The Trowel snippet is validated with `trowel -validate` against the whole configuration before it replaces the live one, because one bad snippet stops every relay. Removing every webhook watch removes the snippet, but not the durable NATS consumer, `relay-<workspace>-release-watch-<owner>-dagu`. Delete that by hand if the owner will not come back.
-- The API calls are anonymous: 60 an hour per address. The gh shim cannot mint tokens for owners outside our GitHub App's installations.
+- The Trowel snippet writes one relay per lowercase GitHub owner to match NATS subjects. It is validated with `trowel -validate` against the whole configuration before it replaces the live one, because one bad snippet stops every relay. Removing every webhook watch removes the snippet, but not the durable NATS consumer, `relay-<workspace>-release-watch-<owner>-dagu`. Delete that by hand if the owner will not come back.
+- The API calls are anonymous: 60 an hour per address. Watches for the same repository share completed tag lookups within a run. The gh shim cannot mint tokens for owners outside our GitHub App's installations.
 
 ## Trying the steps by hand
 

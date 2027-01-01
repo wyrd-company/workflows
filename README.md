@@ -216,6 +216,8 @@ Tests:
 
 A workspace reacts to GitHub releases and tags of any repository it lists in `/workflows/local/release-watches.yml`. [`standard-release-watch`](standard/standard-release-watch.yml) runs `release-watch-poll` every 15 minutes when that file exists. Webhooks for `wyrd-company` repositories arrive through a Trowel snippet that the poll writes and route through `release-watch-route`. Either way the watch's handler DAG starts once per tag: its run ID is fixed per watch, repository and tag, and Dagu refuses an ID it already has.
 
+Release watches wait for GitHub to publish the Release. A new tag in `releases.atom` without a published Release is retried for up to 24 hours without an alert. Tag watches react to Git tags as soon as the feed shows them.
+
 Handlers are built from shared steps, each usable from any DAG:
 
 | Sub-DAG | Does |

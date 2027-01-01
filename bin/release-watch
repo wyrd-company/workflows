@@ -6,6 +6,7 @@ Usage:
   release-watch poll [--dry-run]      read each feed-sourced watch's Atom feed
   release-watch route [--dry-run]     route one webhook event, given as env (see below)
   release-watch replay WATCH TAG      start WATCH's handler for TAG again, with a new run ID
+  release-watch replay WATCH TAG --expired  deliver a published release after its wait expired
   release-watch trowel [--dry-run]    write the Trowel snippet for webhook-sourced watches
   release-watch newer A B             exit 0 when version A is newer than version B
   release-watch run-id WATCH TAG      print the run ID a delivery of TAG gets (from the watch list)
@@ -27,7 +28,7 @@ Environment (defaults in brackets; the tests point them at fixtures):
   RELEASE_WATCH_GITHUB   GitHub web base, http(s):// or file:// [https://github.com]
   RELEASE_WATCH_API      GitHub REST base, http(s):// or file:// [https://api.github.com]
   RELEASE_WATCH_API_PAGES  most 100-entry API pages a gap backfill reads [10]
-  RELEASE_WATCH_NOW      the time a poll records, as 2026-11-21T00:00:00Z [now]
+  RELEASE_WATCH_NOW      the poll clock, as 2026-11-21T00:00:00Z [now]
   RELEASE_WATCH_DAGU     dagu binary [dagu]
   RELEASE_WATCH_DAGU_CONFIG  Dagu config passed to enqueue [/etc/dagu/config.yml]
   RELEASE_WATCH_TROWEL_CONFIG  Trowel's main config [/etc/trowel/config.yml]
@@ -37,6 +38,7 @@ Environment (defaults in brackets; the tests point them at fixtures):
 
 import calendar
 import fcntl
+import functools
 import hashlib
 import http.client
 import json
@@ -60,6 +62,10 @@ KINDS = {"release", "tag"}
 SEEN_LIMIT = 1000
 GAP_MARGIN = 86400  # seconds before the last poll a gap backfill starts from
 FEED_SIZE = 10  # GitHub's Atom feeds hold the 10 newest entries
+PUBLICATION_WINDOW = 24 * 60 * 60
+PUBLICATION_FIRST_RETRY = 15 * 60
+PUBLICATION_RETRY = 60 * 60
+PUBLICATION_RETRY_SLACK = 60  # consecutive scheduled polls can read the clock slightly early
 USER_AGENT = "release-watch (workflows)"
 ROUTE_DAG = "/workflows/main/sub-dags/release-watch-route.yml"
 SNIPPET = "50-release-watch.yml"
@@ -273,9 +279,12 @@ def api_json(path, fresh=False):
     if status != 200:
         raise Fail(f"{url}: HTTP {status}")
     try:
-        return json.loads(body)
+        result = json.loads(body)
     except ValueError as e:
         raise Fail(f"{url}: not JSON: {e}")
+    if result is None:
+        raise Fail(f"{url}: unexpected null JSON")
+    return result
 
 
 def read_feed(w):
@@ -387,13 +396,19 @@ def api_events(w, items):
                   commit=(t.get("commit") or {}).get("sha", ""), source="api") for t in items]
 
 
-def is_prerelease(w, tag):
-    r = api_json(f"/repos/{w['repo']}/releases/tags/{urllib.parse.quote(tag, safe='')}")
+@functools.cache  # Reuse release and 404 results across watches in this invocation
+def published_release(repo, tag):
+    """Returns the release data, or None while the release is unpublished."""
+    r = api_json(f"/repos/{repo}/releases/tags/{urllib.parse.quote(tag, safe='')}")
     if r is None:
-        raise Fail(f"{w['repo']}: no release for tag {tag}")
-    if not isinstance(r, dict) or not isinstance(r.get("prerelease"), bool):
-        raise Fail(f"{w['repo']}: the release for {tag} has no prerelease flag")
-    return r["prerelease"]
+        return None
+    if not isinstance(r, dict) or not isinstance(r.get("draft"), bool):
+        raise Fail(f"{repo}: the release for {tag} has no draft flag")
+    if r["draft"]:
+        return None
+    if not isinstance(r.get("prerelease"), bool):
+        raise Fail(f"{repo}: the release for {tag} has no prerelease flag")
+    return r
 
 
 def event(w, tag, title="", url="", published="", prerelease=None, commit="", source=""):
@@ -443,6 +458,9 @@ def watch_state(w, dry_run):
 
 def save_state(name, st):
     st["seen"] = st["seen"][-SEEN_LIMIT:]
+    if st.get("expired"):
+        seen = set(st["seen"])
+        st["expired"] = [tag for tag in st["expired"] if tag in seen]
     path = os.path.join(state_dir(), f"{name}.json")
     fd, tmp = tempfile.mkstemp(dir=state_dir(), prefix=f".{name}.")
     with os.fdopen(fd, "w") as f:
@@ -543,22 +561,47 @@ def newest_delivered(st):
 
 def select(w, st, candidates):
     """Splits candidates (oldest first) into those to deliver and those only to record.
-    Returns (deliver, record, retry): retry ones are (event, error) pairs kept pending."""
+    Returns (deliver, record, retry): retry entries include errors or publication timing."""
     todo, record, retry = [], [], []
+    pending = {p["event"]["TAG"]: p for p in st.get("pending", [])}
+    expired = st.setdefault("expired", [])
+    now = calendar.timegm(time.strptime(env("RELEASE_WATCH_NOW", "") or utc(time.time()),
+                                       "%Y-%m-%dT%H:%M:%SZ"))
     # With coalesce: newest, nothing older than the newest delivery can start, so do not
     # spend an API call, or keep a retry alive, on one
     floor = newest_delivered(st) if w["coalesce"] == "newest" else None
     for ev in candidates:
-        if not matches(w, ev) or (floor and not newer(ev["TAG"], floor)):
+        tag = ev["TAG"]
+        # An expired tag is a candidate again only when a source confirms publication.
+        if tag in expired:
+            expired.remove(tag)
+        if not matches(w, ev) or (floor and not newer(tag, floor)):
             record.append(ev)
             continue
-        if w["prerelease"] is not None and ev["PRERELEASE"] == "unknown":
-            try:
-                ev["PRERELEASE"] = "true" if is_prerelease(w, ev["TAG"]) else "false"
-            except Fail as e:
-                log(f"{w['name']}: cannot tell whether {ev['TAG']} is a prerelease, retrying next poll: {e}")
-                retry.append((ev, f"prerelease check failed: {e}"))
+        from_release_feed = w["kind"] == "release" and ev["SOURCE"] == "feed"
+        if ev["PRERELEASE"] == "unknown" and (from_release_feed or w["prerelease"] is not None):
+            entry = {**pending.get(tag, {}), "event": ev}
+            if now + PUBLICATION_RETRY_SLACK < entry.get("retry_at", 0):
+                retry.append(entry)
                 continue
+            try:
+                release = published_release(w["repo"].lower(), tag)
+            except Fail as e:
+                log(f"{w['name']}: cannot tell whether {tag} is a prerelease, retrying next poll: {e}")
+                retry.append({**entry, "error": f"release check failed: {e}"})
+                continue
+            if release is None:
+                expires = entry.get("publication_expires_at", now + PUBLICATION_WINDOW)
+                if now >= expires:
+                    log(f"{w['name']}: {tag} was still unpublished after 24 hours")
+                    expired.append(tag)
+                    record.append(ev)
+                else:
+                    delay = PUBLICATION_RETRY if "publication_expires_at" in entry else PUBLICATION_FIRST_RETRY
+                    retry.append({"event": ev, "error": None, "publication_expires_at": expires,
+                                  "retry_at": min(now + delay, expires)})
+                continue
+            ev["PRERELEASE"] = "true" if release["prerelease"] else "false"
         if w["prerelease"] is not None and (ev["PRERELEASE"] == "true") != w["prerelease"]:
             record.append(ev)
             continue
@@ -575,9 +618,8 @@ def select(w, st, candidates):
 
 # --- pending ---------------------------------------------------------------
 #
-# st["pending"] is a list, oldest first, of {"event": ..., "error": ...}: tags chosen
-# to start whose enqueue failed, or whose prerelease check could not be answered. Every
-# poll retries them first, whether or not the feed still holds them.
+# st["pending"] holds events oldest first, with an error or a publication retry time.
+# Polls retry them when due, including events that have fallen off the feed.
 
 
 def pending_tags(st):
@@ -591,6 +633,8 @@ def merge(old, new):
     for k, v in new.items():
         if out.get(k) in (None, "", "unknown") and v not in ("", "unknown"):
             out[k] = v
+    if old["SOURCE"] == "feed" and old["PRERELEASE"] == "unknown" and new["SOURCE"] in ("api", "webhook"):
+        out["SOURCE"] = new["SOURCE"]
     return out
 
 
@@ -616,39 +660,33 @@ def apply(w, st, todo, record, retry, dry_run, order=None):
     """Records, delivers, and keeps what failed pending. Returns False when something
     failed in a way not reported before, so a failure that repeats alerts once."""
     old = {p["event"]["TAG"]: p for p in st.get("pending", [])}
-    failed = []  # (event, error)
+    pending = old.copy()
+    deferred = list(retry)
     for ev in record:
         mark_seen(st, ev["TAG"])
+        pending.pop(ev["TAG"], None)
     for ev in todo:
         ok, err = deliver(w, ev, dry_run)
         if ok:
             mark_seen(st, ev["TAG"])
             st["delivered"][ev["TAG"]] = run_id(w, ev["TAG"])
+            pending.pop(ev["TAG"], None)
         else:
-            failed.append((ev, err))
-    failed += retry
-    if order:  # the candidates' order, oldest first, whichever stage each failed at
+            deferred.append({"event": ev, "error": err})
+    if order:  # the candidates' order, oldest first, whichever stage deferred them
         pos = {t: i for i, t in enumerate(order)}
-        failed.sort(key=lambda f: pos.get(f[0]["TAG"], len(pos)))
-    done = {ev["TAG"] for ev in todo + record} - {ev["TAG"] for ev, _ in failed}
-    fails = {ev["TAG"]: (ev, err) for ev, err in failed}
-    pending = []
-    for p in st.get("pending", []):  # keep the order; a retried entry stays in place
-        t = p["event"]["TAG"]
-        if t in done:
-            continue
-        if t in fails:
-            ev, err = fails.pop(t)
-            p = {"event": ev, "error": err}
-        pending.append(p)
-    for ev, err in failed:  # new ones, oldest first
-        if ev["TAG"] in fails:
-            pending.append({"event": ev, "error": err})
-    st["pending"] = pending
-    for ev, err in failed:
-        if ev["TAG"] in old and old[ev["TAG"]].get("error") == err:
-            log(f"{w['name']}: {ev['TAG']} still pending: {err} (alerted before)")
-    return all(ev["TAG"] in old and old[ev["TAG"]].get("error") == err for ev, err in failed)
+        deferred.sort(key=lambda p: pos.get(p["event"]["TAG"], len(pos)))
+    ok = True
+    for p in deferred:
+        tag, err = p["event"]["TAG"], p["error"]
+        pending[tag] = p  # Updating a key keeps its place in the queue
+        if err is not None:
+            if old.get(tag, {}).get("error") == err:
+                log(f"{w['name']}: {tag} still pending: {err} (alerted before)")
+            else:
+                ok = False
+    st["pending"] = list(pending.values())
+    return ok
 
 
 def notify(title, message, url=""):
@@ -718,7 +756,10 @@ def poll_one(w, dry_run):
         candidates = backfill_gap(w, checkpoint, candidates, st.get("polled_at"))
 
     held = pending_tags(st)
-    new = [ev for ev in candidates if ev["TAG"] not in seen and ev["TAG"] not in held]
+    expired = set(st.get("expired", []))
+    # An expired tag in the feed alone stays seen. The latest link or backfill can confirm it.
+    new = [ev for ev in candidates if ev["TAG"] not in held and
+           (ev["TAG"] not in seen or (ev["TAG"] in expired and ev["PRERELEASE"] != "unknown"))]
     retrying = waiting(w, st, {ev["TAG"]: ev for ev in candidates})
     if first:
         log(f"{w['name']}: first poll, recording {len(new)} entries")
@@ -848,11 +889,36 @@ def cmd_route(dry_run):
         raise Fail(f"{repo} {tag}: delivery failed")
 
 
-def cmd_replay(name, tag):
+def recover_expired(w, tag):
+    """Delivers an expired tag using the same run ID as a poll or webhook."""
+    with lock():
+        st = watch_state(w, dry_run=True) or {}
+        if tag in st.get("delivered", {}):
+            print(f"{w['name']}: {tag} already delivered")
+            return
+        if w["kind"] != "release" or tag not in st.get("expired", []):
+            raise Fail(f"{w['name']}: {tag} has no expired publication wait")
+        release = published_release(w["repo"].lower(), tag)
+        if release is None:
+            raise Fail(f"{w['name']}: {tag} has no published Release")
+        ev = api_events(w, [release])[0]
+        todo, _, _ = select(w, st, [ev])
+        if ev["TAG"] != tag or not todo:
+            raise Fail(f"{w['name']}: the published Release for {tag} does not match the watch")
+        ok, err = deliver(w, ev, False)
+        if not ok:
+            raise Fail(err)
+        st["delivered"][tag] = run_id(w, tag)
+        save_state(w["name"], st)
+
+
+def cmd_replay(name, tag, expired_only=False):
     ws = {w["name"]: w for w in load_watches()}
     if name not in ws:
         raise Fail(f"no watch named {name}")
     w = ws[name]
+    if expired_only:
+        return recover_expired(w, tag)
     ev = None
     if w["kind"] == "release":
         try:
@@ -897,7 +963,7 @@ def snippet_text(owners, slug):
         safe = re.sub(r"[^a-z0-9-]", "-", owner.lower())
         lines += [
             f"  - name: {slug}-release-watch-{safe}",
-            f"    subject: github.{owner}.*.release.published",
+            f"    subject: github.{owner.lower()}.*.release.published",
             "    transform:",
             "      payload: >-",
             "        {\"REPO\": payload.repository.full_name, \"TAG\": payload.release.tag_name,",
@@ -927,7 +993,7 @@ def cmd_trowel(dry_run):
     watches = load_watches(allow_missing=True)
     if watches is None:
         return
-    owners = sorted({w["repo"].split("/")[0] for w in watches if "webhook" in w["source"]})
+    owners = sorted({w["repo"].split("/")[0].lower() for w in watches if "webhook" in w["source"]})
     config = env("RELEASE_WATCH_TROWEL_CONFIG", "/etc/trowel/config.yml")
     confd = os.path.join(os.path.dirname(config), "conf.d")
     target = os.path.join(confd, SNIPPET)
@@ -983,8 +1049,10 @@ def main(argv):
             cmd_poll(dry)
         elif cmd == "route":
             cmd_route(dry)
-        elif cmd == "replay" and len(rest) == 2:
-            cmd_replay(*rest)
+        elif cmd == "replay" and (len(rest) == 2 or (len(rest) == 3 and rest[2] == "--expired")):
+            if dry:
+                raise Fail("replay does not support --dry-run")
+            cmd_replay(*rest[:2], expired_only=len(rest) == 3)
         elif cmd == "trowel":
             cmd_trowel(dry)
         elif cmd == "newer" and len(rest) == 2:
