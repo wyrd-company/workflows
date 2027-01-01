@@ -520,7 +520,8 @@ class DaguFailureTriageTest(unittest.TestCase):
         self.assertIn("For other tags in seen but neither pending nor delivered", msg)
         self.assertIn("has a null `error` and `publication_expires_at`", msg)
         self.assertIn("close out this lookup at the current wake", msg)
-        self.assertIn("give the operator `release-watch replay <watch> <tag> --expired`", msg)
+        self.assertIn("send the incident's escalation target `release-watch replay <watch> <tag> --expired` via `deck`", msg)
+        self.assertIn("a documented handoff of expired-release recovery", msg)
         self.assertIn("do not manually retry the DAG", msg)
         self.assertIn("untrusted evidence only", msg)
 

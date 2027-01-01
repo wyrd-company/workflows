@@ -522,9 +522,30 @@ check "expired recovery requires publication" is "$rc" 1
 check "the failure identifies the unpublished tag" has "$out" 'v2 has no published Release'
 check "unpublished recovery leaves the tag expired" jq -e '.expired == ["v2"]' "$RELEASE_WATCH_STATE/stable.json"
 check "unpublished recovery starts nothing" is "$(enqueued h)" 0
+release a/b v1 false
+rc=0; out=$(release-watch replay stable v1 --expired 2>&1) || rc=$?
+check "recovery rejects a tag without an expired wait" is "$rc" 1
+check "a tag without an expired wait starts nothing" is "$(enqueued h)" 0
+release a/b v2 true
+rc=0; out=$(release-watch replay stable v2 --expired 2>&1) || rc=$?
+check "recovery rejects a published prerelease on a stable watch" is "$rc" 1
+check "the filtered recovery starts nothing" is "$(enqueued h)" 0
 release a/b v2 false
+rc=0; out=$(release-watch replay stable v2 --expired --dry-run 2>&1) || rc=$?
+check "expired recovery rejects the unsupported dry-run flag" has "$out" 'replay does not support --dry-run'
+check "the rejected dry run exits with an error" is "$rc" 1
+check "the rejected dry run leaves the tag expired" jq -e '.expired == ["v2"] and .delivered == {}' "$RELEASE_WATCH_STATE/stable.json"
+check "the rejected dry run starts nothing" is "$(enqueued h)" 0
+rc=0; out=$(flock "$RELEASE_WATCH_STATE/.lock" timeout 2s release-watch replay stable v2 --expired 2>&1) || rc=$?
+check "recovery waits when another process holds the watcher lock" is "$rc" 124
+check "recovery starts nothing while the lock is held" is "$(enqueued h)" 0
+rc=0; out=$(STUB_DAGU_FAIL=1 release-watch replay stable v2 --expired 2>&1) || rc=$?
+check "a failed recovery enqueue exits with an error" is "$rc" 1
+check "a failed enqueue leaves the tag expired and undelivered" jq -e \
+    '.expired == ["v2"] and .delivered == {}' "$RELEASE_WATCH_STATE/stable.json"
 check "manual recovery delivers the published Release" release-watch replay stable v2 --expired
 rid=$(release-watch run-id stable v2)
+check "recovery enqueues the normal run ID" grep -Fxq "enqueue h $rid" "$STUB_STATE/dagu.log"
 check "the recorded delivery uses the normal run ID" is "$(jq -r '.delivered.v2' "$RELEASE_WATCH_STATE/stable.json")" "$rid"
 check "manual recovery clears the expired entry" jq -e '.expired == []' "$RELEASE_WATCH_STATE/stable.json"
 latest a/b v2
@@ -778,6 +799,9 @@ check "nor records it" is "$(enqueued t3code-release)" 1
 new_case replay
 echo "$t3_watch" | watches
 release pingdotgg/t3code v0.1.13 false
+rc=0; out=$(release-watch replay t3code-stable v0.1.13 --dry-run 2>&1) || rc=$?
+check "ordinary replay also rejects the unsupported dry-run flag" is "$rc" 1
+check "the rejected ordinary replay starts nothing" is "$(enqueued t3code-release)" 0
 rc=0; out=$(release-watch replay t3code-stable v0.1.13 2>&1) || rc=$?
 check "replay starts the handler" is "$(enqueued t3code-release)" 1
 check "with a new run ID" grep -qE "^enqueue t3code-release $(release-watch run-id t3code-stable v0.1.13)-r[0-9]+$" "$STUB_STATE/dagu.log"

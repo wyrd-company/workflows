@@ -1050,6 +1050,8 @@ def main(argv):
         elif cmd == "route":
             cmd_route(dry)
         elif cmd == "replay" and (len(rest) == 2 or (len(rest) == 3 and rest[2] == "--expired")):
+            if dry:
+                raise Fail("replay does not support --dry-run")
             cmd_replay(*rest[:2], expired_only=len(rest) == 3)
         elif cmd == "trowel":
             cmd_trowel(dry)
