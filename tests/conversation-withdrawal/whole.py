@@ -81,6 +81,11 @@ class WholeTest(publishing.PublishingTest):
             shutil.copy(shutil.which(script), folder / "workflows" / "bin")
         shutil.copy(ROOT / "dags" / "conversation-withdrawal.yml", cls.dags)
         (cls.dags / "conversation-loader.yml").write_text(LOADER)
+        # The kaizen checkout of a loader that publishes: the real publisher, without the embedding step, which would ask the real service
+        cls.publisher = folder / "kaizen"
+        (cls.publisher / "conversations" / "loader").mkdir(parents=True)
+        for part in ("scanner", "loader/load.py"):
+            (cls.publisher / "conversations" / part).symlink_to(KAIZEN / "conversations" / part)
         config = cls.home / "config.yml"
         for name, text in {
                 "dagu": f'shift_config() {{ command=$1; shift 3; exec {DAGU} "$command" --config {config} --dagu-home {cls.home} "$@"; }}; shift_config "$@"',
@@ -223,7 +228,7 @@ class WholeTest(publishing.PublishingTest):
         made_up = self.dags / "conversation-loader.yml"
         made_up.write_text(re.sub(r"(?m)^schedule:.*\n", "", (ROOT / "dags" / "conversation-loader.yml").read_text()))
         self.addCleanup(made_up.write_text, LOADER)
-        self.assertEqual(self.dagu("enqueue", "--run-id", loader := f"after-{request}", made_up, "--", f"KAIZEN={KAIZEN}").returncode, 0)
+        self.assertEqual(self.dagu("enqueue", "--run-id", loader := f"after-{request}", made_up, "--", f"KAIZEN={self.publisher}").returncode, 0)
         self.until(lambda: self.state_of(loader, "conversation-loader") in ("succeeded", "failed"), 80)
         self.assertEqual(self.state_of(loader, "conversation-loader"), "succeeded")
         self.assertIn("More", self.texts("a"))
