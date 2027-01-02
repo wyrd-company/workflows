@@ -31,7 +31,8 @@ class Workflow(Turns):
         self.write(self.dagu_home / "base.yaml", "env:\n" + "".join(f"  - {name}: {json.dumps(str(value))}\n" for name, value in env.items()))
         self.write(self.dagu_home / "config.yaml", f"skip_examples: true\nauth: {{mode: none}}\npaths:\n  dags_dir: {self.folder / 'dags'}\n  base_config: {self.dagu_home / 'base.yaml'}\n")
         self.dag = self.folder / "dags" / "conversation-loader.yml"
-        self.write(self.dag, DAG.read_text())
+        # Without its schedule, or a test's scheduler would start a run of its own at a quarter of an hour
+        self.write(self.dag, re.sub(r"(?m)^schedule:.*\n", "", DAG.read_text()))
         self.addCleanup(self.end_steps)
 
     def dagu(self, command, *arguments, dag=None):
@@ -75,8 +76,8 @@ class Runs(Workflow):
         self.assertIn("Dagu run first.", more)
         self.assertEqual(self.asked_for_the_password(), [])
 
-    def test_it_has_no_schedule_and_runs_main(self):
-        self.assertNotRegex(DAG.read_text(), r"(?m)^schedule:")
+    def test_it_runs_main_every_15_minutes(self):
+        self.assertRegex(DAG.read_text(), r'(?m)^schedule: "\*/15 \* \* \* \*"$')
         self.assertIn("\n  - KAIZEN: /workspace/kaizen/kaizen/main\n", DAG.read_text())
         self.assertEqual(self.dagu("validate").returncode, 0)
 
@@ -104,7 +105,7 @@ class Stops(Workflow):
 
     def test_a_run_that_dagu_kills_at_its_limit_is_told_also_when_the_loader_stays(self):
         """Dagu kills conversation-loader-turn alone. The loader ignores that it is asked to stop, and no other starts beside it."""
-        text, count = re.subn(r"timeout_sec: 23400", "timeout_sec: 4", DAG.read_text())
+        text, count = re.subn(r"timeout_sec: 23400", "timeout_sec: 4", self.dag.read_text())
         self.assertEqual(count, 1)
         self.write(self.dag, text)
         base = self.dagu_home / "base.yaml"

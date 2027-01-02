@@ -4,7 +4,7 @@ One run of the conversation loader. It brings the conversation store on the Clic
 
 The loader is the kaizen repository's code, in `conversations/loader/`, and [its README](https://github.com/wyrd-company/kaizen/blob/main/conversations/loader/README.md) says what a run does and what its report means. The technical design is `conversation-store` in the same repository. This workflow runs the loader in turn with collection and with the withdrawal of a secret.
 
-**It has no schedule yet.** The store goes live with a run every 15 minutes. Until then `main` has no loader, and a run that is started by hand ends at once and says so.
+**It runs every 15 minutes.** A run that is due while another is under way is skipped.
 
 ## Is the store up to date?
 
@@ -14,7 +14,7 @@ The loader is the kaizen repository's code, in `conversations/loader/`, and [its
    jq '{outcome, why, ended, "last finished", embedder: .steps.embedder}' /workspace/.kaizen-data/conversation-store/last-run.json
    ```
 
-   With the schedule on, check that `last finished` is recent. Collection takes its turn starting at 09:00 UTC in winter and 08:00 UTC in summer (01:00 in Los Angeles). Once the initial load is over, a run should normally finish within half an hour of the previous one. When there is no such file, no run has done anything in this workspace.
+   Check that `last finished` is recent. Collection takes its turn starting at 09:00 UTC in winter and 08:00 UTC in summer (01:00 in Los Angeles). Once the initial load is over, a run should normally finish within half an hour of the previous one. When there is no such file, no run has done anything in this workspace.
 
 2. Is any work outstanding? This counts the exchanges that are older than half an hour and that no run has read yet, those that are stored in parts included. It reads as the loader's account, because no other one sees what was read, and `readonly=1` keeps it from changing anything.
 
