@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import socket
@@ -220,7 +221,7 @@ class WholeTest(publishing.PublishingTest):
         self.assertIn(f"retry {request}", self.printed[-1])
         self.record(asked(3, "a", f"The {value} of a", "More"))
         made_up = self.dags / "conversation-loader.yml"
-        shutil.copy(ROOT / "dags" / "conversation-loader.yml", made_up)
+        made_up.write_text(re.sub(r"(?m)^schedule:.*\n", "", (ROOT / "dags" / "conversation-loader.yml").read_text()))
         self.addCleanup(made_up.write_text, LOADER)
         self.assertEqual(self.dagu("enqueue", "--run-id", loader := f"after-{request}", made_up, "--", f"KAIZEN={KAIZEN}").returncode, 0)
         self.until(lambda: self.state_of(loader, "conversation-loader") in ("succeeded", "failed"), 80)
