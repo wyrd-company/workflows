@@ -85,7 +85,7 @@ The first run of the embedder has all published history to process. The search t
 
 ## What a person is told
 
-`conversation-loader-tell` sends the messages, with `notify-send`:
+`conversation-loader-tell` sends the messages about runs that happened, with `notify-send`:
 
 | What happened | When it is told |
 |---|---|
@@ -94,6 +94,8 @@ The first run of the embedder has all published history to process. The search t
 | A run was stopped, or it was not its turn | No run failure alert. Publishing notices still follow their usual schedule when the publisher finished. |
 
 These notices do not make a run fail. Once the publisher finishes, its notices follow their usual schedule even if embedding fails or is stopped. A refused text stays searchable by keyword and the embedder tries it again on each run. With a 15-minute schedule, a persistently refused 1,000-token input could be submitted 96 times a day. At 0.20 US dollars per million tokens that is about 0.02 US dollars a day if all those input tokens are billed. A service check and successful requests made while isolating a refusal can add billable tokens. Use the count in `last-run.json` and the Xolotl service logs to investigate. If the repeat submissions need to stop during investigation, pause the loader's automatic runs and resume them once the service or input is corrected. The messages hold counts and reasons and no name of a session, as they pass through a public service. A run that failed also starts the triage of failed runs, as in every workflow.
+
+A loader that stops finishing without failing, because its runs never start, are always skipped or are always stopped, is told by [conversation-loader-watch](conversation-loader-watch.md). It cannot report when Dagu or the workspace is down.
 
 ## When something cannot be loaded
 

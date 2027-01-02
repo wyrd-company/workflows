@@ -1,0 +1,67 @@
+#!/usr/bin/python3 -I
+"""Tells a person when no run of the conversation loader has finished for more than three hours.
+
+    conversation-loader-watch
+
+conversation-loader-tell speaks for a run that failed. It says nothing when runs never start, are always skipped or are
+always stopped. This looks at `last-run.json`, which conversation-loader-turn writes, and only reads it. It is silent for
+three hours after a run that failed. While the loader stays stopped it tells once a day at most, and a run that finishes
+ends that, so a new stop is told at once.
+
+The message goes to ntfy.sh, which is public, so it holds a time and nothing else of a run. When it was told is in
+`told-stopped.json`. It is a file of its own, as conversation-loader-tell rewrites `told.json`.
+"""
+from contextlib import suppress
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+STATE = Path(os.environ.get("CONVERSATION_STORE_STATE") or "/workspace/.kaizen-data/conversation-store")
+HOUR, DAY = 3600, 86_400
+LATE = 3 * HOUR
+
+
+def read(name):
+    with suppress(OSError, ValueError):
+        found = json.loads((STATE / name).read_text())
+        if isinstance(found, dict):
+            return found
+    return {}
+
+
+def moment(text):
+    with suppress(TypeError, ValueError):
+        return datetime.fromisoformat(text).timestamp()
+
+
+def main():
+    if len(sys.argv) != 1:
+        sys.exit(__doc__)
+    run, now = read("last-run.json"), time.time()
+    finished, ended = moment(run.get("last finished")), moment(run.get("ended"))
+    if finished is not None and now - finished <= LATE:
+        return
+    if run.get("outcome") == "failed" and ended is not None and now - ended <= LATE:
+        return
+    told = read("told-stopped.json").get("told")
+    # A run that finished since then ended the stop that was told
+    if isinstance(told, float) and now - told < DAY and not (finished is not None and finished > told):
+        return
+    since = "There is no record of a run that finished." if finished is None else \
+        f"No run has finished since {datetime.fromtimestamp(finished, timezone.utc):%Y-%m-%d %H:%M} UTC."
+    subprocess.run(["notify-send", "--title", "conversation-loader has stopped finishing", "--priority", "high", "--message",
+                    f"{since} New conversations are not searchable until a run does.\nThe wiki page conversation-loader-watch in Dagu says what to do. "
+                    f"Dagu run {os.environ.get('DAG_RUN_ID', '')}."], check=True)
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=STATE, prefix=".told-stopped.json.", delete=False) as new:
+        json.dump({"told": now}, new)
+    os.replace(new.name, STATE / "told-stopped.json")
+
+
+if __name__ == "__main__":
+    main()
