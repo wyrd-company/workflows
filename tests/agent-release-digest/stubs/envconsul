@@ -6,5 +6,8 @@ set -eu
 [[ "$VAULT_PATH" == "$STUB_STATE/../vault" || "$VAULT_PATH" == "${STUB_STATE%/stub}/vault" ]]
 [[ "${STUB_MNEMONIC_FAIL:-0}" != 1 ]] || exit 1
 shift 2
+# The thread helpers use scratch state. Mnemonic's Git subprocesses need the
+# runner's state directory to find its registered Git identity.
+export XDG_STATE_HOME="$DIGEST_TEST_RUNNER_STATE_HOME"
 export EMBED_PROVIDER=ollama OLLAMA_URL=http://127.0.0.1:1
 exec "$@"

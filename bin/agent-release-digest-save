@@ -67,7 +67,8 @@ async def save(repo, tag, ideas):
                 tags.append("project:kaizen")
             source = f"[Release notes](https://github.com/{repo}/releases/tag/{tag})"
             result = await client.call_tool("remember", {
-                "scope": idea["scope"], "cwd": cwd, "title": idea["title"],
+                "scope": idea["scope"], "scopePolicyOverride": True,
+                "cwd": cwd, "title": idea["title"],
                 "content": f"{idea['content'].strip()}\n\n{source}", "tags": tags,
             })
             receipt = result.structuredContent or {}

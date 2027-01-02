@@ -84,9 +84,13 @@ run() {
         git -C "$dir/vault" switch -qc scratch "${START_AT:-$empty}"
         git clone -q "$fixture" "$dir/project"
         git -C "$dir/project" switch -qc scratch "${START_AT:-$empty}"
+        # Without a remote, Mnemonic uses the Git root name as the project ID.
+        git -C "$dir/project" remote remove origin
         mkdir -p "$dir/project/.mnemonic/notes"
         printf '%s\n' '!/.mnemonic/' '!/.mnemonic/**' >"$dir/project/.gitignore"
-        echo '{"mutationPushMode":"none"}' >"$dir/vault/config.json"
+        cat >"$dir/vault/config.json" <<'EOT'
+{"mutationPushMode":"none","projectMemoryPolicies":{"project":{"defaultScope":"project"}}}
+EOT
     fi
     cat >"$dir/base.yml" <<EOT
 env:
@@ -94,7 +98,10 @@ env:
   # identity into the isolated save just as the deployed base supplies its own.
   - T3CODE_THREAD_ID: "${T3CODE_THREAD_ID:-}"
   - GIT_OPERATOR: "${GIT_OPERATOR:-}"
+  - DIGEST_TEST_RUNNER_STATE_HOME: "${XDG_STATE_HOME:-$HOME/.local/state}"
   - STUB_STATE: $stub
+  - XDG_STATE_HOME: $dir/xdg
+  - BROAM_HOOK_CONFIG: /dev/null
   - VAULT_PATH: $dir/vault
   - DIGEST_PROJECT_MEMORY: $dir/project
   - NTFY_TOPIC: sample-topic
@@ -181,11 +188,11 @@ check "and the handler notifies" grep -q 'agent-release-digest failed for Codex 
 idea() {
     jq -cn --arg k "$1" --arg s "$2" '{key:$k,title:$k,scope:$s,topics:["codex"],content:"The release describes a change to agent tooling. Its effect here needs a compatibility check."}'
 }
-reply="DIGEST: [$(idea shared-hooks global),$(idea mcp-connections project),$(idea daemon-updates global)]"
+reply="DIGEST: [$(idea shared-hooks global),$(idea daemon-updates global),$(idea mcp-connections project)]"
 START_AT=$partial run captured "" "  - STUB_T3_REPLY: '$reply'
   - STUB_T3_RUNNING_SHOWS: '2'"
 check "passes the partially captured idea to the new thread" grep -q '^shared-hooks. Skip' "$stub/start.message"
-check "saves the two missing ideas through Mnemonic" grep -q 'Result: Succeeded' <<<"$status"
+check "saves both scopes with a project-default policy" grep -q 'Result: Succeeded' <<<"$status"
 check "reads back the global observation from its commit" git -C "$scratch/captured/vault" grep -q release-idea-daemon-updates HEAD -- notes
 check "reads back the project observation from its commit" git -C "$scratch/captured/project" grep -q release-idea-mcp-connections HEAD -- .mnemonic/notes
 check "after waiting while the thread ran" test "$(cat "$stub/shows")" -ge 3
