@@ -4,7 +4,7 @@ One run of the conversation loader. It brings the conversation store on the Clic
 
 The loader is the kaizen repository's code, in `conversations/loader/`, and [its README](https://github.com/wyrd-company/kaizen/blob/main/conversations/loader/README.md) says what a run does and what its report means. The technical design is `conversation-store` in the same repository. This workflow runs the loader in turn with collection and with the withdrawal of a secret.
 
-**It has no schedule yet.** The store goes live with a run every 15 minutes. Until then `main` has no loader, and a run that is started by hand ends at once and says so.
+**It runs every 15 minutes.** A run that is due while another is under way is skipped.
 
 ## Is the store up to date?
 
@@ -14,7 +14,7 @@ The loader is the kaizen repository's code, in `conversations/loader/`, and [its
    jq '{outcome, why, ended, "last finished", embedder: .steps.embedder}' /workspace/.kaizen-data/conversation-store/last-run.json
    ```
 
-   With the schedule on, check that `last finished` is recent. Collection takes its turn starting at 09:00 UTC in winter and 08:00 UTC in summer (01:00 in Los Angeles). Once the initial load is over, a run should normally finish within half an hour of the previous one. When there is no such file, no run has done anything in this workspace.
+   Check that `last finished` is recent. Collection takes its turn starting at 09:00 UTC in winter and 08:00 UTC in summer (01:00 in Los Angeles). Once the initial load is over, a run should normally finish within half an hour of the previous one. When there is no such file, no run has done anything in this workspace.
 
 2. Is any work outstanding? This counts the exchanges that are older than half an hour and that no run has read yet, those that are stored in parts included. It reads as the loader's account, because no other one sees what was read, and `readonly=1` keeps it from changing anything.
 
@@ -125,7 +125,7 @@ KILL MUTATION WHERE database = '…' AND table = '…' AND mutation_id = '…';
 
 - **The loader and a collection** never work at the same time. `kaizen-collect` and the collection step of `kaizen-memory-run` run through this script. A loader run that is under way stops when a collection comes, and is killed when it does not. The collection begins once the server has nothing left of the loader.
 - **A collection never misses its night because of the loader.** It waits 15 minutes at most for what the loader left on the server, and then goes ahead and says so in its error output. It goes past a delete that has failed. When no loader ran since the last turn, it asks the server nothing.
-- **The loader and a withdrawal** never work at the same time either, as each takes a run number. They share Dagu's queue `conversation-store`, which runs one workflow at a time, and a lock file, as the queue does not hold back a run that is started by hand. Each first closes the ClickHouse sessions of the last loader run and of the last withdrawal, so that nothing which one of them sent takes effect any more. When the server does not confirm that, it takes no run number and fails. A collection and a withdrawal do not wait for each other.
+- **The loader and a withdrawal** never work at the same time either, as each takes a run number. They share Dagu's queue `conversation-store`, which runs one workflow at a time, and a lock file, as the queue does not hold back a run that is started by hand or by the schedule. A withdrawal whose turn comes stops a loader run that got in before it. Each first closes the ClickHouse sessions of the last loader run and of the last withdrawal, so that nothing which one of them sent takes effect any more. When the server does not confirm that, it takes no run number and fails. A collection and a withdrawal do not wait for each other.
 - **The command that does the work has the locks**, so it keeps them when the script around it is killed.
 
 Its files are in `/workspace/.kaizen-data/conversation-store`. They outlive a restart of the container. Leave the lock files there: a lock ends with its process, whatever became of that.

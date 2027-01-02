@@ -43,6 +43,7 @@ WITHDRAWAL, LOADER = DAGS / "conversation-withdrawal.yml", DAGS / "conversation-
 # In seconds.
 FILE_COMES = 30             # what a run waits for its file, which gets its name right after Dagu has the run
 DAGU_SAYS = 20              # what the launcher asks Dagu for whether it has the run. The run then still waits
+STOP_AGAIN = 5              # how often the loader is asked to stop while the run is queued
 NOT_KNOWN = "not known, as Dagu does not answer"
 UNDER_WAY = {"not_started", "queued", "running", NOT_KNOWN}      # or may be
 AGAIN = "Give the value again"
@@ -235,7 +236,12 @@ def follow(request, folder):
     """Wait for the end of the run, and say what came of it."""
     stop_loader()
     say("waiting for the run to end. It goes on when you leave with Ctrl-C")
+    asked = time.monotonic()
     while (state := state_of(request)) in UNDER_WAY:
+        # Dagu's schedule does not wait for the queue, so a loader run can begin while this one is still queued behind it
+        if state == "queued" and time.monotonic() - asked >= STOP_AGAIN:
+            stop_loader()
+            asked = time.monotonic()
         time.sleep(1)
     holds = holds_value(folder, request)
     others = [name for name in waiting(folder) if name != request]

@@ -28,7 +28,7 @@ VALUE = "made up Orchard/9$ value"
 # Dagu keeps each run as a file with its state. $DIE names a command, and whether the launcher dies before Dagu acts on it or
 # after it. $ANSWER is what `enqueue` does: with `late` the run comes to its end before the answer, with `unheard` it does and
 # its notification fails, and with `stopped` it is stopped before. $SILENT is how many times `status` fails first. With $ENDS a run is done, by the real step, when the
-# launcher waits for it.
+# launcher waits for it and has asked the loader to stop $STOPS times.
 DAGU = """#!/usr/bin/python3 -I
 import json, os, pathlib, signal, subprocess, sys
 runs, command, arguments = pathlib.Path(os.environ["RUNS"]), sys.argv[1], sys.argv[2:]
@@ -58,7 +58,8 @@ if command == "status":
         sys.exit("Error: made up trouble")
     if not run.exists():
         sys.exit(f"Error: dag-run ID not found: {run.name}")
-    waits = [one for one in (json.loads(call)[0] for call in open(runs.parent / "calls")) if one != "status"][-1] == "stop"
+    others = [one for one in (json.loads(call)[0] for call in open(runs.parent / "calls")) if one != "status"]
+    waits = others[-1] == "stop" and others.count("stop") >= int(os.environ.get("STOPS", "1"))
     if run.read_text() == "queued" and "ENDS" in os.environ and waits:
         with open(runs.parent / "printed", "w") as printed, open(runs.parent / "said", "w") as said:
             step = subprocess.run([os.environ["COMMAND"], "run"], env={**os.environ, "DAG_RUN_ID": run.name}, stdout=printed, stderr=said)
@@ -160,6 +161,11 @@ class Launching(LauncherTest):
         self.assertTrue(calls[1][-1].endswith("/dags/conversation-loader.yml"))
         self.assertNotIn("Orchard", json.dumps(calls))
         self.assertEqual(oct(self.inbox.stat().st_mode)[-3:], "700")
+
+    def test_a_loader_that_begins_while_the_run_is_queued_is_stopped_too(self):
+        """Dagu's schedule starts it, which does not wait for the queue. The run stays queued behind it."""
+        done = self.command(ENDS="1", STOPS="2")
+        self.assertEqual((done.returncode, self.files(), self.withdrawn()), (0, [], [VALUE]), done.stderr)
 
     def test_a_value_typed_in_a_terminal_is_not_shown(self):
         child, terminal = pty.fork()

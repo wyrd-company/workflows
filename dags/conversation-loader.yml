@@ -1,8 +1,12 @@
 # One run of the conversation loader: it brings the conversation store on the ClickHouse server up to date with what
 # Xolotl recorded. The loader is the kaizen repository's code, in `conversations/loader/`; this workflow runs it in turn with
-# collection and with withdrawals. No schedule yet: the store goes live with one. Start it with `dagu enqueue`, as
+# collection and with withdrawals. To start one more run by hand, use `dagu enqueue`, as
 # `dagu start` and the page's Start button do not wait for the queue. See wiki/conversation-loader.md.
 description: Bring the conversation store up to date with what Xolotl recorded
+
+# A run that is due while another is under way is skipped (overlap_policy). Around 01:00 in Los Angeles it takes turns with
+# collection, which conversation-loader-turn sees to.
+schedule: "*/15 * * * *"
 
 params:
   # The kaizen checkout whose loader runs, as it is
