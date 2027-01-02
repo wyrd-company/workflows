@@ -1,0 +1,23 @@
+# Tells a person when the conversation loader has stopped finishing runs. conversation-loader's own handlers speak only for
+# a run that happened. No model runs here. See wiki/conversation-loader-watch.md.
+description: Tell a person when no run of the conversation loader has finished for three hours
+
+schedule: "7 * * * *"
+# Only the state of now matters, so a run that was missed is not made up for
+catchup_window: ""
+overlap_policy: skip
+# No queue: a `conversation-store` queue that is stuck must not hold this back
+timeout_sec: 300
+
+params:
+  # The loader's state folder
+  - STATE: /workspace/.kaizen-data/conversation-store
+
+env:
+  # Dagu gives steps only the variables it sets. notify-send reads its topic from OpenBao through the Wyrwood socket.
+  - BAO_ADDR: ${BAO_ADDR}
+  - CONVERSATION_STORE_STATE: ${STATE}
+
+steps:
+  - id: watch
+    run: conversation-loader-watch
