@@ -79,7 +79,7 @@ class Runs(Workflow):
     def test_it_runs_main_every_15_minutes(self):
         self.assertRegex(DAG.read_text(), r'(?m)^schedule: "\*/15 \* \* \* \*"$')
         self.assertIn("\n  - KAIZEN: /workspace/kaizen/kaizen/main\n", DAG.read_text())
-        self.assertEqual(self.dagu("validate").returncode, 0)
+        self.assertEqual(self.dagu("validate", dag=DAG).returncode, 0)
 
 
 class Stops(Workflow):
